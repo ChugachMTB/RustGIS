@@ -150,8 +150,10 @@ fn a_project_opened_again_while_its_rasters_are_read_takes_only_its_own() {
     let mut s = window();
     let first = open_held(&mut s, &path);
     s.run("project.open", &json!({"path": path})).unwrap();
-    // The first project's read, let go now its layer is gone, lands nowhere.
-    first.send(()).unwrap();
+    // The first project's read, let go now its layer is gone, lands nowhere. Its thread may not
+    // have reached its first look at Cancel before the second open cancelled it, and then ended
+    // without waiting to be let go: nothing is held then.
+    let _ = first.send(());
     frames_until_landed(&mut s);
     assert!(raster(&s).data.is_some(), "{:?}", raster(&s).error);
     assert_eq!(s.map().layers.len(), 1);
