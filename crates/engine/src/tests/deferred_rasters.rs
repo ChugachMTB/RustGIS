@@ -319,20 +319,29 @@ fn exported_as_reads_are_let_go(s: &mut Session, path: &std::path::Path, params:
     // This export's own wait, by its file: other tests' waits don't let it go early.
     let file = raster(s).path.clone().unwrap_or_default();
     let finished = Arc::new(AtomicBool::new(false));
+    // Lets the files go after a minute even so, and says so: an export that waits without saying
+    // it waits fails here rather than holding the test run.
     let watcher = {
         let finished = finished.clone();
         std::thread::Builder::new()
             .spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
                 while !crate::map::raster::read_waited_for(&file) && !finished.load(Ordering::Relaxed) {
+                    if std::time::Instant::now() >= deadline {
+                        drop(held);
+                        return true;
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: the export reaching its wait
                 }
                 drop(held);
+                false
             })
             .unwrap()
     };
     let exported = s.run("share.exportMap", params);
     finished.store(true, Ordering::Relaxed);
-    watcher.join().unwrap();
+    let gave_up = watcher.join().unwrap();
+    assert!(!gave_up, "the export waited for its file without saying so, so its read was let go only after a minute");
     exported
 }
 
