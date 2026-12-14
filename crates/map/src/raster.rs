@@ -1153,10 +1153,10 @@ impl RasterLayer {
             );
             return Ok(());
         }
-        // Not waited for (a project the desktop opens, #4383): the file is read whole on a thread
-        // of its own and lands as the window draws its frames ([`RasterLayer::poll_preview_hold`]),
-        // with the status row's Cancel. Cancel reaches the read itself only where it reduces a
-        // large GeoTIFF; a smaller file, or another format, is read in one step that runs to its end.
+        // Not waited for (a project the desktop opens, #4383): the file is read whole off the window
+        // ([`read_whole_off_frame`]) and lands as the window draws its frames
+        // ([`RasterLayer::poll_preview_hold`]), with the status row's Cancel. Most reads answer it
+        // as they go; a few run to their end ([`ReadTurn`]).
         #[cfg(not(target_arch = "wasm32"))]
         if !wait
             && self.embedded.is_none()
@@ -2246,8 +2246,8 @@ fn read_placed(
 /// ([`RasterLayer::begin_reload`]), answering `done` there: under the caller's progress (its
 /// Cancel) and open guard (#4005). Queued for one of at most [`WHOLE_READERS`] threads, however
 /// many files a project has. A read asked to stop as it waits (Cancel, its project replaced) is
-/// answered so at once. A thread the system refuses, with none left to read the queue, or a read
-/// that panics, answers with an error.
+/// answered so when a reader next looks at the queue, without being read. A thread the system
+/// refuses, with none left to read the queue, or a read that panics, answers with an error.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_whole_off_frame(path: String, subdataset: Option<String>, crs: Option<String>, placement: Option<[f64; 4]>, done: OverviewRead) {
     let (probe, still, guard) =
@@ -2280,10 +2280,12 @@ fn read_whole_off_frame(path: String, subdataset: Option<String>, crs: Option<St
     }
 }
 
-/// How many threads read files whole off the window at most ([`read_whole_off_frame`]): one
-/// reads, while a second starts the next file once a read asked to stop gives its turn up yet
-/// runs to its end, as not every reader answers Cancel ([`ReadTurn`]). A thread each would wait
-/// by the hundred for a project of many tiles.
+/// How many threads read files whole off the window at most ([`read_whole_off_frame`]). One file
+/// is read at a time ([`ReadTurn`]), save that a read asked to stop frees the turn at once, and a
+/// few readers run to their end even so. The second thread starts the next file then, and answers
+/// the reads asked to stop as they wait while the other reads. A third would help only while both
+/// are inside reads that run to their end, which is rare and short. A thread each would wait by the
+/// hundred for a project of many tiles.
 #[cfg(not(target_arch = "wasm32"))]
 const WHOLE_READERS: usize = 2;
 
@@ -2319,27 +2321,30 @@ impl WholeRead {
         rustgis_data::source::remote::check_still(still).err()
     }
 
+    /// Answers it, once. An answer that panics (what lands the read) ends there, not its reader.
     fn answer(&mut self, answer: Result<(Raster, bool), String>) {
         if let Some(done) = self.done.take() {
-            done(answer);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| done(answer)));
         }
     }
 
-    /// Reads it holding `turn`, under its Cancel and open guard, and answers.
+    /// Reads it holding `turn`, and answers, under its Cancel and open guard: what lands it looks
+    /// at the Cancel that came as it read.
     fn read(mut self, turn: ReadTurn) {
         let guard = self.guard.take();
         let probe = self.probe.clone();
-        let answer = rustgis_data::open_guard::with_guard(guard, || {
+        rustgis_data::open_guard::with_guard(guard, || {
             let _probe = rustgis_data::progress::install(probe);
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _turn = turn;
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
                 read_placed(&self.path, self.subdataset.as_deref(), self.crs.as_deref(), self.placement, true)
                     .map(|r| (r, false))
                     .map_err(|e| e.to_string())
             }))
-            .unwrap_or_else(|_| Err(format!("{}: reading the raster panicked", self.path)))
+            .unwrap_or_else(|_| Err(format!("{}: reading the raster panicked", self.path)));
+            self.answer(answer);
         });
-        self.answer(answer);
     }
 }
 
@@ -2363,7 +2368,7 @@ struct WholeReads {
 /// What a reader does next ([`WholeReads::next`]).
 #[cfg(not(target_arch = "wasm32"))]
 enum Next {
-    Read(WholeRead, ReadTurn),
+    Read(Box<WholeRead>, ReadTurn),
     Wait,
     End,
 }
@@ -2383,7 +2388,7 @@ impl WholeReads {
                 read.answer(Err(why));
             }
             match next {
-                Next::Read(read, turn) => read.read(turn),
+                Next::Read(read, turn) => (*read).read(turn),
                 Next::Wait => ReadTurn::wait(),
                 Next::End => return,
             }
@@ -2409,7 +2414,7 @@ impl WholeReads {
         let read =
             turn.and_then(|(id, turn)| reads.queue.iter().position(|r| r.id == id).and_then(|i| reads.queue.remove(i)).map(|r| (r, turn)));
         let next = match read {
-            Some((read, turn)) => Next::Read(read, turn),
+            Some((read, turn)) => Next::Read(Box::new(read), turn),
             None if reads.queue.is_empty() => {
                 reads.readers = reads.readers.saturating_sub(1);
                 Next::End
@@ -2421,11 +2426,12 @@ impl WholeReads {
 }
 
 /// The turn to read a file whole off the window ([`read_whole_off_frame`]): one file at a time,
-/// as a project's files were read one after another before #4383. Each read spreads over the
-/// user's thread setting itself (`rustgis_data::threads`), so reading two at once would use more
-/// threads than the setting allows. A read waiting its turn answers Cancel. A read asked to stop
-/// (Cancel, its project replaced) gives its turn up at once, though it may still run to its end:
-/// not every reader answers Cancel (HGT, DTED, GDAL's, a world-file image's).
+/// as a project's files were read one after another before #4383. A large GeoTIFF's read spreads
+/// over the user's thread setting itself (`rustgis_data::threads`), so reading two at once could
+/// use more threads than the setting allows. A read waiting its turn answers Cancel. A read asked
+/// to stop (Cancel, its project replaced) gives its turn up at once, though it may still run to
+/// its end: a few readers don't answer Cancel (HGT, DTED, a GeoTIFF under a million pixels or of
+/// one strip, a PNG or JPEG image decoded whole).
 #[cfg(not(target_arch = "wasm32"))]
 struct ReadTurn(u64);
 
@@ -4969,7 +4975,7 @@ mod tests {
             ReadTurn::take()
         };
         // Cancelled once it has waited a while: not at once, which a free turn refuses too.
-        let soon = || Arc::new(Until(Instant::now() + web_time::Duration::from_millis(100)));
+        let soon = || Arc::new(Until(Instant::now() + web_time::Duration::from_secs(1)));
         let first_stops = stop(false);
         let first = take_under(first_stops.clone()).unwrap();
         assert!(take_under(soon()).is_err(), "the turn is taken");
@@ -4994,21 +5000,133 @@ mod tests {
             ReadTurn::take()
         }
         assert!(take_under(stop(true)).is_err(), "a cancelled read took a free turn");
+        // Cancelled as the turn is given back, while it waits: from the moment the turn is free.
+        struct CancelledOnceFree;
+        impl rustgis_data::progress::Probe for CancelledOnceFree {
+            fn cancelled(&self) -> bool {
+                ReadTurn::turns().holder.is_none()
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
         let first = take_under(stop(false)).unwrap();
-        let waiting_stops = stop(false);
-        let waiter = {
-            let probe = waiting_stops.clone();
-            std::thread::Builder::new().spawn(move || take_under(probe).map(drop)).unwrap()
-        };
+        let waiter = std::thread::Builder::new().spawn(|| take_under(Arc::new(CancelledOnceFree)).map(drop)).unwrap();
         let deadline = Instant::now() + web_time::Duration::from_secs(30);
         while ReadTurn::turns().waiting == 0 {
             assert!(Instant::now() < deadline, "the read never waited for its turn");
             std::thread::sleep(web_time::Duration::from_millis(5)); // test-wait: the read reaching the turn
         }
-        // Cancelled, and the turn given back, while it waits.
-        waiting_stops.0.store(true, Ordering::Relaxed);
         drop(first);
         assert!(waiter.join().unwrap().is_err(), "a read cancelled as it waited took the turn given back");
+    }
+
+    /// A file read whole is answered under its read's Cancel, so what lands it (`start_overview`'s
+    /// own look at Cancel) sees a Cancel that came while a reader that doesn't answer it read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_read_whole_is_answered_under_its_cancel() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        thread_local! { static ANSWERING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        /// Cancelled only while the read is being answered.
+        struct WhileAnswering;
+        impl rustgis_data::progress::Probe for WhileAnswering {
+            fn cancelled(&self) -> bool {
+                ANSWERING.with(std::cell::Cell::get)
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let path = small_tif("answered");
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let _probe = rustgis_data::progress::install(Some(Arc::new(WhileAnswering)));
+            let done: OverviewRead = Box::new(move |result| {
+                ANSWERING.with(|a| a.set(true));
+                let seen = rustgis_data::progress::check().is_err();
+                ANSWERING.with(|a| a.set(false));
+                let _ = tx.send((result.is_ok(), seen));
+            });
+            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, done);
+        }
+        // test-wait: the read on its reader's thread
+        let answered = rx.recv_timeout(web_time::Duration::from_secs(30));
+        let _ = std::fs::remove_file(&path);
+        let (read, seen) = answered.unwrap();
+        assert!(read, "the file wasn't read");
+        assert!(seen, "the read was answered without its Cancel in place");
+    }
+
+    /// An answer that panics (what lands a read, run on a reader's thread) doesn't take its reader
+    /// with it: a file queued after two such answers is still read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_panicking_answer_leaves_the_readers_reading() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let path = small_tif("panicking");
+        let (answered, panicked) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let answered = answered.clone();
+            let done: OverviewRead = Box::new(move |_| {
+                let _ = answered.send(());
+                panic!("an answer that panics");
+            });
+            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, done);
+        }
+        for _ in 0..2 {
+            // test-wait: each panicking answer given on its reader's thread
+            panicked.recv_timeout(web_time::Duration::from_secs(30)).unwrap();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done: OverviewRead = Box::new(move |result| {
+            let _ = tx.send(result.is_ok());
+        });
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, done);
+        // test-wait: the read queued after the panics, on a reader's thread
+        let read = rx.recv_timeout(web_time::Duration::from_secs(30));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read, Ok(true), "a file queued after two answers panicked was never read");
+    }
+
+    /// While one reader is busy (here, landing its read), the other answers a read cancelled as it
+    /// waits: with a single reader it would wait for the busy one.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_busy_reader_leaves_a_cancelled_read_answered() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let path = small_tif("busy");
+        let (busy, is_busy) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let done: OverviewRead = Box::new(move |_| {
+            let _ = busy.send(());
+            // test-wait: the test lets this reader go once the cancelled read is answered.
+            let _ = released.recv_timeout(web_time::Duration::from_secs(30));
+        });
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, done);
+        // test-wait: the first read reaching its answer on a reader's thread
+        is_busy.recv_timeout(web_time::Duration::from_secs(30)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let _probe = rustgis_data::progress::install(Some(stop(true)));
+            let done: OverviewRead = Box::new(move |result| {
+                let _ = tx.send(result.is_err());
+            });
+            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, done);
+        }
+        // test-wait: the cancelled read answered by the other reader
+        let answered = rx.recv_timeout(web_time::Duration::from_secs(10));
+        let _ = release.send(());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(answered, Ok(true), "a cancelled read waited for a busy reader");
+    }
+
+    /// A small GeoTIFF of its own in the temporary folder, for a test named `name`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn small_tif(name: &str) -> std::path::PathBuf {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new(name, 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-read-{name}-{}.tif", std::process::id()));
+        std::fs::write(&path, rustgis_data::raster::geotiff::write(&r, 0).unwrap()).unwrap();
+        path
     }
 
     /// Many files read whole off the window (a project of hundreds of tiles) wait for their turn
@@ -5084,7 +5202,10 @@ mod tests {
                 })
                 .unwrap()
         };
+        // Given up after a while rather than waited for without end, should the read never land.
+        let bound = rustgis_data::progress::install(Some(Arc::new(Until(Instant::now() + web_time::Duration::from_secs(30)))));
         let waited = layer.wait_for_read(Instant::now());
+        drop(bound);
         finished.store(true, Ordering::Relaxed);
         letting_go.join().unwrap();
         let _ = std::fs::remove_file(&path);

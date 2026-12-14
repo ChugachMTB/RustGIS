@@ -30,8 +30,13 @@ fn dem() -> Raster {
 
 /// A project of one raster layer read from `dem.tif` beside it, saved in `dir`.
 fn saved_project(dir: &Dir) -> (std::path::PathBuf, std::path::PathBuf) {
+    saved_project_of(dir, &dem())
+}
+
+/// A project of one raster layer, `raster`, read from `dem.tif` beside it, saved in `dir`.
+fn saved_project_of(dir: &Dir, raster: &Raster) -> (std::path::PathBuf, std::path::PathBuf) {
     let tif = dir.0.join("dem.tif");
-    std::fs::write(&tif, geotiff::write(&dem(), 0).unwrap()).unwrap();
+    std::fs::write(&tif, geotiff::write(raster, 0).unwrap()).unwrap();
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": tif})).unwrap();
     let path = dir.0.join("project.rgis");
@@ -184,17 +189,24 @@ fn a_cancelled_raster_read_is_said_and_reload_data_reads_it() {
 fn a_project_opened_again_while_its_rasters_are_read_takes_only_its_own() {
     let dir = dir("replaced");
     let (path, _) = saved_project(&dir);
+    // Another project, whose raster is another size: the first's landing in it would show.
+    let other_dir = self::dir("replacing");
+    let gt = GeoTransform { origin_x: 600_000.0, origin_y: 7_750_000.0, pixel_width: 30.0, pixel_height: -30.0 };
+    let other =
+        Raster::new("dem", 4, 3, vec![vec![5.0; 12]], gt, Crs::from_epsg(32606).unwrap(), None, ColorHint::Gray, "Float32").unwrap();
+    let (other_path, _) = saved_project_of(&other_dir, &other);
     let mut s = window();
     let first = open_held(&mut s, &path);
-    // Opened again while the first project's raster is still being read.
+    // Another opened while the first project's raster is still being read.
     assert!(raster(&s).is_reading() && raster(&s).data.is_none());
-    s.run("project.open", &json!({"path": path})).unwrap();
+    s.run("project.open", &json!({"path": other_path})).unwrap();
     // The first project's read, let go now its layer is gone, lands nowhere. Its thread may not
     // have reached its first look at Cancel before the second open cancelled it, and then ended
     // without waiting to be let go: nothing is held then.
     let _ = first.send(());
     frames_until_landed(&mut s);
-    assert!(raster(&s).data.is_some(), "{:?}", raster(&s).error);
+    let d = raster(&s).data.as_ref().unwrap_or_else(|| panic!("{:?}", raster(&s).error));
+    assert_eq!((d.width, d.height), (4, 3), "the replacing project's raster is its own");
     assert_eq!(s.map().layers.len(), 1);
     assert!(failures(&s).is_empty(), "{:?}", failures(&s));
 }
@@ -303,7 +315,7 @@ fn exported_as_reads_are_let_go(s: &mut Session, path: &std::path::Path, params:
     use std::sync::atomic::{AtomicBool, Ordering};
     let held = crate::map::raster::hold_whole_reads();
     s.run("project.open", &json!({"path": path})).unwrap();
-    assert!(raster(&s).is_reading());
+    assert!(raster(s).is_reading());
     let finished = Arc::new(AtomicBool::new(false));
     let watcher = {
         let finished = finished.clone();
