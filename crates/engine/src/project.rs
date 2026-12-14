@@ -2011,6 +2011,17 @@ impl Project {
                     t.error = Some(format!("{f}: the file isn't there"));
                 }
             }
+            // The DEMs saved terrain blocks stand on, read as the project opens ([`defers_at_open`]).
+            let block_dems: Vec<String> = m
+                .view
+                .terrain
+                .iter()
+                .filter(|t| t.block.is_some())
+                .filter_map(|t| match &t.source {
+                    rustgis_map::view::TerrainSource::Layer(n) => Some(n.clone()),
+                    _ => None,
+                })
+                .collect();
             for l in &mut m.layers {
                 if let Some(z) = l.raster.as_mut().and_then(|r| r.time_zarr.as_mut()) {
                     z.repair();
@@ -2038,9 +2049,9 @@ impl Project {
                 // Read in place, read together below. Those it defers with the point clouds, a window
                 // reads off the frame once the project is in (`cmd::project`, #4383).
                 if let Some(rl) = &mut l.raster
-                    && !defer_point_clouds
                     && raster_needs_read(rl)
                     && unresolved.is_none()
+                    && !(defer_point_clouds && defers_at_open(rl, &l.name, &block_dems))
                     && let Err(e) = rl.reload()
                 {
                     log::warn!("{}: {e}", l.name);
@@ -2589,6 +2600,17 @@ pub(crate) fn read_in_place(m: &mut Map) {
 /// which wait for reads of their own.
 pub(crate) fn raster_needs_read(rl: &rustgis_map::raster::RasterLayer) -> bool {
     rl.data.is_none() && !rl.is_reading() && !rl.in_place && !rl.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
+}
+
+/// Whether a window leaves the raster of layer `name` unread as its project opens, for its file to
+/// be read whole off the frame once the project shows (#4383). The rest are read as the project
+/// opens, as before: one the project holds (decoded on the thread that reads the project), a large
+/// tiled GeoTIFF read in place (only a waited read falls back to a whole read when its in-place
+/// read fails), and a saved terrain block's DEM (the block is checked against it as the project
+/// opens, not dropped later as an edit). `block_dems` names those DEMs, matched as
+/// [`rustgis_map::Map::layer_by_name`] matches.
+fn defers_at_open(rl: &rustgis_map::raster::RasterLayer, name: &str, block_dems: &[String]) -> bool {
+    rl.embedded.is_none() && !block_dems.iter().any(|d| d.eq_ignore_ascii_case(name)) && !rustgis_map::raster::reads_in_place_here(rl)
 }
 
 /// A local file's bytes, refused past `max`. Only a regular file is opened: a device such as

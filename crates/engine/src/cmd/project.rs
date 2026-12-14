@@ -500,9 +500,9 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
             }
         });
     }
-    // Its rasters read from their files start now, under its own generation, so the window shows
-    // the project at once and they land as it draws, with the status row's Cancel (#4383). Those
-    // the project holds decode here, as before.
+    // Its plain raster files, read whole, start now under its own generation, so the window
+    // shows the project before they are read and they land as it draws, with the status row's
+    // Cancel (#4383). The others were read with the project, as before (`defers_at_open`).
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(still) = deferred_rasters {
         rustgis_data::source::remote::with_captured_still(Some(still), || {

@@ -38,8 +38,9 @@ pub struct RasterLayer {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scaled: bool,
     /// `path` is a file on this computer read in place this session, as a web address's is: a
-    /// tiled GeoTIFF too large to hold whole (#2761), found so each time it is read (see
-    /// [`set_tiled_probe`]). Never saved: a project keeps it as the file it is.
+    /// tiled GeoTIFF too large to hold whole (#2761), found so each time a read of it is waited
+    /// for (see [`set_tiled_probe`]); a read not waited for keeps what was found. Never saved: a
+    /// project keeps it as the file it is.
     #[serde(skip)]
     pub tiled: bool,
     /// For a raster read from a file, read in place ([`RasterLayer::tiled`]) or held whole, the
@@ -290,6 +291,18 @@ fn tiled_probe() -> &'static Mutex<Option<TiledProbe>> {
 /// file is read whole.
 pub fn set_tiled_probe(f: impl Fn(&str) -> bool + Send + Sync + 'static) {
     *tiled_probe().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+}
+
+/// Whether `rl` is read in place from its file on this computer: a large tiled GeoTIFF, by the
+/// installed probe (which reads the file's header). A scan laid by hand, a page, or a coordinate
+/// system given is read whole, as those apply to it.
+pub fn reads_in_place_here(rl: &RasterLayer) -> bool {
+    !rl.in_place
+        && rl.embedded.is_none()
+        && rl.subdataset.is_none()
+        && rl.crs.is_none()
+        && rl.placement.is_none()
+        && rl.path.as_deref().is_some_and(probed_tiled)
 }
 
 /// Whether the file at `path` is read in place, by the installed probe.
@@ -1060,15 +1073,14 @@ impl RasterLayer {
         self.failures = 0;
         self.background = false;
         // A large tiled GeoTIFF on this computer is read in place, as a web address's is (#2761):
-        // asked each time it is read (the probe reads the file's header, on this thread), as the
-        // file may have been written again since. A scan laid by hand, a page, or a coordinate
-        // system given is read whole, as those apply to it.
-        self.tiled = !self.in_place
-            && self.embedded.is_none()
-            && self.subdataset.is_none()
-            && self.crs.is_none()
-            && self.placement.is_none()
-            && self.path.as_deref().is_some_and(probed_tiled);
+        // asked each time it is read where the read is waited for (the probe reads the file's
+        // header), as the file may have been written again since; a read that isn't waited for
+        // keeps what was found. Only a waited read has the fallback to a whole read below when
+        // the in-place read fails, so an opened project reads such a file waited, as it opens
+        // (`defers_at_open` in the engine).
+        if wait {
+            self.tiled = reads_in_place_here(self);
+        }
         // Read in place: its overview, by the reader the app installed; waited for natively when
         // asked to (as a file is read), else landing later, as always in the browser. A local
         // file whose overview can't be read so after all is read whole, as it was added.
@@ -1163,8 +1175,8 @@ impl RasterLayer {
             && let Some(path) = self.path.clone()
         {
             let (subdataset, crs, placement) = (self.subdataset.clone(), self.crs.clone(), self.placement);
-            // Read with them, which says they are ignored; saved without them, as a read here is.
-            self.forget_ignored_options();
+            // Read with them, which says they are ignored; forgotten once the read lands
+            // ([`RasterLayer::land`]), so one that fails keeps them, as a waited read does.
             self.start_overview(|done| read_whole_off_frame(path, subdataset, crs, placement, done), None);
             return Ok(());
         }
@@ -1213,7 +1225,7 @@ impl RasterLayer {
     #[cfg(not(target_arch = "wasm32"))]
     fn wait_for_read_ending(&mut self, deadline: Instant) -> Result<(), (String, bool)> {
         let Some(slot) = self.opening.clone() else { return Ok(()) };
-        let _waiting = WaitingForRead::new();
+        let _waiting = WaitingForRead::new(self.path.as_deref().unwrap_or_default());
         loop {
             rustgis_data::progress::check().map_err(|e| (e.to_string(), false))?;
             if let Err(e) = rustgis_data::source::remote::check_still(&self.read_still) {
@@ -1420,6 +1432,7 @@ impl RasterLayer {
                     self.repair_style(&raster);
                 }
                 self.say_stored_values(&raster);
+                self.forget_ignored_options();
                 self.data = Some(raster);
                 self.header_grid = HeaderGrid::default();
                 if matches!(self.overview_display, Some(OverviewDisplay::Opening(_))) {
@@ -2252,6 +2265,12 @@ fn read_placed(
 fn read_whole_off_frame(path: String, subdataset: Option<String>, crs: Option<String>, placement: Option<[f64; 4]>, done: OverviewRead) {
     let (probe, still, guard) =
         (rustgis_data::progress::current(), rustgis_data::source::remote::current_still(), rustgis_data::open_guard::current());
+    // The read's Cancel, as its decoder and the turn's holder ask it, is also its project replaced:
+    // a read whose project went stops and gives its turn up as a cancelled one does.
+    let probe = match still.clone() {
+        Some(still) => Some(Arc::new(StillStop { probe, still }) as Arc<dyn rustgis_data::progress::Probe>),
+        None => probe,
+    };
     let start = {
         let mut reads = WholeReads::lock();
         reads.given += 1;
@@ -2288,6 +2307,33 @@ fn read_whole_off_frame(path: String, subdataset: Option<String>, crs: Option<St
 /// hundred for a project of many tiles.
 #[cfg(not(target_arch = "wasm32"))]
 const WHOLE_READERS: usize = 2;
+
+/// A whole read's Cancel ([`read_whole_off_frame`]): its own, or its project replaced (`still`).
+/// Counting goes to its own.
+#[cfg(not(target_arch = "wasm32"))]
+struct StillStop {
+    probe: Option<Arc<dyn rustgis_data::progress::Probe>>,
+    still: rustgis_data::source::remote::Still,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl rustgis_data::progress::Probe for StillStop {
+    fn cancelled(&self) -> bool {
+        self.probe.as_ref().is_some_and(|p| p.cancelled()) || !(self.still)()
+    }
+
+    fn begin(&self, total: u64) {
+        if let Some(p) = &self.probe {
+            p.begin(total);
+        }
+    }
+
+    fn advance(&self, n: u64) {
+        if let Some(p) = &self.probe {
+            p.advance(n);
+        }
+    }
+}
 
 /// A file waiting to be read whole off the window ([`read_whole_off_frame`]).
 #[cfg(not(target_arch = "wasm32"))]
@@ -2508,35 +2554,39 @@ impl Drop for ReadTurn {
     }
 }
 
-/// How many waits for a read ([`RasterLayer::wait_for_read`]) are under way.
+/// The files whose reads are waited for ([`RasterLayer::wait_for_read`]), one entry a wait.
 #[cfg(not(target_arch = "wasm32"))]
-static WAITING_FOR_READS: AtomicU64 = AtomicU64::new(0);
+static WAITING_FOR_READS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// One of [`WAITING_FOR_READS`], until it is dropped.
+/// A wait for the read of one file in [`WAITING_FOR_READS`], until it is dropped.
 #[cfg(not(target_arch = "wasm32"))]
-struct WaitingForRead;
+struct WaitingForRead(String);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl WaitingForRead {
-    fn new() -> WaitingForRead {
-        WAITING_FOR_READS.fetch_add(1, Ordering::Relaxed);
-        WaitingForRead
+    fn new(path: &str) -> WaitingForRead {
+        WAITING_FOR_READS.lock().unwrap_or_else(|e| e.into_inner()).push(path.to_string());
+        WaitingForRead(path.to_string())
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for WaitingForRead {
     fn drop(&mut self) {
-        WAITING_FOR_READS.fetch_sub(1, Ordering::Relaxed);
+        let mut waits = WAITING_FOR_READS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = waits.iter().position(|p| *p == self.0) {
+            waits.swap_remove(i);
+        }
     }
 }
 
-/// How many waits for a raster's read are under way (an export's, a command's): for tests that
-/// let a held read go once something waits for it, whatever the computer's speed.
+/// Whether something waits for the read of the file at `path` (an export's wait, a command's):
+/// for tests that let a held read go once its own wait is under way, whatever the computer's
+/// speed and whatever other tests wait for meanwhile.
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
-pub fn reads_waited_for() -> u64 {
-    WAITING_FOR_READS.load(Ordering::Relaxed)
+pub fn read_waited_for(path: &str) -> bool {
+    WAITING_FOR_READS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p == path)
 }
 
 /// Holds every file read whole off the window before it reads, until the guard is dropped: for
@@ -5119,6 +5169,138 @@ mod tests {
         assert_eq!(answered, Ok(true), "a cancelled read waited for a busy reader");
     }
 
+    /// A file read whole whose project was replaced gives its turn up and stops, as a cancelled one
+    /// does: its project going is part of the Cancel its decoder and the turn's holder ask, so the
+    /// next project's read doesn't wait for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_read_whose_project_was_replaced_gives_its_turn_up_and_stops() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        /// Holds the read at its first look at Cancel inside the turn, until released.
+        struct HeldInTurn {
+            held: std::sync::atomic::AtomicBool,
+            inside: Mutex<std::sync::mpsc::Sender<()>>,
+            release: Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl rustgis_data::progress::Probe for HeldInTurn {
+            fn cancelled(&self) -> bool {
+                if ReadTurn::turns().holder.is_some() && !self.held.swap(true, Ordering::Relaxed) {
+                    let _ = self.inside.lock().unwrap_or_else(|e| e.into_inner()).send(());
+                    // test-wait: the test lets the read go once the next read is answered.
+                    let _ = self.release.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(web_time::Duration::from_secs(30));
+                }
+                false
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let path = small_tif("replaced");
+        let (inside, is_inside) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let probe = Arc::new(HeldInTurn { held: Default::default(), inside: Mutex::new(inside), release: Mutex::new(released) });
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let still: rustgis_data::source::remote::Still = {
+            let live = live.clone();
+            Arc::new(move || live.load(Ordering::Relaxed))
+        };
+        let (first, replaced) = std::sync::mpsc::channel();
+        {
+            let _probe = rustgis_data::progress::install(Some(probe));
+            let done: OverviewRead = Box::new(move |result| {
+                let _ = first.send(result.is_ok());
+            });
+            rustgis_data::source::remote::with_still(still, || {
+                read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, done);
+            });
+        }
+        // test-wait: the first read holding the turn, on a reader's thread
+        is_inside.recv_timeout(web_time::Duration::from_secs(30)).unwrap();
+        live.store(false, Ordering::Relaxed);
+        let (second, next) = std::sync::mpsc::channel();
+        let done: OverviewRead = Box::new(move |result| {
+            let _ = second.send(result.is_ok());
+        });
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, done);
+        // test-wait: the next read, given the turn the replaced read gave up
+        let read_next = next.recv_timeout(web_time::Duration::from_secs(10));
+        let _ = release.send(());
+        // test-wait: the replaced read, let go, answering
+        let read_replaced = replaced.recv_timeout(web_time::Duration::from_secs(30));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_next, Ok(true), "the next read waited for one whose project was replaced");
+        assert_eq!(read_replaced, Ok(false), "a read whose project was replaced read its file to its end");
+    }
+
+    /// Waits for `layer`'s read off the window to land, for at most 30 seconds.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn landed(layer: &mut RasterLayer) {
+        let deadline = Instant::now() + web_time::Duration::from_secs(30);
+        while layer.is_reading() {
+            assert!(Instant::now() < deadline, "the read never landed");
+            layer.poll_preview_hold();
+            std::thread::sleep(web_time::Duration::from_millis(5)); // test-wait: the read landing
+        }
+    }
+
+    /// A file read whole off the window that fails keeps the coordinate system and subdataset it
+    /// was saved with, as a waited read does: they are forgotten only once a read lands, so saving
+    /// the project again doesn't drop them without a word (CodeRabbit on #4624).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_read_off_the_window_that_fails_keeps_what_it_was_saved_with() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("gone", 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-read-gone-{}.hgt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut layer = RasterLayer::from_path(r, path.to_string_lossy());
+        layer.data = None;
+        layer.crs = Some("EPSG:4326".into());
+        layer.subdataset = Some("elevation".into());
+        layer.begin_reload().unwrap();
+        landed(&mut layer);
+        assert!(layer.error.is_some(), "a file that isn't there was read");
+        assert_eq!(layer.crs.as_deref(), Some("EPSG:4326"), "a read that failed dropped the saved coordinate system");
+        assert_eq!(layer.subdataset.as_deref(), Some("elevation"), "a read that failed dropped the saved subdataset");
+    }
+
+    /// A read that isn't waited for doesn't ask the tiled probe, which reads the file's header: the
+    /// window starts such reads (a project's rasters as it shows, #4383), and only a waited read
+    /// falls back to reading the file whole should its in-place read fail. A waited read asks it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn only_a_read_waited_for_asks_the_tiled_probe() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let path = small_tif("unprobed");
+        let own = path.to_string_lossy().into_owned();
+        let asked = Arc::new(AtomicBool::new(false));
+        // The probe is the whole process's: it admits no file, and notes only this test's.
+        let seen = asked.clone();
+        let file = own.clone();
+        set_tiled_probe(move |p| {
+            if p == file {
+                seen.store(true, Ordering::Relaxed);
+            }
+            false
+        });
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("unprobed", 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut rl = RasterLayer::from_path(r, own.clone());
+        rl.data = None;
+        rl.begin_reload().unwrap();
+        let unwaited = asked.load(Ordering::Relaxed);
+        landed(&mut rl);
+        let mut waited = RasterLayer::from_path(
+            Raster::new("unprobed", 1, 1, vec![vec![0.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap(),
+            own,
+        );
+        waited.data = None;
+        waited.reload().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!unwaited, "a read not waited for asked the tiled probe, reading the file's header");
+        assert!(asked.load(Ordering::Relaxed), "a waited read didn't ask the tiled probe");
+    }
+
     /// A small GeoTIFF of its own in the temporary folder, for a test named `name`.
     #[cfg(not(target_arch = "wasm32"))]
     fn small_tif(name: &str) -> std::path::PathBuf {
@@ -5193,9 +5375,10 @@ mod tests {
         let finished = Arc::new(AtomicBool::new(false));
         let letting_go = {
             let finished = finished.clone();
+            let file = path.to_string_lossy().into_owned();
             std::thread::Builder::new()
                 .spawn(move || {
-                    while reads_waited_for() == 0 && !finished.load(Ordering::Relaxed) {
+                    while !read_waited_for(&file) && !finished.load(Ordering::Relaxed) {
                         std::thread::sleep(web_time::Duration::from_millis(1)); // test-wait: the wait getting under way
                     }
                     drop(held);
