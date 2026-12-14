@@ -6729,7 +6729,9 @@ fn render_frame_attempt(
         }
         if let Some(rl) = &layer.raster {
             let preview = rl.data.is_none();
-            if preview && full_res_rasters && rl.reads_in_place() {
+            // A file still read whole off the window (a project just opened) waits as one read in
+            // place does, rather than being left out of the export without a word.
+            if preview && full_res_rasters && (rl.reads_in_place() || rl.is_reading()) {
                 if rl.is_reading() {
                     tile_out.pending = true;
                     tile_out.pending_in_place.push(layer.id);

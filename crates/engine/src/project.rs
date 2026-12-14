@@ -1773,7 +1773,8 @@ impl Project {
     /// Reports removed or shortened content, renamed items and repaired group display settings
     /// with their affected part, each saying `when` it was made. Table ids absent from older
     /// formats are filled in for compatibility. The saved point clouds and database layers it is
-    /// told to defer are left for a window to open off the frame.
+    /// told to defer are left for a window to open off the frame, and with the point clouds, the
+    /// rasters read from their files (or from the project).
     fn repair(&mut self, opened: bool, when: &'static str, defer_point_clouds: bool, defer_databases: bool) -> Vec<(ReadPart, ReadNotice)> {
         if self.maps.is_empty() {
             self.maps.push(Map::new("Map"));
@@ -2029,11 +2030,11 @@ impl Project {
                 if let Some(rl) = &mut l.raster {
                     rl.anonymous |= l.anonymous;
                 }
-                // Read in place, read together below.
+                // Read in place, read together below. Those it defers with the point clouds, a window
+                // reads off the frame once the project is in (`cmd::project`, #4383).
                 if let Some(rl) = &mut l.raster
-                    && rl.data.is_none()
-                    && !rl.in_place
-                    && !rl.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
+                    && !defer_point_clouds
+                    && raster_needs_read(rl)
                     && unresolved.is_none()
                     && let Err(e) = rl.reload()
                 {
@@ -2566,6 +2567,13 @@ pub(crate) fn read_in_place(m: &mut Map) {
             log::warn!("{name}: {e}");
         }
     }
+}
+
+/// A saved raster whose pixels are read from its file (or from the project) as its project opens:
+/// none yet and none being read, and not read in place ([`read_in_place`]) or from an S3 bucket,
+/// which wait for reads of their own.
+pub(crate) fn raster_needs_read(rl: &rustgis_map::raster::RasterLayer) -> bool {
+    rl.data.is_none() && !rl.is_reading() && !rl.in_place && !rl.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
 }
 
 /// A local file's bytes, refused past `max`. Only a regular file is opened: a device such as

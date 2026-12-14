@@ -417,12 +417,13 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let (deferred_point_clouds, deferred_databases) = {
+    let (deferred_point_clouds, deferred_databases, deferred_rasters) = {
         let layers = || p.maps.iter().flat_map(|map| &map.layers);
         let defers = defer_point_clouds(s);
         let clouds = defers && layers().any(point_cloud_needs_open);
         let databases = defers && layers().any(database_needs_open);
-        if clouds || databases {
+        let rasters = defers && layers().any(raster_needs_open);
+        if clouds || databases || rasters {
             use rustgis_data::source::remote::{check_still, current_still};
 
             if let Err(error) = check_still(&current_still()) {
@@ -430,9 +431,9 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
                 return Err(error);
             }
             let still = s.replacement_still();
-            (clouds.then(|| still.clone()), databases.then_some(still))
+            (clouds.then(|| still.clone()), databases.then(|| still.clone()), rasters.then_some(still))
         } else {
-            (None, None)
+            (None, None, None)
         }
     };
     s.exchange = None;
@@ -478,6 +479,22 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
             }
             for warning in warnings {
                 s.warn(warning);
+            }
+        });
+    }
+    // Its rasters read from their files start now, under its own generation, so the window shows
+    // the project at once and they land as it draws, with the status row's Cancel (#4383). Those
+    // the project holds decode here, as before.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(still) = deferred_rasters {
+        rustgis_data::source::remote::with_captured_still(Some(still), || {
+            for layer in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
+                if raster_needs_open(layer)
+                    && let Some(rl) = layer.raster.as_mut()
+                    && let Err(e) = rl.begin_reload()
+                {
+                    log::warn!("{}: {e}", layer.name);
+                }
             }
         });
     }
@@ -829,6 +846,13 @@ fn point_cloud_needs_open(layer: &rustgis_map::Layer) -> bool {
             && src.error.is_none()
             && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
     })
+}
+
+/// A saved raster a window reads off the frame once its project is in: one repair left unread
+/// ([`crate::project::raster_needs_read`]) and not failed already (its folder unknown).
+#[cfg(not(target_arch = "wasm32"))]
+fn raster_needs_open(layer: &rustgis_map::Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|rl| crate::project::raster_needs_read(rl) && rl.error.is_none())
 }
 
 /// A saved database layer a window opens off the frame ([`rustgis_map::source::open_databases`]).

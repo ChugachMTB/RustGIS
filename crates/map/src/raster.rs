@@ -130,6 +130,11 @@ pub struct RasterLayer {
     /// Why it couldn't be read in place has been said (see [`RasterLayer::error_unsaid`]).
     #[serde(skip)]
     error_said: bool,
+    /// Its last read was started without waiting ([`RasterLayer::begin_reload`]) and lands later:
+    /// its failure is said as one read in place is ([`RasterLayer::error_unsaid`]). Cleared as
+    /// another read starts.
+    #[serde(skip)]
+    background: bool,
     /// When reading its overview in place failed, for the read to be made again once its wait is
     /// over (see [`RasterLayer::read_failure`]).
     #[serde(skip)]
@@ -388,10 +393,18 @@ impl RasterLayer {
         })
     }
 
-    /// Whether the overview of a layer read in place, a local preview's or a web address's, is
-    /// still being read: value readers wait for it or say so, rather than finding no pixels.
+    /// Whether its pixels are still being read: the overview of a layer read in place (a local
+    /// preview's or a web address's), or a file read whole off the window as its project opened
+    /// ([`RasterLayer::begin_reload`]). Value readers wait for it or say so, rather than finding no
+    /// pixels.
     pub fn overview_reading(&self) -> bool {
-        self.is_reading() && self.reads_in_place()
+        self.is_reading()
+    }
+
+    /// Whether its pixels are on their way: being read, or read in place and not failed. What the
+    /// panes show for a layer with no pixels yet, rather than that they couldn't be read.
+    pub fn loading(&self) -> bool {
+        self.error.is_none() && (self.reads_in_place() || self.is_reading())
     }
 
     /// Whether a verified local grid is on the map while its complete overview loads.
@@ -406,9 +419,13 @@ impl RasterLayer {
         self.data.clone().ok_or_else(|| self.error.clone().unwrap_or_else(|| "the raster's data couldn't be read".into()))
     }
 
-    /// Checks a preview's background hold even while its map isn't being drawn.
+    /// Installs a read that has landed even while its map isn't being drawn (each frame, see the
+    /// engine's `notice_landed_rasters`): a local file's read off the window with Cancel (a
+    /// preview's background hold, or a file read whole as its project opened), so a project's
+    /// rasters land on maps not shown too, and the status row ends. A web address's overview, and
+    /// a download, land as their map draws.
     pub fn poll_preview_hold(&mut self) {
-        if self.has_pending_preview() {
+        if self.is_reading() && self.background && !self.in_place {
             self.poll_reload();
         }
     }
@@ -506,6 +523,7 @@ impl RasterLayer {
         self.look = None;
         self.pixels_said = false;
         self.error_said = false;
+        self.background = false;
         self.failed_at = None;
         self.failures = 0;
         self.lost_said = false;
@@ -591,6 +609,7 @@ impl RasterLayer {
             look: None,
             pixels_said: false,
             error_said: false,
+            background: false,
             failed_at: None,
             failures: 0,
             lost_said: false,
@@ -660,6 +679,7 @@ impl RasterLayer {
             look: None,
             pixels_said: false,
             error_said: false,
+            background: false,
             failed_at: None,
             failures: 0,
             lost_said: false,
@@ -729,6 +749,7 @@ impl RasterLayer {
             look: None,
             pixels_said: false,
             error_said: false,
+            background: false,
             failed_at: None,
             failures: 0,
             lost_said: false,
@@ -805,6 +826,7 @@ impl RasterLayer {
             look: None,
             pixels_said: false,
             error_said: false,
+            background: false,
             failed_at: None,
             failures: 0,
             lost_said: false,
@@ -904,8 +926,10 @@ impl RasterLayer {
         self.read_still = still.clone();
         self.overview_display = grid.map(|grid| OverviewDisplay::Opening(Arc::new(grid)));
         self.header_grid = HeaderGrid::default();
+        self.background = true;
         // Every overview read here offers Cancel, a preview's and one Reload Data or a project
-        // opened started (a web address's, or a file's read in place without a preview).
+        // opened started (a web address's, a file's read in place without a preview, or a file
+        // read whole off the window).
         #[cfg(not(target_arch = "wasm32"))]
         let _probe = {
             let progress =
@@ -1001,19 +1025,17 @@ impl RasterLayer {
         self.error = None;
         self.failed_at = None;
         self.failures = 0;
+        self.background = false;
         // A large tiled GeoTIFF on this computer is read in place, as a web address's is (#2761):
-        // asked each time it is read where the read is waited for (the probe reads the file's
-        // header), as the file may have been written again since; a read that isn't waited for
-        // keeps what was found. A scan laid by hand, a page, or a coordinate system given is read
-        // whole, as those apply to it.
-        if wait {
-            self.tiled = !self.in_place
-                && self.embedded.is_none()
-                && self.subdataset.is_none()
-                && self.crs.is_none()
-                && self.placement.is_none()
-                && self.path.as_deref().is_some_and(probed_tiled);
-        }
+        // asked each time it is read (the probe reads the file's header, on this thread), as the
+        // file may have been written again since. A scan laid by hand, a page, or a coordinate
+        // system given is read whole, as those apply to it.
+        self.tiled = !self.in_place
+            && self.embedded.is_none()
+            && self.subdataset.is_none()
+            && self.crs.is_none()
+            && self.placement.is_none()
+            && self.path.as_deref().is_some_and(probed_tiled);
         // Read in place: its overview, by the reader the app installed; waited for natively when
         // asked to (as a file is read), else landing later, as always in the browser. A local
         // file whose overview can't be read so after all is read whole, as it was added.
@@ -1094,6 +1116,21 @@ impl RasterLayer {
                     crate::source::wake();
                 }),
             );
+            return Ok(());
+        }
+        // Not waited for (a project the desktop opens, #4383): the file is read whole on a thread
+        // of its own and lands as the window draws its frames ([`RasterLayer::poll_preview_hold`]),
+        // with the status row's Cancel. Cancel reaches the read itself only where it reduces a
+        // large GeoTIFF; a smaller file, or another format, is read in one step that runs to its end.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !wait
+            && self.embedded.is_none()
+            && let Some(path) = self.path.clone()
+        {
+            let (subdataset, crs, placement) = (self.subdataset.clone(), self.crs.clone(), self.placement);
+            // Read with them, which says they are ignored; saved without them, as a read here is.
+            self.forget_ignored_options();
+            self.start_overview(|done| read_whole_off_frame(path, subdataset, crs, placement, done), None);
             return Ok(());
         }
         // A scan goes back where it was laid (a GeoTIFF opened `as` a scan is one again).
@@ -1259,10 +1296,11 @@ impl RasterLayer {
         }
     }
 
-    /// Why a layer read in place couldn't be read, the first time it is asked for after the read
-    /// failed, so it is said once (a project, an import or the browser read it after adding it).
+    /// Why a layer read in place, or one whose read was started without waiting, couldn't be read,
+    /// the first time it is asked for after the read failed or was cancelled, so it is said once (a
+    /// project, an import or the browser read it after adding it). A read waited for says its own.
     pub fn error_unsaid(&mut self) -> Option<String> {
-        if !self.reads_in_place() || self.error_said {
+        if !(self.reads_in_place() || self.background) || self.error_said {
             return None;
         }
         let e = self.error.clone()?;
@@ -1417,12 +1455,15 @@ impl RasterLayer {
             overview_display: _,
             header_grid: _,
             overview_progress: _,
-            read_still,
+            // What may stop its read, kept after the read: `opening` says one is under way. Every
+            // read keeps one, so a file read off the window would otherwise never be kept drawn.
+            read_still: _,
             read_generation: _,
             restyle,
             look,
             pixels_said: _,
             error_said: _,
+            background: _,
             failed_at: _,
             failures: _,
             lost_said: _,
@@ -1434,7 +1475,7 @@ impl RasterLayer {
             written: _,
             anonymous: _,
         } = self;
-        if *in_place || *tiled || opening.is_some() || read_still.is_some() || self.casts_shadows() {
+        if *in_place || *tiled || opening.is_some() || self.casts_shadows() {
             return None;
         }
         Some(RasterLook {
@@ -2119,17 +2160,7 @@ impl RasterLayer {
     ///   placed it gone) still opens, and says so, rather than being drawn at its stand-in near
     ///   0°, 0° without a word. (A source repaired to another file says nothing of the first.)
     fn read_placed(&self, path: &str, subdataset: Option<&str>, reopening: bool) -> rustgis_data::Result<Raster> {
-        use rustgis_data::raster::{read_path_unplaced, read_path_with};
-        let p = std::path::Path::new(path);
-        let crs = self.crs.as_deref();
-        if self.placement.is_some() {
-            return placed(read_path_unplaced(p, subdataset, crs)?, self.placement);
-        }
-        let mut r = read_path_with(p, subdataset, crs)?;
-        if reopening && !r.georeferenced {
-            r.lost.push("it has no coordinates now, though it had them when added: it is drawn at a stand-in place");
-        }
-        Ok(r)
+        read_placed(path, subdataset, self.crs.as_deref(), self.placement, reopening)
     }
 
     /// Drops the subdataset and coordinate system of an SRTM tile or DTED file read from its path
@@ -2141,6 +2172,58 @@ impl RasterLayer {
             self.subdataset = None;
             self.crs = None;
         }
+    }
+}
+
+/// [`RasterLayer::read_placed`] of a layer whose coordinate system is `crs` and placement
+/// `placement`, which needs no layer: for a read on a thread of its own too.
+fn read_placed(
+    path: &str,
+    subdataset: Option<&str>,
+    crs: Option<&str>,
+    placement: Option<[f64; 4]>,
+    reopening: bool,
+) -> rustgis_data::Result<Raster> {
+    use rustgis_data::raster::{read_path_unplaced, read_path_with};
+    let p = std::path::Path::new(path);
+    if placement.is_some() {
+        return placed(read_path_unplaced(p, subdataset, crs)?, placement);
+    }
+    let mut r = read_path_with(p, subdataset, crs)?;
+    if reopening && !r.georeferenced {
+        r.lost.push("it has no coordinates now, though it had them when added: it is drawn at a stand-in place");
+    }
+    Ok(r)
+}
+
+/// Reads a layer's file whole, as [`RasterLayer::reload`] reads it, on a thread of its own
+/// ([`RasterLayer::begin_reload`]), answering `done` there: under the caller's progress (its
+/// Cancel) and open guard (#4005). A thread the system refuses, or a read that panics, answers
+/// with an error.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_whole_off_frame(path: String, subdataset: Option<String>, crs: Option<String>, placement: Option<[f64; 4]>, done: OverviewRead) {
+    use rustgis_data::{open_guard, progress};
+    let probe = progress::current();
+    let guard = open_guard::current();
+    // Kept here too, so a thread that never starts still answers.
+    let done = Arc::new(Mutex::new(Some(done)));
+    let worker = done.clone();
+    let started = std::thread::Builder::new().name("Raster read".into()).spawn(move || {
+        open_guard::with_guard(guard, || {
+            let _probe = progress::install(probe);
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                read_placed(&path, subdataset.as_deref(), crs.as_deref(), placement, true).map(|r| (r, false)).map_err(|e| e.to_string())
+            }))
+            .unwrap_or_else(|_| Err(format!("{path}: reading the raster panicked")));
+            if let Some(done) = worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                done(answer);
+            }
+        })
+    });
+    if let Err(error) = started
+        && let Some(done) = done.lock().unwrap_or_else(|e| e.into_inner()).take()
+    {
+        done(Err(format!("could not start reading the raster: {error}")));
     }
 }
 
@@ -4471,6 +4554,7 @@ impl RasterLayer {
             look: _,
             pixels_said: _,
             error_said: _,
+            background: _,
             failed_at: _,
             failures: _,
             lost_said: _,
