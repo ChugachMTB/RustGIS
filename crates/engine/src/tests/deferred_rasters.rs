@@ -185,6 +185,28 @@ fn a_cancelled_raster_read_is_said_and_reload_data_reads_it() {
     assert!(raster(&s).data.is_some(), "{:?}", raster(&s).error);
 }
 
+/// A raster whose read off the window was cancelled stays unread when a later command repairs the
+/// project around what it adds (a layer file, an imported map): it isn't read again on the window,
+/// waited for, past the user's Cancel. Reload Data reads it (independent review of #4624).
+#[test]
+fn a_cancelled_raster_read_is_not_read_again_by_a_layer_file_added_later() {
+    let dir = dir("cancel-then-add");
+    let (path, _) = saved_project(&dir);
+    let mut s = window();
+    let release = open_held(&mut s, &path);
+    let id = s.map().layers[0].id;
+    raster(&s).cancel_overview();
+    release.send(()).unwrap();
+    frames_until_landed(&mut s);
+    let mut copy = s.map().layers[0].clone();
+    copy.name = "dem copy".into();
+    let file = String::from_utf8(crate::project::layer_file_bytes(&copy).unwrap()).unwrap();
+    s.run("layer.addLayerFile", &json!({"text": file})).unwrap();
+    let rl = s.map().layer(id).and_then(|l| l.raster.as_ref()).unwrap();
+    assert!(rl.data.is_none(), "the cancelled raster was read again, on the window, by a layer file added later");
+    assert!(rl.error.as_deref().is_some_and(|e| e.contains("cancelled")), "{:?}", rl.error);
+}
+
 #[test]
 fn a_project_opened_again_while_its_rasters_are_read_takes_only_its_own() {
     let dir = dir("replaced");

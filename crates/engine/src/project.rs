@@ -2597,9 +2597,15 @@ pub(crate) fn read_in_place(m: &mut Map) {
 
 /// A saved raster whose pixels are read from its file (or from the project) as its project opens:
 /// none yet and none being read, and not read in place ([`read_in_place`]) or from an S3 bucket,
-/// which wait for reads of their own.
+/// which wait for reads of their own. Nor one whose read off the window failed or was cancelled
+/// (#4383): Reload Data reads it again, not a later repair, waited for on the window.
 pub(crate) fn raster_needs_read(rl: &rustgis_map::raster::RasterLayer) -> bool {
-    rl.data.is_none() && !rl.is_reading() && !rl.in_place && !rl.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
+    let unread_off_window = rl.reads_off_window() && !rl.reads_in_place() && rl.error.is_some();
+    rl.data.is_none()
+        && !rl.is_reading()
+        && !rl.in_place
+        && !unread_off_window
+        && !rl.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
 }
 
 /// Whether a window leaves the raster of layer `name` unread as its project opens, for its file to
