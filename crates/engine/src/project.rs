@@ -167,6 +167,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
     "layout-extent-numbers",
+    "layout-map-graticule",
     "layout-extent-fill",
     "layout-frame-layer-shape",
     "layout-legend-order",
@@ -194,6 +195,7 @@ pub const CAPABILITIES: &[&str] = &[
     "unique-keep-order",
     CLASSES_OFF,
     FILL_LEVELS,
+    LINE_ARROWS,
     "tile-resampling",
     "layout-page-color",
     "layout-day-first-date",
@@ -255,6 +257,9 @@ pub(crate) const CLASSES_OFF: &str = "classes-switched-off";
 /// A polygon layer's fills or outlines kept at levels of their own (`FillLayer::level`,
 /// `Layer::fill_outline_level`, #882 piece 16b): an older reader would save the project without them.
 pub(crate) const FILL_LEVELS: &str = "fill-levels";
+/// A line drawn with an arrow along it (`LineStroke::arrow`, #882 piece 9b): an older reader
+/// would draw the stroke as a plain line and save the project without the arrow.
+pub(crate) const LINE_ARROWS: &str = "line-arrows";
 /// A point layer drawn displaced (`Aggregation::displacement`, #882 piece 8c): an older reader
 /// would draw it as bins and save it so.
 pub(crate) const POINT_DISPLACEMENT: &str = "point-displacement";
@@ -2373,6 +2378,9 @@ impl Project {
             // A map import defers only its database layers.
             (true, Some(_)) => p.repair(true, "while importing the maps", false, defer_point_clouds),
         };
+        // The label audit reads the text again, whole, with no check inside it: Cancel is looked at
+        // before it starts.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         p.read_notices = label_losses::notices_for_maps(text, &p, map_limit.is_some(), styles_only)?;
         // Drop shadows and outer glows not drawn as saved (#3734), each a loss: the maps' and, as the label audit
         // reads them, the offline snapshots' (not when only the maps or styles are imported).
@@ -2468,7 +2476,10 @@ impl Project {
     /// [`Project::load`], holding what the file names within `held`, as
     /// [`Project::from_json_within`].
     pub(crate) fn load_within(path: &Path, held: Option<Reach>, defer_point_clouds: bool) -> Result<(Project, Named), String> {
-        Self::load_with_reader(path, held, defer_point_clouds, read_file)
+        Self::load_with_reader(path, held, defer_point_clouds, |path, max| {
+            use std::io::Read;
+            read_file_and_handle(path, max, |reader, bytes, size| Counted::of(reader, size).read_to_end(bytes)).map(|(bytes, _, _)| bytes)
+        })
     }
 
     /// Opens as usual, hashing the bytes being read for desktop recovery when the file
@@ -2488,7 +2499,7 @@ impl Project {
                 // EOF check so reading an unchanged file doesn't grow the parser buffer.
                 let capacity = usize::try_from(size.saturating_add(1)).map_err(|_| io::ErrorKind::OutOfMemory)?;
                 bytes.try_reserve_exact(capacity).map_err(io::Error::other)?;
-                hash.track(reader).read_to_end(bytes)
+                hash.track(Counted::of(reader, size)).read_to_end(bytes)
             })?;
             if read_revision_matches(&file, &before, bytes.len() as u64) {
                 stamp = hash.stamp(&before);
@@ -2532,6 +2543,10 @@ impl Project {
             ));
         }
         let bytes = read(path, max)?;
+        // Parsing counts nothing it can measure: the progress shows it busy, and Cancel still
+        // stops it between a layer's rows (`rustgis_data::Features`) and before the label audit,
+        // which reads the text a second time without a check of its own ([`Project::read_json`]).
+        rustgis_data::progress::begin(0);
         let text = String::from_utf8(bytes).map_err(|_| format!("{} isn't a RustGIS project", path.display()))?;
         let dir = std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf));
         Self::read_json(&text, true, dir.as_deref(), true, None, held, defer_point_clouds, false)
@@ -2588,6 +2603,31 @@ pub(crate) fn read_file(path: &Path, max: u64) -> Result<Vec<u8>, String> {
 fn read_revision_matches(file: &std::fs::File, before: &std::fs::Metadata, size: u64) -> bool {
     use crate::observe::FileRevision;
     before.len() == size && FileRevision::of(before).is_some_and(|before| before.matches_handle(file))
+}
+
+/// A project file's reader that reads at most [`Counted::CHUNK`] bytes at a time, counting them
+/// for the progress and stopping once the run was cancelled ([`rustgis_data::progress`]): a
+/// project file can be a gigabyte, which the desktop reads on a thread of its own as it opens.
+struct Counted<R>(R);
+
+impl<R> Counted<R> {
+    const CHUNK: usize = 8 << 20;
+
+    /// Counts the reading of a file of `size` bytes.
+    fn of(reader: R, size: u64) -> Self {
+        rustgis_data::progress::begin(usize::try_from(size).unwrap_or(usize::MAX));
+        Self(reader)
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let end = buf.len().min(Self::CHUNK);
+        let n = self.0.read(buf.get_mut(..end).unwrap_or_default())?;
+        // Not `Interrupted`, which `read_to_end` would retry.
+        rustgis_data::progress::step(n).map_err(std::io::Error::other)?;
+        Ok(n)
+    }
 }
 
 fn read_file_and_handle(
