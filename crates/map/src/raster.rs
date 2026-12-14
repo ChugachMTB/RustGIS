@@ -226,6 +226,23 @@ pub fn read_together(layers: &mut [&mut RasterLayer], wait: bool) -> Vec<(usize,
 /// place (see [`read_together`]), installing them. Returns each failure, by its place in
 /// `layers`. In the browser, where nothing may wait, they land as the map draws.
 pub fn wait_for_reads(layers: &mut [&mut RasterLayer]) -> Vec<(usize, String)> {
+    wait_for_reads_ending(layers).into_iter().map(|u| (u.index, u.why)).collect()
+}
+
+/// A raster waited for ([`wait_for_reads_ending`]) that has no pixels: its place in the layers
+/// waited for, and why.
+#[derive(Debug, Clone)]
+pub struct Unread {
+    pub index: usize,
+    pub why: String,
+    /// Whether its read ended without them (failed, or cancelled from the status row), rather
+    /// than the wait (a Cancel of the waiter, two minutes gone): the layer is then one whose read
+    /// failed, as one that failed before the wait is.
+    pub read_failed: bool,
+}
+
+/// [`wait_for_reads`], saying which reads ended without their pixels.
+pub fn wait_for_reads_ending(layers: &mut [&mut RasterLayer]) -> Vec<Unread> {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = layers;
@@ -235,12 +252,12 @@ pub fn wait_for_reads(layers: &mut [&mut RasterLayer]) -> Vec<(usize, String)> {
     {
         let deadline = Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
         let mut failed = Vec::new();
-        for (i, l) in layers.iter_mut().enumerate() {
+        for (index, l) in layers.iter_mut().enumerate() {
             if l.reads_off_window()
                 && l.opening.is_some()
-                && let Err(e) = l.wait_for_read(deadline)
+                && let Err((why, read_failed)) = l.wait_for_read_ending(deadline)
             {
-                failed.push((i, e));
+                failed.push(Unread { index, why, read_failed });
             }
         }
         failed
@@ -1179,26 +1196,33 @@ impl RasterLayer {
     /// Waits (natively, until `deadline`) for a read under way, then installs it.
     #[cfg(not(target_arch = "wasm32"))]
     fn wait_for_read(&mut self, deadline: Instant) -> Result<(), String> {
+        self.wait_for_read_ending(deadline).map_err(|(e, _)| e)
+    }
+
+    /// [`RasterLayer::wait_for_read`], saying with an error whether the read ended without its
+    /// pixels ([`Unread::read_failed`]) rather than the wait.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_for_read_ending(&mut self, deadline: Instant) -> Result<(), (String, bool)> {
         let Some(slot) = self.opening.clone() else { return Ok(()) };
         let _waiting = WaitingForRead::new();
         loop {
-            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            rustgis_data::progress::check().map_err(|e| (e.to_string(), false))?;
             if let Err(e) = rustgis_data::source::remote::check_still(&self.read_still) {
                 self.opening = None;
                 self.fail(e.clone());
-                return Err(e);
+                return Err((e, false));
             }
             if let Some(result) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 self.opening = None;
                 self.land_read(result);
-                return self.error.clone().map_or(Ok(()), Err);
+                return self.error.clone().map_or(Ok(()), |e| Err((e, true)));
             }
             if Instant::now() >= deadline {
                 let address = self.path.clone().unwrap_or_default();
                 let e = format!("{address}: no answer in two minutes");
                 self.opening = None;
                 self.land_read(Err(e.clone()));
-                return Err(e);
+                return Err((e, false));
             }
             std::thread::sleep(web_time::Duration::from_millis(10));
         }
@@ -2268,11 +2292,16 @@ impl ReadTurn {
     }
 
     /// Takes the turn for the read whose Cancel is this thread's progress, once it is free or its
-    /// holder was asked to stop.
+    /// holder was asked to stop. A read asked to stop isn't given it, free or not.
     fn take() -> Result<ReadTurn, String> {
         let mine = rustgis_data::progress::current();
         Self::turns().waiting += 1;
         let taken = loop {
+            // Asked before each look at the turn: one given back as this read was cancelled
+            // waiting isn't taken, to read its file for nothing.
+            if let Err(e) = rustgis_data::progress::check() {
+                break Err(e.to_string());
+            }
             // The holder's Cancel is asked with the gate let go: a probe may take its time.
             let holder = Self::turns().holder.clone();
             let free = holder.as_ref().is_none_or(|(_, probe)| probe.as_ref().is_some_and(|p| p.cancelled()));
@@ -2283,11 +2312,6 @@ impl ReadTurn {
                 turns.holder = Some((n, mine));
                 break Ok(ReadTurn(n));
             }
-            drop(turns);
-            if let Err(e) = rustgis_data::progress::check() {
-                break Err(e.to_string());
-            }
-            let turns = Self::turns();
             let _ = Self::gate().1.wait_timeout(turns, web_time::Duration::from_millis(50));
         };
         Self::turns().waiting -= 1;
@@ -4773,17 +4797,47 @@ mod tests {
             let _probe = rustgis_data::progress::install(Some(probe));
             ReadTurn::take()
         };
+        // Cancelled once it has waited a while: not at once, which a free turn refuses too.
+        let soon = || Arc::new(Until(Instant::now() + web_time::Duration::from_millis(100)));
         let first_stops = stop(false);
         let first = take_under(first_stops.clone()).unwrap();
-        assert!(take_under(stop(true)).is_err(), "the turn is taken");
+        assert!(take_under(soon()).is_err(), "the turn is taken");
         first_stops.0.store(true, Ordering::Relaxed);
         // Given up after a while rather than waited for without end, should the turn stay taken.
         let second = take_under(Arc::new(Until(Instant::now() + web_time::Duration::from_secs(10))))
             .unwrap_or_else(|e| panic!("a read asked to stop kept its turn: {e}"));
         drop(first);
-        assert!(take_under(stop(true)).is_err(), "the second read holds the turn still");
+        assert!(take_under(soon()).is_err(), "the second read holds the turn still");
         drop(second);
-        assert!(take_under(stop(true)).is_ok(), "a turn given back is free again, without waiting");
+        assert!(take_under(soon()).is_ok(), "a turn given back is free again, without waiting");
+    }
+
+    /// A read cancelled before or as it waits its turn isn't given it, even when it is free by
+    /// then: it would read its file for nothing, as not every reader answers Cancel.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_cancelled_read_is_not_given_the_turn() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        fn take_under(probe: Arc<dyn rustgis_data::progress::Probe>) -> Result<ReadTurn, String> {
+            let _probe = rustgis_data::progress::install(Some(probe));
+            ReadTurn::take()
+        }
+        assert!(take_under(stop(true)).is_err(), "a cancelled read took a free turn");
+        let first = take_under(stop(false)).unwrap();
+        let waiting_stops = stop(false);
+        let waiter = {
+            let probe = waiting_stops.clone();
+            std::thread::Builder::new().spawn(move || take_under(probe).map(drop)).unwrap()
+        };
+        let deadline = Instant::now() + web_time::Duration::from_secs(30);
+        while ReadTurn::turns().waiting == 0 {
+            assert!(Instant::now() < deadline, "the read never waited for its turn");
+            std::thread::sleep(web_time::Duration::from_millis(5)); // test-wait: the read reaching the turn
+        }
+        // Cancelled, and the turn given back, while it waits.
+        waiting_stops.0.store(true, Ordering::Relaxed);
+        drop(first);
+        assert!(waiter.join().unwrap().is_err(), "a read cancelled as it waited took the turn given back");
     }
 
     /// A file read whole off the window isn't read while another read holds the turn.

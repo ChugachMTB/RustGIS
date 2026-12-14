@@ -67,13 +67,21 @@ fn failures(s: &Session) -> Vec<String> {
 }
 
 /// Holds the raster read's thread at its first look at Cancel until the test releases it, so the
-/// test sees the read under way. Other threads (a header probe's) pass.
-struct Hold(Mutex<Option<Receiver<()>>>);
+/// test sees the read under way. Every raster read thread that looks meanwhile waits too: another
+/// read waiting its turn looks at the holder's Cancel (`ReadTurn::take`), and all are named alike.
+/// Other threads (a header probe's) pass.
+struct Hold(Mutex<Held>);
+
+/// What releases the held read, and whether it has been.
+struct Held {
+    release: Receiver<()>,
+    let_go: bool,
+}
 
 impl Hold {
     fn new() -> (Arc<Hold>, Sender<()>) {
         let (release, held) = channel();
-        (Arc::new(Hold(Mutex::new(Some(held)))), release)
+        (Arc::new(Hold(Mutex::new(Held { release: held, let_go: false }))), release)
     }
 }
 
@@ -82,12 +90,41 @@ impl rustgis_data::progress::Probe for Hold {
         if std::thread::current().name() != Some("Raster read") {
             return false;
         }
-        let held = self.0.lock().unwrap().take();
+        // Kept locked through the wait, so a second look waits for the first's release.
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::replace(&mut held.let_go, true) {
+            return false;
+        }
         // test-wait: the test releases the read once it has looked at it under way.
-        held.is_some_and(|held| held.recv_timeout(std::time::Duration::from_secs(30)).is_err())
+        held.release.recv_timeout(std::time::Duration::from_secs(30)).is_err()
     }
     fn begin(&self, _: u64) {}
     fn advance(&self, _: u64) {}
+}
+
+/// Every raster read thread that looks at a held read's Cancel waits until it is let go, not only
+/// the first: another test's read, waiting its turn, looks at the holder's Cancel too
+/// (`ReadTurn::take`), and must not let the held read through early.
+#[test]
+fn a_held_read_holds_every_read_thread_until_it_is_let_go() {
+    use rustgis_data::progress::Probe as _;
+    let (hold, release) = Hold::new();
+    let (done, finished) = channel();
+    let threads: Vec<_> = (0..2)
+        .map(|_| {
+            let (hold, done) = (hold.clone(), done.clone());
+            std::thread::Builder::new().name("Raster read".into()).spawn(move || done.send(hold.cancelled()).unwrap()).unwrap()
+        })
+        .collect();
+    // test-wait: neither thread may pass before the release; a quarter second shows one that does.
+    let early = finished.recv_timeout(std::time::Duration::from_millis(250));
+    release.send(()).unwrap();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert!(early.is_err(), "a read thread passed the hold before it was let go");
+    let passed: Vec<bool> = finished.try_iter().collect();
+    assert_eq!(passed, [false, false], "once let go, neither read is cancelled");
 }
 
 /// Opens `path` in `s` with its raster reads held until `release` is sent.
@@ -251,12 +288,19 @@ fn an_agent_that_opens_a_project_has_its_rasters_for_its_next_call() {
 /// and from a window whose files are held as it opens and let go only once something waits for
 /// them: the export, as it waits. Gives both images.
 fn exported_while_read_and_after(dir: &Dir, path: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
-    use std::sync::atomic::{AtomicBool, Ordering};
     let params = |name: &str| json!({"path": dir.0.join(name), "width": 64, "height": 48});
     let mut line = Session::new(Project::default());
     line.run("project.open", &json!({"path": path})).unwrap();
     line.run("share.exportMap", &params("line.png")).unwrap();
     let mut s = window();
+    exported_as_reads_are_let_go(&mut s, path, &params("window.png")).unwrap();
+    (std::fs::read(dir.0.join("window.png")).unwrap(), std::fs::read(dir.0.join("line.png")).unwrap())
+}
+
+/// Opens `path` in the window `s` with its files held as it opens, and exports its map with
+/// `params`, letting the files go only once something waits for them: the export, as it waits.
+fn exported_as_reads_are_let_go(s: &mut Session, path: &std::path::Path, params: &Value) -> Result<Value, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let held = crate::map::raster::hold_whole_reads();
     s.run("project.open", &json!({"path": path})).unwrap();
     assert!(raster(&s).is_reading());
@@ -272,11 +316,10 @@ fn exported_while_read_and_after(dir: &Dir, path: &std::path::Path) -> (Vec<u8>,
             })
             .unwrap()
     };
-    let exported = s.run("share.exportMap", &params("window.png"));
+    let exported = s.run("share.exportMap", params);
     finished.store(true, Ordering::Relaxed);
     watcher.join().unwrap();
-    exported.unwrap();
-    (std::fs::read(dir.0.join("window.png")).unwrap(), std::fs::read(dir.0.join("line.png")).unwrap())
+    exported
 }
 
 /// A project of the DEM as its terrain, hidden as a terrain's DEM usually is, the map pitched, and
@@ -349,4 +392,34 @@ fn a_map_whose_raster_could_not_be_read_still_exports() {
     frames_until_landed(&mut s);
     assert!(raster(&s).error.is_some());
     s.run("share.exportMap", &json!({"path": dir.0.join("window.png"), "width": 64, "height": 48})).unwrap();
+}
+
+/// A raster whose read fails (its file gone) while an export waits for it is drawn as one whose
+/// read failed before the export: without it, the map still exported and the failure said once.
+#[test]
+fn a_raster_whose_read_fails_as_an_export_waits_for_it_still_exports() {
+    let dir = dir("gone-waited");
+    let (path, tif) = saved_project(&dir);
+    std::fs::remove_file(&tif).unwrap();
+    let mut s = window();
+    let out = dir.0.join("window.png");
+    let exported = exported_as_reads_are_let_go(&mut s, &path, &json!({"path": out, "width": 64, "height": 48}));
+    exported.unwrap_or_else(|e| panic!("a read that failed as the export waited refused the export: {e}"));
+    assert!(out.exists() && raster(&s).error.is_some(), "{:?}", raster(&s).error);
+    s.notice_landed_rasters();
+    let said = failures(&s);
+    assert_eq!(said.len(), 1, "{said:?}");
+}
+
+/// A terrain DEM whose read fails as an export waits for it refuses the export, as one that
+/// failed before it does: the map isn't drawn flat without a word.
+#[test]
+fn a_terrain_dem_whose_read_fails_as_an_export_waits_for_it_refuses_the_export() {
+    let dir = dir("gone-terrain");
+    let path = saved_terrain_project(&dir, false);
+    std::fs::remove_file(dir.0.join("dem.tif")).unwrap();
+    let mut s = window();
+    let out = dir.0.join("window.png");
+    let error = exported_as_reads_are_let_go(&mut s, &path, &json!({"path": out, "width": 64, "height": 48})).unwrap_err();
+    assert!(error.contains("dem: ") && !out.exists(), "{error}");
 }

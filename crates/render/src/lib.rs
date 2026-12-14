@@ -12789,9 +12789,15 @@ fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)
                 (raster.is_reading() && raster.reads_off_window()).then_some(((l.id, &l.name), raster))
             })
             .unzip();
-        for (i, reason) in rustgis_map::raster::wait_for_reads(&mut rasters) {
-            if let Some(&(id, name)) = layers.get(i) {
-                errors.push((id, format!("{name}: {reason}")));
+        for unread in rustgis_map::raster::wait_for_reads_ending(&mut rasters) {
+            // A file read whole whose read failed as this waited is drawn as one that failed
+            // before it, without it (see `render_frame_attempt`); one this depends on is refused
+            // below, as it is then. A read in place, or a wait that ended first, is refused.
+            if unread.read_failed && rasters.get(unread.index).is_some_and(|r| !r.reads_in_place()) {
+                continue;
+            }
+            if let Some(&(id, name)) = layers.get(unread.index) {
+                errors.push((id, format!("{name}: {}", unread.why)));
             }
         }
     }
