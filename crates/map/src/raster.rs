@@ -223,8 +223,10 @@ pub fn read_together(layers: &mut [&mut RasterLayer], wait: bool) -> Vec<(usize,
 }
 
 /// Waits (natively; at most two minutes for all) for the overviews of `layers` being read in
-/// place (see [`read_together`]), installing them. Returns each failure, by its place in
-/// `layers`. In the browser, where nothing may wait, they land as the map draws.
+/// place (see [`read_together`]), and for the files read whole off the window as their project
+/// opened until they land, installing them. Each wait ends at a Cancel or the project replaced.
+/// Returns each failure, by its place in `layers`. In the browser, where nothing may wait, they
+/// land as the map draws.
 pub fn wait_for_reads(layers: &mut [&mut RasterLayer]) -> Vec<(usize, String)> {
     wait_for_reads_ending(layers).into_iter().map(|u| (u.index, u.why)).collect()
 }
@@ -406,6 +408,13 @@ impl RasterLayer {
     /// ([`RasterLayer::begin_reload`]). An export waits for either ([`wait_for_reads`]).
     pub fn reads_off_window(&self) -> bool {
         self.reads_in_place() || self.background
+    }
+
+    /// Whether its pixels come from a file on this computer read whole off the window, as its
+    /// project opened ([`read_whole_off_frame`]): not read in place.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reads_whole_off_window(&self) -> bool {
+        self.background && !self.reads_in_place()
     }
 
     /// Geometry and band metadata for drawing. While a linked layer has no overview,
@@ -1217,7 +1226,10 @@ impl RasterLayer {
                 self.land_read(result);
                 return self.error.clone().map_or(Ok(()), |e| Err((e, true)));
             }
-            if Instant::now() >= deadline {
+            // A file on this computer read whole off the window may wait its turn behind others,
+            // or take long on a large file: waited for until it lands, a Cancel or the project
+            // replaced, not for a server's answer.
+            if Instant::now() >= deadline && !self.reads_whole_off_window() {
                 let address = self.path.clone().unwrap_or_default();
                 let e = format!("{address}: no answer in two minutes");
                 self.opening = None;
@@ -4838,6 +4850,40 @@ mod tests {
         waiting_stops.0.store(true, Ordering::Relaxed);
         drop(first);
         assert!(waiter.join().unwrap().is_err(), "a read cancelled as it waited took the turn given back");
+    }
+
+    /// A file read whole off the window is waited for without the two minutes a read in place is
+    /// given: one waiting its turn behind others, or reading a large file, isn't given up for being
+    /// slow.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_read_whole_is_waited_for_past_the_overview_deadline() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("late", 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-read-late-{}.tif", std::process::id()));
+        std::fs::write(&path, rustgis_data::raster::geotiff::write(&r, 0).unwrap()).unwrap();
+        let mut layer = RasterLayer::from_path(r, path.to_string_lossy());
+        let held = ReadTurn::take().unwrap();
+        layer.begin_reload().unwrap();
+        // The turn is let go once the wait below is under way, its deadline long gone.
+        let finished = Arc::new(AtomicBool::new(false));
+        let letting_go = {
+            let finished = finished.clone();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    while reads_waited_for() == 0 && !finished.load(Ordering::Relaxed) {
+                        std::thread::sleep(web_time::Duration::from_millis(1)); // test-wait: the wait getting under way
+                    }
+                    drop(held);
+                })
+                .unwrap()
+        };
+        let waited = layer.wait_for_read(Instant::now());
+        finished.store(true, Ordering::Relaxed);
+        letting_go.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(waited.is_ok() && layer.data.is_some(), "{waited:?}");
     }
 
     /// A file read whole off the window isn't read while another read holds the turn.
