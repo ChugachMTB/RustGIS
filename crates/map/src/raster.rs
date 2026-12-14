@@ -2308,11 +2308,14 @@ impl Drop for ReadTurn {
 }
 
 /// How many waits for a read ([`RasterLayer::wait_for_read`]) are under way.
+#[cfg(not(target_arch = "wasm32"))]
 static WAITING_FOR_READS: AtomicU64 = AtomicU64::new(0);
 
 /// One of [`WAITING_FOR_READS`], until it is dropped.
+#[cfg(not(target_arch = "wasm32"))]
 struct WaitingForRead;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WaitingForRead {
     fn new() -> WaitingForRead {
         WAITING_FOR_READS.fetch_add(1, Ordering::Relaxed);
@@ -2320,6 +2323,7 @@ impl WaitingForRead {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for WaitingForRead {
     fn drop(&mut self) {
         WAITING_FOR_READS.fetch_sub(1, Ordering::Relaxed);
@@ -2328,6 +2332,7 @@ impl Drop for WaitingForRead {
 
 /// How many waits for a raster's read are under way (an export's, a command's): for tests that
 /// let a held read go once something waits for it, whatever the computer's speed.
+#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub fn reads_waited_for() -> u64 {
     WAITING_FOR_READS.load(Ordering::Relaxed)
