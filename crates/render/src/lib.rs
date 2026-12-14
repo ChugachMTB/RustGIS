@@ -6729,10 +6729,11 @@ fn render_frame_attempt(
         }
         if let Some(rl) = &layer.raster {
             let preview = rl.data.is_none();
-            // A file still read whole off the window (a project just opened) is pending as one read
-            // in place is, rather than left out without a word: an export waits for both before it
-            // draws (`export_overviews`).
-            if preview && full_res_rasters && rl.reads_off_window() {
+            // A raster still being read, whether in place or whole off the window (a project just
+            // opened), is pending rather than left out without a word: an export that may wait
+            // waits for it first (`export_overviews`). One read whole that failed or was cancelled
+            // is drawn as on the command line, without it.
+            if preview && full_res_rasters && (rl.reads_in_place() || rl.is_reading()) {
                 if rl.is_reading() {
                     tile_out.pending = true;
                     tile_out.pending_in_place.push(layer.id);

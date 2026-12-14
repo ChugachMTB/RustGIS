@@ -418,9 +418,10 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
     };
     #[cfg(not(target_arch = "wasm32"))]
     let in_steps = {
-        // A task's, a notebook's, a script's or a plugin's next step may read its rasters, and no
-        // frame lands them between steps: read here, waited for, as before #4383.
-        let in_steps = s.task_running || s.notebook_running || s.steps_running > 0;
+        // A task's, a notebook's, a script's or a plugin's next step, or an agent's next call (the
+        // Assistant's, an MCP client's), may read its rasters, and no frame lands them before it:
+        // read here, waited for, as before #4383. Only the user's own open shows first.
+        let in_steps = s.task_running || s.notebook_running || s.steps_running > 0 || !s.policy_user();
         if defer_point_clouds(s) && in_steps {
             for layer in p.maps.iter_mut().flat_map(|m| &mut m.layers) {
                 if raster_needs_open(layer)

@@ -210,16 +210,6 @@ fn a_raster_file_gone_since_the_project_was_saved_is_said_once() {
     assert!(said[0].starts_with("dem: couldn't be read: "), "{}", said[0]);
 }
 
-/// Lets a held read go after a moment, from another thread, while the test's command waits for it.
-fn release_soon(release: Sender<()>) -> std::thread::JoinHandle<()> {
-    std::thread::Builder::new()
-        .spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300)); // test-wait: the command reaches its wait before the read is let go
-            let _ = release.send(());
-        })
-        .unwrap()
-}
-
 /// A script whose first line opens a project and whose next reads its raster: no frame lands the
 /// raster between its lines, so the open reads it, waited for, as before #4383.
 #[test]
@@ -233,41 +223,130 @@ fn a_script_that_opens_a_project_has_its_rasters_for_its_next_line() {
     assert!(rl.data.is_some() && !rl.is_reading(), "{:?}", rl.error);
 }
 
-/// An export of a map whose raster is still being read waits for it, as for one read in place.
+/// An agent's calls (the Assistant's, an MCP client's) come one by one, with no frame between
+/// them: an agent that opens a project has its rasters for its next call, as before #4383.
 #[test]
-fn an_export_waits_for_a_raster_still_being_read() {
-    let dir = dir("export");
+fn an_agent_that_opens_a_project_has_its_rasters_for_its_next_call() {
+    use crate::policy::{Call, Effects, Revocation, Scope};
+    struct Live;
+    impl Revocation for Live {
+        fn allows(&self, _: Effects) -> bool {
+            true
+        }
+    }
+    let dir = dir("agent");
     let (path, _) = saved_project(&dir);
     let mut s = window();
-    let release = open_held(&mut s, &path);
-    assert!(raster(&s).is_reading());
-    let releaser = release_soon(release);
-    let out = dir.0.join("map.png");
-    s.run("share.exportMap", &json!({"path": out, "width": 64, "height": 48})).unwrap();
-    releaser.join().unwrap();
-    assert!(raster(&s).data.is_some(), "the export waited for it: {:?}", raster(&s).error);
-    assert!(out.exists());
+    let scope = Scope::assistant(4383, Arc::new(Live));
+    // Opening a project asks the user first; approved, it runs in the agent's scope.
+    let open = Call::command("project.open", json!({"path": path}));
+    let crate::policy::Outcome::NeedsApproval(asked) = s.review(&scope, &open) else { panic!("opening a project asks the user") };
+    s.run_permitted(scope.clone(), asked.allow(), &open).unwrap();
+    s.run_scoped(scope, &Call::command("raster.symbology", json!({"type": "shadedRelief"}))).unwrap();
+    let rl = raster(&s);
+    assert!(rl.data.is_some() && !rl.is_reading(), "{:?}", rl.error);
 }
 
-/// The terrain's DEM is hidden, as it usually is, and still being read: the export waits for it
-/// rather than drawing the map flat without a word.
-#[test]
-fn an_export_waits_for_a_hidden_terrain_dem_still_being_read() {
-    let dir = dir("terrain");
+/// Exports `path`'s map, 64 by 48, from the command line, which reads its rasters as it opens,
+/// and from a window whose files are held as it opens and let go only once something waits for
+/// them: the export, as it waits. Gives both images.
+fn exported_while_read_and_after(dir: &Dir, path: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let params = |name: &str| json!({"path": dir.0.join(name), "width": 64, "height": 48});
+    let mut line = Session::new(Project::default());
+    line.run("project.open", &json!({"path": path})).unwrap();
+    line.run("share.exportMap", &params("line.png")).unwrap();
+    let mut s = window();
+    let held = crate::map::raster::hold_whole_reads();
+    s.run("project.open", &json!({"path": path})).unwrap();
+    assert!(raster(&s).is_reading());
+    let finished = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let finished = finished.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                while crate::map::raster::reads_waited_for() == 0 && !finished.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: the export reaching its wait
+                }
+                drop(held);
+            })
+            .unwrap()
+    };
+    let exported = s.run("share.exportMap", &params("window.png"));
+    finished.store(true, Ordering::Relaxed);
+    watcher.join().unwrap();
+    exported.unwrap();
+    (std::fs::read(dir.0.join("window.png")).unwrap(), std::fs::read(dir.0.join("line.png")).unwrap())
+}
+
+/// A project of the DEM as its terrain, hidden as a terrain's DEM usually is, the map pitched, and
+/// the same file shown as an image draped on it when `image`.
+fn saved_terrain_project(dir: &Dir, image: bool) -> std::path::PathBuf {
     let tif = dir.0.join("dem.tif");
     std::fs::write(&tif, geotiff::write(&dem(), 0).unwrap()).unwrap();
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": tif})).unwrap();
     s.run("map.terrain", &json!({"layer": "dem"})).unwrap();
     s.run("layer.visibility", &json!({"layer": "dem", "visible": false})).unwrap();
+    if image {
+        s.run("layer.addData", &json!({"path": tif})).unwrap();
+        s.run("layer.zoomTo", &json!({"layer": "dem"})).unwrap();
+    }
     s.run("map.setPitch", &json!({"pitch": 45})).unwrap();
     let path = dir.0.join("project.rgis");
     s.run("project.save", &json!({"path": path})).unwrap();
+    path
+}
+
+/// An export of a map whose raster is still being read waits for it, as for one read in place,
+/// and draws it as the command line does.
+#[test]
+fn an_export_waits_for_a_raster_still_being_read() {
+    let dir = dir("export");
+    let (path, _) = saved_project(&dir);
+    let (window, line) = exported_while_read_and_after(&dir, &path);
+    assert!(window == line, "the window's export drew the raster as the command line's does");
+}
+
+/// The terrain's DEM is hidden and still being read: the export waits for it rather than drawing
+/// the map flat without a word.
+#[test]
+fn an_export_waits_for_a_hidden_terrain_dem_still_being_read() {
+    let dir = dir("terrain");
+    let path = saved_terrain_project(&dir, true);
+    let (window, line) = exported_while_read_and_after(&dir, &path);
+    assert!(window == line, "the window's export drew the terrain as the command line's does");
+}
+
+/// Drawn where it may not wait (the interface's thread), an export of a map whose hidden terrain
+/// DEM is still being read says so and isn't written, rather than being drawn flat without a word.
+#[test]
+fn an_export_that_may_not_wait_says_its_terrain_dem_is_still_being_read() {
+    let dir = dir("nowait");
+    let path = saved_terrain_project(&dir, false);
     let mut s = window();
     let release = open_held(&mut s, &path);
-    assert!(raster(&s).is_reading() && s.map().view.terrain.is_some() && !s.map().layers[0].visible);
-    let releaser = release_soon(release);
-    s.run("share.exportMap", &json!({"path": dir.0.join("map.png"), "width": 64, "height": 48})).unwrap();
-    releaser.join().unwrap();
-    assert!(raster(&s).data.is_some(), "the export waited for its terrain: {:?}", raster(&s).error);
+    crate::render::on_the_interface_thread();
+    let out = dir.0.join("map.png");
+    let refused = s.run("share.exportMap", &json!({"path": out, "width": 64, "height": 48}));
+    let _ = release.send(());
+    let error = refused.unwrap_err();
+    assert!(error.contains("dem: ") && !out.exists(), "{error}");
+}
+
+/// A raster whose read failed (its file gone) is drawn as on the command line, without it: the
+/// map is still exported, from the window as from the command line.
+#[test]
+fn a_map_whose_raster_could_not_be_read_still_exports() {
+    let dir = dir("gone-export");
+    let (path, tif) = saved_project(&dir);
+    std::fs::remove_file(&tif).unwrap();
+    let mut line = Session::new(Project::default());
+    line.run("project.open", &json!({"path": path})).unwrap();
+    line.run("share.exportMap", &json!({"path": dir.0.join("line.png"), "width": 64, "height": 48})).unwrap();
+    let mut s = window();
+    s.run("project.open", &json!({"path": path})).unwrap();
+    frames_until_landed(&mut s);
+    assert!(raster(&s).error.is_some());
+    s.run("share.exportMap", &json!({"path": dir.0.join("window.png"), "width": 64, "height": 48})).unwrap();
 }
