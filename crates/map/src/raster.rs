@@ -2242,35 +2242,181 @@ fn read_placed(
     Ok(r)
 }
 
-/// Reads a layer's file whole, as [`RasterLayer::reload`] reads it, on a thread of its own
+/// Reads a layer's file whole, as [`RasterLayer::reload`] reads it, off the window
 /// ([`RasterLayer::begin_reload`]), answering `done` there: under the caller's progress (its
-/// Cancel) and open guard (#4005). A thread the system refuses, or a read that panics, answers
-/// with an error.
+/// Cancel) and open guard (#4005). Queued for one of at most [`WHOLE_READERS`] threads, however
+/// many files a project has. A read asked to stop as it waits (Cancel, its project replaced) is
+/// answered so at once. A thread the system refuses, with none left to read the queue, or a read
+/// that panics, answers with an error.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_whole_off_frame(path: String, subdataset: Option<String>, crs: Option<String>, placement: Option<[f64; 4]>, done: OverviewRead) {
-    use rustgis_data::{open_guard, progress};
-    let probe = progress::current();
-    let guard = open_guard::current();
-    // Kept here too, so a thread that never starts still answers.
-    let done = Arc::new(Mutex::new(Some(done)));
-    let worker = done.clone();
-    let started = std::thread::Builder::new().name("Raster read".into()).spawn(move || {
-        open_guard::with_guard(guard, || {
-            let _probe = progress::install(probe);
-            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _turn = ReadTurn::take()?;
-                read_placed(&path, subdataset.as_deref(), crs.as_deref(), placement, true).map(|r| (r, false)).map_err(|e| e.to_string())
+    let (probe, still, guard) =
+        (rustgis_data::progress::current(), rustgis_data::source::remote::current_still(), rustgis_data::open_guard::current());
+    let start = {
+        let mut reads = WholeReads::lock();
+        reads.given += 1;
+        let id = reads.given;
+        reads.queue.push_back(WholeRead { id, path, subdataset, crs, placement, probe, still, guard, done: Some(done) });
+        let start = reads.readers < WHOLE_READERS;
+        if start {
+            reads.readers += 1;
+        }
+        start
+    };
+    if !start {
+        return;
+    }
+    let started = std::thread::Builder::new().name("Raster read".into()).spawn(WholeReads::read);
+    if let Err(error) = started {
+        // Answered here when no other thread is left to read them.
+        let refused = {
+            let mut reads = WholeReads::lock();
+            reads.readers = reads.readers.saturating_sub(1);
+            if reads.readers == 0 { std::mem::take(&mut reads.queue) } else { std::collections::VecDeque::new() }
+        };
+        for mut read in refused {
+            read.answer(Err(format!("could not start reading the raster: {error}")));
+        }
+    }
+}
+
+/// How many threads read files whole off the window at most ([`read_whole_off_frame`]): one
+/// reads, while a second starts the next file once a read asked to stop gives its turn up yet
+/// runs to its end, as not every reader answers Cancel ([`ReadTurn`]). A thread each would wait
+/// by the hundred for a project of many tiles.
+#[cfg(not(target_arch = "wasm32"))]
+const WHOLE_READERS: usize = 2;
+
+/// A file waiting to be read whole off the window ([`read_whole_off_frame`]).
+#[cfg(not(target_arch = "wasm32"))]
+struct WholeRead {
+    id: u64,
+    path: String,
+    subdataset: Option<String>,
+    crs: Option<String>,
+    placement: Option<[f64; 4]>,
+    probe: Option<Arc<dyn rustgis_data::progress::Probe>>,
+    still: Option<rustgis_data::source::remote::Still>,
+    guard: Option<rustgis_data::open_guard::Guard>,
+    done: Option<OverviewRead>,
+}
+
+/// What a waiting read is asked by: its Cancel, and whether its project is still the one open.
+#[cfg(not(target_arch = "wasm32"))]
+type Look = (Option<Arc<dyn rustgis_data::progress::Probe>>, Option<rustgis_data::source::remote::Still>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WholeRead {
+    fn look(&self) -> Look {
+        (self.probe.clone(), self.still.clone())
+    }
+
+    /// Why it isn't to be read: a Cancel, its project replaced.
+    fn stopped((probe, still): &Look) -> Option<String> {
+        if probe.as_ref().is_some_and(|p| p.cancelled()) {
+            return Some(rustgis_data::DataError::Cancelled.to_string());
+        }
+        rustgis_data::source::remote::check_still(still).err()
+    }
+
+    fn answer(&mut self, answer: Result<(Raster, bool), String>) {
+        if let Some(done) = self.done.take() {
+            done(answer);
+        }
+    }
+
+    /// Reads it holding `turn`, under its Cancel and open guard, and answers.
+    fn read(mut self, turn: ReadTurn) {
+        let guard = self.guard.take();
+        let probe = self.probe.clone();
+        let answer = rustgis_data::open_guard::with_guard(guard, || {
+            let _probe = rustgis_data::progress::install(probe);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _turn = turn;
+                read_placed(&self.path, self.subdataset.as_deref(), self.crs.as_deref(), self.placement, true)
+                    .map(|r| (r, false))
+                    .map_err(|e| e.to_string())
             }))
-            .unwrap_or_else(|_| Err(format!("{path}: reading the raster panicked")));
-            if let Some(done) = worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                done(answer);
+            .unwrap_or_else(|_| Err(format!("{}: reading the raster panicked", self.path)))
+        });
+        self.answer(answer);
+    }
+}
+
+/// Answered even when dropped unread (its reader's thread ended), so nothing waits for it forever.
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for WholeRead {
+    fn drop(&mut self) {
+        self.answer(Err(format!("{}: the raster's read ended before it was read", self.path)));
+    }
+}
+
+/// The files waiting to be read whole off the window, and how many threads read them.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct WholeReads {
+    queue: std::collections::VecDeque<WholeRead>,
+    readers: usize,
+    given: u64,
+}
+
+/// What a reader does next ([`WholeReads::next`]).
+#[cfg(not(target_arch = "wasm32"))]
+enum Next {
+    Read(WholeRead, ReadTurn),
+    Wait,
+    End,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WholeReads {
+    fn lock() -> std::sync::MutexGuard<'static, WholeReads> {
+        static Q: std::sync::OnceLock<Mutex<WholeReads>> = std::sync::OnceLock::new();
+        Q.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A reader's thread: reads the queue in turn until it is empty.
+    fn read() {
+        loop {
+            let (stopped, next) = Self::next();
+            for (mut read, why) in stopped {
+                read.answer(Err(why));
             }
-        })
-    });
-    if let Err(error) = started
-        && let Some(done) = done.lock().unwrap_or_else(|e| e.into_inner()).take()
-    {
-        done(Err(format!("could not start reading the raster: {error}")));
+            match next {
+                Next::Read(read, turn) => read.read(turn),
+                Next::Wait => ReadTurn::wait(),
+                Next::End => return,
+            }
+        }
+    }
+
+    /// The reads asked to stop as they waited, to answer so, and what to do next: read the first
+    /// still to read when the turn is free, else wait for it, or end with none left. Their Cancel
+    /// is asked with the queue let go, as a probe may take its time.
+    fn next() -> (Vec<(WholeRead, String)>, Next) {
+        let looks: Vec<(u64, Look)> = Self::lock().queue.iter().map(|r| (r.id, r.look())).collect();
+        let stopping: Vec<(u64, String)> = looks.iter().filter_map(|(id, look)| WholeRead::stopped(look).map(|why| (*id, why))).collect();
+        let first = looks.into_iter().find(|(id, _)| !stopping.iter().any(|(s, _)| s == id));
+        let turn = first.and_then(|(id, (probe, _))| ReadTurn::try_take(probe).map(|turn| (id, turn)));
+        let mut reads = Self::lock();
+        let mut stopped = Vec::new();
+        for (id, why) in stopping {
+            if let Some(read) = reads.queue.iter().position(|r| r.id == id).and_then(|i| reads.queue.remove(i)) {
+                stopped.push((read, why));
+            }
+        }
+        // A read another reader answered meanwhile gives its turn back, as `turn` drops.
+        let read =
+            turn.and_then(|(id, turn)| reads.queue.iter().position(|r| r.id == id).and_then(|i| reads.queue.remove(i)).map(|r| (r, turn)));
+        let next = match read {
+            Some((read, turn)) => Next::Read(read, turn),
+            None if reads.queue.is_empty() => {
+                reads.readers = reads.readers.saturating_sub(1);
+                Next::End
+            }
+            None => Next::Wait,
+        };
+        (stopped, next)
     }
 }
 
@@ -2307,27 +2453,40 @@ impl ReadTurn {
     /// holder was asked to stop. A read asked to stop isn't given it, free or not.
     fn take() -> Result<ReadTurn, String> {
         let mine = rustgis_data::progress::current();
-        Self::turns().waiting += 1;
-        let taken = loop {
+        loop {
             // Asked before each look at the turn: one given back as this read was cancelled
             // waiting isn't taken, to read its file for nothing.
-            if let Err(e) = rustgis_data::progress::check() {
-                break Err(e.to_string());
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            if let Some(turn) = Self::try_take(mine.clone()) {
+                return Ok(turn);
             }
-            // The holder's Cancel is asked with the gate let go: a probe may take its time.
-            let holder = Self::turns().holder.clone();
-            let free = holder.as_ref().is_none_or(|(_, probe)| probe.as_ref().is_some_and(|p| p.cancelled()));
-            let mut turns = Self::turns();
-            if free && turns.holder.as_ref().map(|(n, _)| *n) == holder.map(|(n, _)| n) {
-                turns.given += 1;
-                let n = turns.given;
-                turns.holder = Some((n, mine));
-                break Ok(ReadTurn(n));
-            }
-            let _ = Self::gate().1.wait_timeout(turns, web_time::Duration::from_millis(50));
-        };
-        Self::turns().waiting -= 1;
-        taken
+            Self::wait();
+        }
+    }
+
+    /// The turn for the read whose Cancel is `mine`, if it is free or its holder was asked to
+    /// stop: one look, without waiting.
+    fn try_take(mine: Option<Arc<dyn rustgis_data::progress::Probe>>) -> Option<ReadTurn> {
+        // The holder's Cancel is asked with the gate let go: a probe may take its time.
+        let holder = Self::turns().holder.clone();
+        let free = holder.as_ref().is_none_or(|(_, probe)| probe.as_ref().is_some_and(|p| p.cancelled()));
+        let mut turns = Self::turns();
+        if !free || turns.holder.as_ref().map(|(n, _)| *n) != holder.map(|(n, _)| n) {
+            return None;
+        }
+        turns.given += 1;
+        let n = turns.given;
+        turns.holder = Some((n, mine));
+        Some(ReadTurn(n))
+    }
+
+    /// Waits for the turn to be given back, or a while (its holder may be asked to stop, or a
+    /// waiting read): counted among those waiting meanwhile.
+    fn wait() {
+        let mut turns = Self::turns();
+        turns.waiting += 1;
+        let (mut turns, _) = Self::gate().1.wait_timeout(turns, web_time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner());
+        turns.waiting = turns.waiting.saturating_sub(1);
     }
 }
 
@@ -4850,6 +5009,52 @@ mod tests {
         waiting_stops.0.store(true, Ordering::Relaxed);
         drop(first);
         assert!(waiter.join().unwrap().is_err(), "a read cancelled as it waited took the turn given back");
+    }
+
+    /// Many files read whole off the window (a project of hundreds of tiles) wait for their turn
+    /// on at most two threads, not a thread each; one cancelled as it waits is answered at once,
+    /// though the turn is still held, and the others are all read once it is let go.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn files_read_whole_wait_on_a_few_threads() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("many", 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-read-many-{}.tif", std::process::id()));
+        std::fs::write(&path, rustgis_data::raster::geotiff::write(&r, 0).unwrap()).unwrap();
+        let held = ReadTurn::take().unwrap();
+        let mut layers: Vec<RasterLayer> = (0..12).map(|_| RasterLayer::from_path(r.clone(), path.to_string_lossy())).collect();
+        for layer in &mut layers {
+            layer.begin_reload().unwrap();
+        }
+        // Long enough for a thread each to reach the turn, were there one each.
+        let settle = Instant::now() + web_time::Duration::from_millis(500);
+        let mut most = 0;
+        while Instant::now() < settle {
+            most = most.max(ReadTurn::turns().waiting);
+            std::thread::sleep(web_time::Duration::from_millis(2)); // test-wait: the reads reaching the turn
+        }
+        assert!(most <= 2, "{most} threads waited for the turn");
+        // Cancelled as it waits, behind others: answered without waiting for the turn.
+        let deadline = Instant::now() + web_time::Duration::from_secs(30);
+        let last = layers.len() - 1;
+        layers[last].cancel_overview();
+        while layers[last].is_reading() {
+            assert!(Instant::now() < deadline, "a read cancelled as it waited waited for the turn");
+            layers[last].poll_preview_hold();
+            std::thread::sleep(web_time::Duration::from_millis(5)); // test-wait: the cancelled read answering
+        }
+        assert!(layers[last].error.as_deref().is_some_and(|e| e.contains("cancelled")), "{:?}", layers[last].error);
+        drop(held);
+        for layer in &mut layers[..last] {
+            while layer.is_reading() {
+                assert!(Instant::now() < deadline, "a read never landed");
+                layer.poll_preview_hold();
+                std::thread::sleep(web_time::Duration::from_millis(5)); // test-wait: the reads landing in turn
+            }
+            assert!(layer.data.is_some(), "{:?}", layer.error);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A file read whole off the window is waited for without the two minutes a read in place is
