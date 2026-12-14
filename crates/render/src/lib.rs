@@ -6729,9 +6729,10 @@ fn render_frame_attempt(
         }
         if let Some(rl) = &layer.raster {
             let preview = rl.data.is_none();
-            // A file still read whole off the window (a project just opened) waits as one read in
-            // place does, rather than being left out of the export without a word.
-            if preview && full_res_rasters && (rl.reads_in_place() || rl.is_reading()) {
+            // A file still read whole off the window (a project just opened) is pending as one read
+            // in place is, rather than left out without a word: an export waits for both before it
+            // draws (`export_overviews`).
+            if preview && full_res_rasters && rl.reads_off_window() {
                 if rl.is_reading() {
                     tile_out.pending = true;
                     tile_out.pending_in_place.push(layer.id);
@@ -12716,9 +12717,10 @@ fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)
     // Most exports hold every raster's pixels: nothing to wait for or say, so no sets are built.
     // Nor when none is still being read and nothing reads another raster (a mask, the terrain):
     // a preview dropped after Cancel draws its tiles, and its frames say what they lack.
+    // A file read whole off the window as its project opened (#4383) counts as a read in place.
     let missing =
-        map.layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.data.is_none() && (r.reads_in_place() || r.error.is_some())));
-    let reading = map.layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.is_reading() && r.reads_in_place()));
+        map.layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.data.is_none() && (r.reads_off_window() || r.error.is_some())));
+    let reading = map.layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.is_reading() && r.reads_off_window()));
     let depends = map.view.terrain.is_some() || map.layers.iter().any(|l| l.raster_mask.is_some());
     if !missing || !(reading || depends) {
         return Vec::new();
@@ -12781,8 +12783,9 @@ fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)
             .filter_map(|l| {
                 let raster = l.raster.as_mut()?;
                 // Every one it draws or depends on whose overview is still being read: a local
-                // preview's, and a web address's, which has no drawing grid on the layer.
-                (raster.is_reading() && raster.reads_in_place()).then_some(((l.id, &l.name), raster))
+                // preview's, a web address's, which has no drawing grid on the layer, and a file
+                // read whole as its project opened.
+                (raster.is_reading() && raster.reads_off_window()).then_some(((l.id, &l.name), raster))
             })
             .unzip();
         for (i, reason) in rustgis_map::raster::wait_for_reads(&mut rasters) {
@@ -12792,9 +12795,9 @@ fn export_overviews(map: &mut Map, view: &View, wait: bool) -> Vec<(u32, String)
         }
     }
     for layer in map.layers.iter().filter(|l| dependencies.contains(&l.id)) {
-        // Read in place, or a read that failed before it could be: either way its pixels are missing.
+        // Read off the window, or a read that failed before it could be: either way its pixels are missing.
         if let Some(raster) = &layer.raster
-            && (raster.reads_in_place() || raster.error.is_some())
+            && (raster.reads_off_window() || raster.error.is_some())
             && raster.data.is_none()
             && !errors.iter().any(|(id, _)| *id == layer.id)
         {

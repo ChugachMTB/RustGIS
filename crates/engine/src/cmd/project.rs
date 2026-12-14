@@ -417,12 +417,29 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
+    let in_steps = {
+        // A task's, a notebook's, a script's or a plugin's next step may read its rasters, and no
+        // frame lands them between steps: read here, waited for, as before #4383.
+        let in_steps = s.task_running || s.notebook_running || s.steps_running > 0;
+        if defer_point_clouds(s) && in_steps {
+            for layer in p.maps.iter_mut().flat_map(|m| &mut m.layers) {
+                if raster_needs_open(layer)
+                    && let Some(rl) = layer.raster.as_mut()
+                    && let Err(e) = rl.reload()
+                {
+                    log::warn!("{}: {e}", layer.name);
+                }
+            }
+        }
+        in_steps
+    };
+    #[cfg(not(target_arch = "wasm32"))]
     let (deferred_point_clouds, deferred_databases, deferred_rasters) = {
         let layers = || p.maps.iter().flat_map(|map| &map.layers);
         let defers = defer_point_clouds(s);
         let clouds = defers && layers().any(point_cloud_needs_open);
         let databases = defers && layers().any(database_needs_open);
-        let rasters = defers && layers().any(raster_needs_open);
+        let rasters = defers && !in_steps && layers().any(raster_needs_open);
         if clouds || databases || rasters {
             use rustgis_data::source::remote::{check_still, current_still};
 

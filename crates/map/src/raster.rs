@@ -236,7 +236,7 @@ pub fn wait_for_reads(layers: &mut [&mut RasterLayer]) -> Vec<(usize, String)> {
         let deadline = Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
         let mut failed = Vec::new();
         for (i, l) in layers.iter_mut().enumerate() {
-            if l.reads_in_place()
+            if l.reads_off_window()
                 && l.opening.is_some()
                 && let Err(e) = l.wait_for_read(deadline)
             {
@@ -382,6 +382,13 @@ impl RasterLayer {
     /// this computer ([`RasterLayer::tiled`]).
     pub fn reads_in_place(&self) -> bool {
         self.in_place || self.tiled
+    }
+
+    /// Whether its pixels come from a read that lands later, off the window: one in place
+    /// ([`RasterLayer::reads_in_place`]), or a file read whole as its project opened
+    /// ([`RasterLayer::begin_reload`]). An export waits for either ([`wait_for_reads`]).
+    pub fn reads_off_window(&self) -> bool {
+        self.reads_in_place() || self.background
     }
 
     /// Geometry and band metadata for drawing. While a linked layer has no overview,
@@ -1053,6 +1060,8 @@ impl RasterLayer {
                 // project replaced), which the whole read below wouldn't stop for.
                 Err(_) if self.tiled && rustgis_data::source::remote::check_still(&self.read_still).is_ok() => {
                     self.tiled = false;
+                    // The whole read below is waited for: it says its own failure, not a notice.
+                    self.background = !wait;
                     self.opening = None;
                     self.error = None;
                     self.failed_at = None;
@@ -2212,6 +2221,7 @@ fn read_whole_off_frame(path: String, subdataset: Option<String>, crs: Option<St
         open_guard::with_guard(guard, || {
             let _probe = progress::install(probe);
             let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _turn = ReadTurn::take()?;
                 read_placed(&path, subdataset.as_deref(), crs.as_deref(), placement, true).map(|r| (r, false)).map_err(|e| e.to_string())
             }))
             .unwrap_or_else(|_| Err(format!("{path}: reading the raster panicked")));
@@ -2224,6 +2234,42 @@ fn read_whole_off_frame(path: String, subdataset: Option<String>, crs: Option<St
         && let Some(done) = done.lock().unwrap_or_else(|e| e.into_inner()).take()
     {
         done(Err(format!("could not start reading the raster: {error}")));
+    }
+}
+
+/// A turn to read a file whole off the window ([`read_whole_off_frame`]): at most
+/// [`rustgis_data::threads::max`] at once (the user's thread setting), so a project of many
+/// rasters reads as many side by side as that allows, and the rest wait their turn, answering
+/// Cancel as they wait. Given back as it is dropped.
+#[cfg(not(target_arch = "wasm32"))]
+struct ReadTurn;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReadTurn {
+    fn gate() -> &'static (Mutex<usize>, std::sync::Condvar) {
+        static G: std::sync::OnceLock<(Mutex<usize>, std::sync::Condvar)> = std::sync::OnceLock::new();
+        G.get_or_init(Default::default)
+    }
+
+    fn take() -> Result<ReadTurn, String> {
+        let (reading, freed) = Self::gate();
+        let mut n = reading.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= rustgis_data::threads::max() {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            n = freed.wait_timeout(n, web_time::Duration::from_millis(50)).map_or_else(|e| e.into_inner().0, |(n, _)| n);
+        }
+        *n += 1;
+        Ok(ReadTurn)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ReadTurn {
+    fn drop(&mut self) {
+        let (reading, freed) = Self::gate();
+        let mut n = reading.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        freed.notify_one();
     }
 }
 
@@ -4607,6 +4653,30 @@ impl RasterLayer {
 mod tests {
     /// The tests that install their own in-place reader, which is global, one at a time.
     static READER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Files read whole off the window take turns, at most the user's thread setting at once: one
+    /// more waits for a turn, and is let go by Cancel as it waits.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn files_read_whole_off_the_window_take_turns() {
+        struct Cancelled;
+        impl rustgis_data::progress::Probe for Cancelled {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {}
+        }
+        let turns: Vec<_> = (0..rustgis_data::threads::max()).map(|_| ReadTurn::take().unwrap()).collect();
+        let waiting = {
+            let _cancel = rustgis_data::progress::install(Some(Arc::new(Cancelled)));
+            ReadTurn::take()
+        };
+        assert!(waiting.is_err(), "no turn is free while every one is taken");
+        drop(turns);
+        let _cancel = rustgis_data::progress::install(Some(Arc::new(Cancelled)));
+        assert!(ReadTurn::take().is_ok(), "a turn given back is free again, without waiting");
+    }
 
     /// An overview read started without a preview (Reload Data, a project opened, a web address)
     /// offers Cancel; a cancelled one isn't read again by itself.

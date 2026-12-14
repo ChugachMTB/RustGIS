@@ -149,6 +149,8 @@ fn a_project_opened_again_while_its_rasters_are_read_takes_only_its_own() {
     let (path, _) = saved_project(&dir);
     let mut s = window();
     let first = open_held(&mut s, &path);
+    // Opened again while the first project's raster is still being read.
+    assert!(raster(&s).is_reading() && raster(&s).data.is_none());
     s.run("project.open", &json!({"path": path})).unwrap();
     // The first project's read, let go now its layer is gone, lands nowhere. Its thread may not
     // have reached its first look at Cancel before the second open cancelled it, and then ended
@@ -206,4 +208,66 @@ fn a_raster_file_gone_since_the_project_was_saved_is_said_once() {
     let said = failures(&s);
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].starts_with("dem: couldn't be read: "), "{}", said[0]);
+}
+
+/// Lets a held read go after a moment, from another thread, while the test's command waits for it.
+fn release_soon(release: Sender<()>) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300)); // test-wait: the command reaches its wait before the read is let go
+            let _ = release.send(());
+        })
+        .unwrap()
+}
+
+/// A script whose first line opens a project and whose next reads its raster: no frame lands the
+/// raster between its lines, so the open reads it, waited for, as before #4383.
+#[test]
+fn a_script_that_opens_a_project_has_its_rasters_for_its_next_line() {
+    let dir = dir("script");
+    let (path, _) = saved_project(&dir);
+    let mut s = window();
+    let script = format!("project.open {}\nraster.symbology {}", json!({"path": path}), json!({"type": "shadedRelief"}));
+    s.run("script.run", &json!({"script": script})).unwrap();
+    let rl = raster(&s);
+    assert!(rl.data.is_some() && !rl.is_reading(), "{:?}", rl.error);
+}
+
+/// An export of a map whose raster is still being read waits for it, as for one read in place.
+#[test]
+fn an_export_waits_for_a_raster_still_being_read() {
+    let dir = dir("export");
+    let (path, _) = saved_project(&dir);
+    let mut s = window();
+    let release = open_held(&mut s, &path);
+    assert!(raster(&s).is_reading());
+    let releaser = release_soon(release);
+    let out = dir.0.join("map.png");
+    s.run("share.exportMap", &json!({"path": out, "width": 64, "height": 48})).unwrap();
+    releaser.join().unwrap();
+    assert!(raster(&s).data.is_some(), "the export waited for it: {:?}", raster(&s).error);
+    assert!(out.exists());
+}
+
+/// The terrain's DEM is hidden, as it usually is, and still being read: the export waits for it
+/// rather than drawing the map flat without a word.
+#[test]
+fn an_export_waits_for_a_hidden_terrain_dem_still_being_read() {
+    let dir = dir("terrain");
+    let tif = dir.0.join("dem.tif");
+    std::fs::write(&tif, geotiff::write(&dem(), 0).unwrap()).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": tif})).unwrap();
+    s.run("map.terrain", &json!({"layer": "dem"})).unwrap();
+    s.run("layer.visibility", &json!({"layer": "dem", "visible": false})).unwrap();
+    s.run("map.setPitch", &json!({"pitch": 45})).unwrap();
+    let path = dir.0.join("project.rgis");
+    s.run("project.save", &json!({"path": path})).unwrap();
+    let mut s = window();
+    let release = open_held(&mut s, &path);
+    assert!(raster(&s).is_reading() && s.map().view.terrain.is_some() && !s.map().layers[0].visible);
+    let releaser = release_soon(release);
+    s.run("share.exportMap", &json!({"path": dir.0.join("map.png"), "width": 64, "height": 48})).unwrap();
+    releaser.join().unwrap();
+    assert!(raster(&s).data.is_some(), "the export waited for its terrain: {:?}", raster(&s).error);
 }
