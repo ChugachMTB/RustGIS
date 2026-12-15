@@ -431,6 +431,12 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
                     log::warn!("{}: {e}", layer.name);
                 }
             }
+            // A Cancel during those reads stops the open, as it did while they were read with the
+            // project: the project in place stays.
+            if let Err(error) = rustgis_data::progress::check() {
+                super::connections::restore_active(s);
+                return Err(error.to_string());
+            }
         }
         in_steps
     };
@@ -507,10 +513,16 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
     if let Some(still) = deferred_rasters {
         rustgis_data::source::remote::with_captured_still(Some(still), || {
             for layer in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
-                if raster_needs_open(layer)
-                    && let Some(rl) = layer.raster.as_mut()
-                    && let Err(e) = rl.begin_reload()
-                {
+                if !raster_needs_open(layer) {
+                    continue;
+                }
+                let Some(rl) = layer.raster.as_mut() else { continue };
+                // The session log lists the files the open read; these are read after it, on a
+                // thread of their own, so it names each and says so rather than leave it out.
+                if let Some(path) = &rl.path {
+                    rustgis_data::provenance::incomplete(std::path::Path::new(path), "read after the project showed: not listed");
+                }
+                if let Err(e) = rl.begin_reload() {
                     log::warn!("{}: {e}", layer.name);
                 }
             }
