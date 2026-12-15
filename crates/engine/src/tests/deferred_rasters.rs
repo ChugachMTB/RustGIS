@@ -201,6 +201,31 @@ fn zoom_to_a_raster_still_being_read_says_it_is_loading() {
     s.run("layer.zoomTo", &json!({"layer": id})).unwrap();
 }
 
+/// Export Raster run on the window's thread (a script step, the Assistant, the phone's own Export)
+/// on a raster still being read refuses at once, naming it, rather than holding the window until
+/// the read lands; once it has, the export writes (fresh Claude review of #4624).
+#[test]
+fn export_raster_on_the_window_thread_refuses_a_raster_still_being_read() {
+    let dir = dir("export-window");
+    let (path, _) = saved_project(&dir);
+    let out = dir.0.join("out.tif");
+    let mut s = window();
+    s.on_window_thread = true;
+    let release = open_held(&mut s, &path);
+    let started = web_time::Instant::now();
+    let refused = s.run("share.exportRaster", &json!({"path": out}));
+    let took = started.elapsed();
+    // An export that waited outlasted the hold, which gave the read up: nothing left to release.
+    let _ = release.send(());
+    frames_until_landed(&mut s);
+    let refused = refused.unwrap_err();
+    assert!(refused.contains("still being read") && refused.contains("dem"), "{refused}");
+    assert!(took < std::time::Duration::from_secs(10), "the export waited {took:?} on the window");
+    assert!(!out.exists(), "a refused export wrote its file");
+    s.run("share.exportRaster", &json!({"path": out})).unwrap();
+    assert!(out.exists());
+}
+
 /// A raster whose read off the window was cancelled stays unread when a later command repairs the
 /// project around what it adds (a layer file, an imported map): it isn't read again on the window,
 /// waited for, past the user's Cancel. Reload Data reads it (independent review of #4624).
