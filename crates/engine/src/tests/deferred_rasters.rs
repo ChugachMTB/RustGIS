@@ -185,6 +185,22 @@ fn a_cancelled_raster_read_is_said_and_reload_data_reads_it() {
     assert!(raster(&s).data.is_some(), "{:?}", raster(&s).error);
 }
 
+/// Zoom To Layer on a raster still being read says so, not that the layer has no features: it has
+/// no extent until it lands (CodeRabbit on #4624).
+#[test]
+fn zoom_to_a_raster_still_being_read_says_it_is_loading() {
+    let dir = dir("zoom-loading");
+    let (path, _) = saved_project(&dir);
+    let mut s = window();
+    let release = open_held(&mut s, &path);
+    let id = s.map().layers[0].id;
+    let refused = s.run("layer.zoomTo", &json!({"layer": id})).unwrap_err();
+    release.send(()).unwrap();
+    frames_until_landed(&mut s);
+    assert!(refused.contains("still being read"), "{refused}");
+    s.run("layer.zoomTo", &json!({"layer": id})).unwrap();
+}
+
 /// A raster whose read off the window was cancelled stays unread when a later command repairs the
 /// project around what it adds (a layer file, an imported map): it isn't read again on the window,
 /// waited for, past the user's Cancel. Reload Data reads it (independent review of #4624).

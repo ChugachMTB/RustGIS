@@ -156,6 +156,11 @@ pub fn commands() -> Vec<C> {
             let ids = layer_ids(s, p)?;
             super::shown::measure(s, "layer.zoomTo", p)?;
             if s.zoom_to_layers_at_point_scale(&ids, rustgis_map::ExtentOf::Shown).is_none() {
+                // A raster still being read has no extent until it lands (#4383): not "no features".
+                let reading = ids.iter().filter_map(|id| s.map().layer(*id)).any(|l| l.raster.as_ref().is_some_and(|r| r.is_reading()));
+                if reading {
+                    return Err("the raster is still being read: zoom to it once it has loaded".into());
+                }
                 return Err(if ids.len() > 1 { "the layers have no features" } else { "the layer has no features" }.into());
             }
             Ok(Value::Null)
