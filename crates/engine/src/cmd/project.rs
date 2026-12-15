@@ -431,12 +431,6 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool) -> Re
                     log::warn!("{}: {e}", layer.name);
                 }
             }
-            // A Cancel during those reads stops the open, as it did while they were read with the
-            // project: the project in place stays.
-            if let Err(error) = rustgis_data::progress::check() {
-                super::connections::restore_active(s);
-                return Err(error.to_string());
-            }
         }
         in_steps
     };

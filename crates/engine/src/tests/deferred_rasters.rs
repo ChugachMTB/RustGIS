@@ -352,33 +352,6 @@ fn the_session_log_says_a_raster_read_after_the_open_is_not_listed() {
     assert!(named.is_some_and(|i| i.incomplete.as_deref().is_some_and(|w| w.contains("not listed"))), "{:?}", open.inputs);
 }
 
-/// A Cancel that comes as a script's open reads its rasters stops the open: the project in place
-/// stays, as when they were read with the project (CodeRabbit on #4624).
-#[test]
-fn a_script_cancelled_as_its_open_reads_a_raster_keeps_the_project_in_place() {
-    /// Cancelled once the raster's file is opened (the session log's inputs name it): the project
-    /// file is read by then.
-    struct CancelledOnceTheRasterOpens;
-    impl rustgis_data::progress::Probe for CancelledOnceTheRasterOpens {
-        fn cancelled(&self) -> bool {
-            rustgis_data::provenance::current().iter().any(|i| i.path.ends_with("dem.tif"))
-        }
-        fn begin(&self, _: u64) {}
-        fn advance(&self, _: u64) {}
-    }
-    let dir = dir("script-cancel");
-    let (path, _) = saved_project(&dir);
-    let mut s = window();
-    assert!(s.log.on(), "the log's inputs are what tells the raster's read under way");
-    s.steps_running = 1;
-    let installed = rustgis_data::progress::install(Some(Arc::new(CancelledOnceTheRasterOpens)));
-    let opened = s.run("project.open", &json!({"path": path}));
-    drop(installed);
-    let error = opened.expect_err("the open went on past its Cancel");
-    assert!(!error.contains("project.rgis"), "cancelled before the raster was read: {error}");
-    assert!(s.map().layers.is_empty(), "the project in place was replaced");
-}
-
 /// An agent's calls (the Assistant's, an MCP client's) come one by one, with no frame between
 /// them: an agent that opens a project has its rasters for its next call, as before #4383.
 #[test]
