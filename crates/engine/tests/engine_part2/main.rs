@@ -9219,6 +9219,60 @@ fn layer_invert_ramp_reverses_the_class_colors() {
     assert!(s.run("layer.invertRamp", &json!({"layer": "dem"})).is_err(), "a classified raster has no invert option");
 }
 
+#[test]
+fn raster_classify_checks_the_automatic_class_count() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    use rustgis_map::{RasterLayer, RasterRenderer};
+    let mut s = new_session(Project::default());
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 8.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let values = (0..64).map(|i| i as f32).collect();
+    let r = Raster::new("dem", 8, 8, vec![values], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let id = s.map_mut().add_raster("dem", RasterLayer::from_path(r, "dem.tif"));
+    let style = |s: &Session| s.map().layer(id).unwrap().raster.as_ref().unwrap().style.clone();
+    let classify = || json!({"layer": "dem", "type": "classify", "method": "equalInterval"});
+    let before = style(&s);
+    for bad in [
+        json!(40),
+        json!(2.6),
+        json!(0),
+        json!(-1),
+        json!("abc"),
+        json!("2.6"),
+        json!(false),
+        json!([5]),
+        json!("NaN"),
+        json!("inf"),
+        json!(1e20),
+    ] {
+        let error = format!("classes {bad}: Classify takes a whole number of classes from 1 to 32");
+        let mut p = classify();
+        p["classes"] = bad;
+        assert_eq!(s.run("raster.symbology", &p), Err(error), "{p}");
+        assert_eq!(style(&s), before, "{p}");
+    }
+    for (asked, want) in [
+        (Some(json!(1)), 1),
+        (None, 5),
+        (Some(json!(2)), 2),
+        (Some(json!(5)), 5),
+        (Some(json!(32)), 32),
+        (Some(json!("5")), 5),
+        (Some(json!(" 3 ")), 3),
+        (Some(json!(4.0)), 4),
+        (Some(Value::Null), 5),
+    ] {
+        let mut p = classify();
+        if let Some(n) = asked {
+            p["classes"] = n;
+        }
+        let mark = s.notice_mark();
+        s.run("raster.symbology", &p).unwrap();
+        let RasterRenderer::Classify { classes, breaks, .. } = style(&s).renderer else { panic!("{p}") };
+        assert_eq!((classes, breaks.len()), (want, want), "{p}");
+        assert!(s.notices_since(mark).is_empty(), "{p}");
+    }
+}
+
 /// Classify with bounds typed by hand (#4074), as `layer.symbology` takes them for Graduated
 /// Colors: the classes' upper bounds, closed by the band's largest value and labelled from them.
 #[test]
@@ -9258,11 +9312,13 @@ fn raster_classify_takes_manual_breaks() {
     s.run("raster.symbology", &json!({"layer": "pm25", "type": "classify", "breaks": [10]})).unwrap();
     assert_eq!(classes(&s), (0, ClassMethod::Manual, vec![10.0, 25.0], 2));
     // A number of classes the bounds don't make is said to go unused; the one they make isn't.
-    for (asked, said) in [(5, vec!["pm25: classes ignored, the manual breaks make 2 classes"]), (2, vec![])] {
+    let ignored = "pm25: classes ignored, the manual breaks make 2 classes";
+    for (asked, said) in [(5, vec![ignored]), (40, vec![ignored]), (2, vec![])] {
         let mark = s.notice_mark();
         let mut p = manual(json!([10]));
         p["classes"] = json!(asked);
         s.run("raster.symbology", &p).unwrap();
+        assert_eq!(classes(&s), (0, ClassMethod::Manual, vec![10.0, 25.0], 2));
         assert_eq!(s.notices_since(mark).iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), said, "{asked}");
     }
     // Manual with no bounds keeps the layer's current ones on the same band, so switching to it
@@ -13263,8 +13319,10 @@ fn row_resolver_buffer_and_both_clip_inputs() {
     }
 }
 
-/// Whole-resident diagnostics retain nulls and hidden candidates. Similar's selection is a
-/// reference, not an input subset, and its returned row positions never become feature IDs.
+/// Whole-resident diagnostics (`data.profile` and `data.similar`) retain nulls and hidden
+/// candidates; `data.explore` follows the layer's definition query (while ignoring selection).
+/// Similar's selection is a reference, not an input subset, and its returned row positions never
+/// become feature IDs.
 #[test]
 fn resident_data_diagnostics_keep_all_rows_despite_map_filters() {
     let mut ds = rustgis_data::Dataset::new(
@@ -13301,7 +13359,6 @@ fn resident_data_diagnostics_keep_all_rows_despite_map_filters() {
         l.selection = vec![0];
         let mark = s.notice_mark();
         assert_eq!(s.run("data.profile", &params).unwrap(), profile);
-        assert_eq!(s.run("data.explore", &params).unwrap(), explore);
         assert_eq!(s.run("data.similar", &json!({"layer": id, "fields": ["n"], "count": 2, "select": false})).unwrap(), expected);
         assert_eq!(s.map().layer(id).unwrap().selection, vec![0]);
         assert!(
@@ -13309,6 +13366,41 @@ fn resident_data_diagnostics_keep_all_rows_despite_map_filters() {
             "All policy must not report query fallback: {:?}",
             s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>()
         );
+        // `data.explore` leaves rows hidden by the definition query out, while ignoring selection.
+        let explore_mark = s.notice_mark();
+        let got_explore = s.run("data.explore", &params).unwrap();
+        let explore_counts: u64 = got_explore["histograms"][0]["counts"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).sum();
+        match query {
+            None => {
+                assert_eq!(got_explore, explore, "selection alone leaves explore unchanged");
+                assert!(s.notices_since(explore_mark).is_empty());
+            }
+            Some("n = 10") => {
+                assert_eq!(got_explore["rows"], 1);
+                assert_eq!(got_explore["definitionQuery"], true);
+                assert_eq!(got_explore["hiddenByQuery"], 3);
+                assert_eq!(got_explore["histograms"][0]["min"], 10.0);
+                assert_eq!(got_explore["histograms"][0]["max"], 10.0);
+                assert_eq!(explore_counts, 1);
+                assert!(s.notices_since(explore_mark).iter().any(|n| n.text.contains("leaves out the 3 feature(s)")));
+            }
+            Some("n > 100") => {
+                assert_eq!(got_explore["rows"], 0);
+                assert_eq!(got_explore["definitionQuery"], true);
+                assert_eq!(got_explore["hiddenByQuery"], 4);
+                assert_eq!(got_explore["histograms"][0]["min"], Value::Null);
+                assert_eq!(got_explore["histograms"][0]["max"], Value::Null);
+                assert_eq!(explore_counts, 0);
+                assert!(s.notices_since(explore_mark).iter().any(|n| n.text.contains("leaves out the 4 feature(s)")));
+            }
+            Some("missing = 1") => {
+                assert_eq!(got_explore, explore, "unreadable query falls back to all rows");
+                assert!(s.notices_since(explore_mark).iter().any(
+                    |n| n.text.contains("unreadable definition quer") && n.loss() == Some(rustgis_data::loss::LossCode::AssumedNoQuery)
+                ));
+            }
+            _ => unreachable!(),
+        }
     }
     // Ranking still includes hidden candidates, but output selection follows the map's
     // drawn-row contract, including an explicitly supplied reference hidden by the query.

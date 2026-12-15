@@ -159,6 +159,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         }
     }
 
+    let stac = super::serve_stac_items(&["a", "b"]).0;
     let exports = [
         ("data.convert", json!({"layer": "Cities", "format": "geojson", "path": out("converted.geojson")})),
         ("share.exportLayer", json!({"layer": "Cities", "path": out("cities.geojson")})),
@@ -178,6 +179,9 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("report.export", json!({"path": out("report.pdf"), "dpi": 36})),
         ("source.publish", json!({"layer": "towns"})),
         ("offline.package", json!({"path": out("crew.rgisfield")})),
+        ("stac.download", json!({"items": [{"url": format!("{stac}/a.json")}, {"url": format!("{stac}/b.json")}], "folder": out("stac")})),
+        ("project.save", json!({"path": out("saved.rgis")})),
+        ("project.saveAs", json!({"path": out("saved-as.rgis")})),
     ];
     // Background exports that aren't run here, and why.
     let exempt = [
@@ -642,6 +646,21 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     read(&s, "map.reloadTiles", &json!({"index": 0}));
     read(&s, "map.repairTiles", &json!({"index": 0, "path": out("moved.pmtiles")}));
 
+    {
+        use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell, raster::Crs};
+        let mut session = world();
+        let mut points = Dataset::new(
+            "Cloud",
+            GeometryType::Point,
+            vec![Field::new("z", FieldType::Double), Field::new("classification", FieldType::Integer)],
+        );
+        points.held_in = Crs::Epsg(32618);
+        points.crs = Some(points.held_in);
+        points.push(Some(Geometry::Point(Coord::new(500000., 4500000.))), vec![Cell::Float(8.), Cell::Int(2)]);
+        session.map_mut().add_dataset(points);
+        run_case(&session, "lidarGrid", &json!({"input":"Cloud","cellSize":1,"radius":1}), Kind::Tool);
+    }
+
     // Reads made ahead that aren't run here, and why.
     let exempt = [(
         "layer.addDatabase",
@@ -958,10 +977,11 @@ fn exercise(fixture: &Session, command: &str, p: &Value, kind: Kind, dir: &std::
         }
         // Retry directly on the cancelled session before doing anything that could reset it.
         // Then exercise Undo/Redo: an added step restores the pre-command map. A publication's
-        // sync record follows its external file and deliberately isn't undone (publish.rs).
+        // sync record follows its external file and deliberately isn't undone (publish.rs), and
+        // Save As names the project after its file, as a save, not an edit.
         let completed = contents(&s.project);
         let added_step = s.undo_depth() > depth;
-        if completed != before && command != "source.publish" {
+        if completed != before && !matches!(command, "source.publish" | "project.saveAs") {
             assert!(added_step, "{what}: changed the project without an undo step");
         }
         assert!(s.undo(), "{what}: lost Undo");

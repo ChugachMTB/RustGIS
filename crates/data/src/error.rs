@@ -1,0 +1,248 @@
+//! Stable codes for ordinary failures. Codes are assigned where the failure is known,
+//! never inferred from diagnostic wording. String-returning APIs retain a leading `[code]`.
+
+/// A single declaration keeps variants, specifications and lookup coverage together.
+macro_rules! error_codes {
+    ($($code:ident => ($id:literal, $meaning:literal, $action:literal $(,)?),)*) => {
+        /// An ordinary failure, distinct from a successful operation that loses data.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[non_exhaustive]
+        pub enum ErrorCode { $($code,)* }
+
+        impl ErrorCode {
+            pub const ALL: &'static [Self] = &[$(Self::$code,)*];
+
+            pub const fn spec(self) -> ErrorSpec {
+                match self {
+                    $(Self::$code => ErrorSpec { id: $id, meaning: $meaning, action: $action },)*
+                }
+            }
+        }
+    };
+}
+
+/// The same explanation is available offline and in the guide.
+pub struct ErrorSpec {
+    pub id: &'static str,
+    pub meaning: &'static str,
+    pub action: &'static str,
+}
+
+error_codes! {
+    UnsupportedPackage => (
+        "error.unsupported-package",
+        "RustGIS recognises this project, map or layer package but cannot read its package format.",
+        "Unpack the archive with a compatible archive program, then add the data inside. See the diagnostic for the package type and suggested files.",
+    ),
+    UnknownCommand => (
+        "error.unknown-command",
+        "The command identifier is not registered in this RustGIS session.",
+        "Check the command identifier in Command Search or in the list returned by rustgis-cli commands.",
+    ),
+    LayerNotFound => (
+        "error.layer-not-found",
+        "The requested layer is not in the current map.",
+        "Check the layer name or id in the current map. Reopen the source or select a layer that still exists.",
+    ),
+    NoActiveLayer => (
+        "error.no-active-layer",
+        "The command needs a layer, but no existing layer is selected.",
+        "Select a layer in the Layers pane, or give the command a layer name or id.",
+    ),
+    InvalidExpression => (
+        "error.invalid-expression",
+        "An expression could not be read because its syntax is invalid.",
+        "Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.",
+    ),
+    FieldNotFound => (
+        "error.field-not-found",
+        "The requested field is not in the resolved layer or standalone table.",
+        "Check the field name in the target data. Choose an existing field or add it before retrying.",
+    ),
+    TableNotFound => (
+        "error.table-not-found",
+        "The requested standalone table is not in the current project.",
+        "Check the table name or id in the current project. Reopen the source or choose an existing table.",
+    ),
+    MissingProgram => (
+        "error.missing-program",
+        "A required external program or its launch dependency could not be found when starting it.",
+        "Check that the external program used by this operation and its runtime dependencies are installed. Check its configured program folder and PATH, then retry.",
+    ),
+    FileNotFound => (
+        "error.file-not-found",
+        "A requested file, folder or program could not be found.",
+        "Check the path and whether the file was moved or removed. Restore it or choose an existing path.",
+    ),
+    PermissionDenied => (
+        "error.permission-denied",
+        "The operating system refused access to a file or folder.",
+        "Check the file and folder permissions, or choose a location you can read or write.",
+    ),
+    StorageFull => (
+        "error.storage-full",
+        "A write failed because the disk was full or its storage quota was used up.",
+        "Free space or quota, or save to another disk. Check the result before relying on an incomplete output.",
+    ),
+    UnsupportedDocumentVersion => (
+        "error.unsupported-document-version",
+        "The saved document uses a format version this RustGIS cannot read.",
+        "Update RustGIS to open the document. Keep the original file unchanged until a compatible version can read it.",
+    ),
+    ReadOnly => (
+        "error.read-only",
+        "A write targeted a read-only disk or folder.",
+        "Choose a writable location, or make the intended disk or folder writable before retrying.",
+    ),
+    InvalidCrs => (
+        "error.invalid-crs",
+        "The supplied coordinate system identifier is malformed or ambiguous.",
+        "Supply an explicit coordinate system identifier, such as EPSG:4326, or a complete WKT or PROJ definition.",
+    ),
+    FileTooLarge => (
+        "error.file-too-large",
+        "A file exceeded the size the operating system or filesystem permits.",
+        "Write the output in smaller pieces, or choose a filesystem that supports larger files.",
+    ),
+    OutOfMemory => (
+        "error.out-of-memory",
+        "The operating system reported that an allocation could not be satisfied.",
+        "Close other programs or work on a smaller part of the data, for example by filtering or clipping first.",
+    ),
+    SourceAccessDenied => (
+        "error.source-access-denied",
+        "A database source requires a login or refused the supplied login.",
+        "Check the connection credentials and whether the account is authorized to log in to this database. Reconnect with an authorized account.",
+    ),
+    MissingParameter => (
+        "error.missing-parameter",
+        "A required command parameter was not supplied.",
+        "Supply the parameter named in the diagnostic. Check the command description for its accepted inputs.",
+    ),
+    InvalidParameter => (
+        "error.invalid-parameter",
+        "A supplied command parameter has an unsupported type, value or size.",
+        "Correct the parameter named in the diagnostic using the accepted type, range or choices in the command description.",
+    ),
+}
+
+// Typed errors without a classified cause can contain arbitrary file or layer names.
+pub(crate) fn uncoded_with_context(message: &str, context: impl std::fmt::Display) -> String {
+    let context = context.to_string();
+    if context.starts_with('[') { format!("\"{context}\": {message}") } else { format!("{context}: {message}") }
+}
+
+/// Marks only a failed program launch, keeping the operating system's diagnostic intact.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct MissingProgram(#[source] pub(crate) std::io::Error);
+
+impl ErrorCode {
+    /// A typed terminal I/O failure; guard refusals and carried cancellation retain their own
+    /// meaning instead of becoming generic filesystem errors.
+    pub fn of_io(error: &std::io::Error) -> Option<Self> {
+        if crate::open_guard::refusal(error)
+            || error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<crate::DataError>())
+                .is_some_and(|error| matches!(error, crate::DataError::Cancelled))
+        {
+            return None;
+        }
+        if error.get_ref().is_some_and(|inner| inner.is::<MissingProgram>()) {
+            return Some(Self::MissingProgram);
+        }
+        Self::from_io_kind(error.kind())
+    }
+
+    /// Classify a known typed system cause. Other kinds stay unclassified for their caller
+    /// to diagnose, rather than receiving a catch-all code.
+    pub const fn from_io_kind(kind: std::io::ErrorKind) -> Option<Self> {
+        use std::io::ErrorKind as K;
+        match kind {
+            K::NotFound => Some(Self::FileNotFound),
+            K::PermissionDenied => Some(Self::PermissionDenied),
+            K::StorageFull | K::QuotaExceeded => Some(Self::StorageFull),
+            K::ReadOnlyFilesystem => Some(Self::ReadOnly),
+            K::FileTooLarge => Some(Self::FileTooLarge),
+            K::OutOfMemory => Some(Self::OutOfMemory),
+            _ => None,
+        }
+    }
+
+    /// Add caller context without burying an existing leading code inside the message.
+    pub fn with_context(message: &str, context: impl std::fmt::Display) -> String {
+        match Self::split_message(message) {
+            Some((code, detail)) => code.message(format!("{context}: {detail}")),
+            None => uncoded_with_context(message, context),
+        }
+    }
+
+    fn split_message(message: &str) -> Option<(Self, &str)> {
+        let (id, detail) = message.strip_prefix('[')?.split_once("] ")?;
+        Some((Self::from_id(id)?, detail))
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|code| code.spec().id == id)
+    }
+
+    pub fn doc_url(self) -> String {
+        format!("https://rustgis.app/user-guide/error-codes/#{}", self.spec().id)
+    }
+
+    /// Preserve the diagnostic detail in APIs that currently return strings.
+    pub fn message(self, detail: impl std::fmt::Display) -> String {
+        format!("[{}] {detail}", self.spec().id)
+    }
+
+    /// Read only an explicit leading code, never words or user input inside a diagnostic.
+    pub fn from_message(message: &str) -> Option<Self> {
+        Self::split_message(message).map(|(code, _)| code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_keeps_one_leading_code_and_the_original_detail() {
+        let coded = ErrorCode::PermissionDenied.message("system detail");
+        let once = ErrorCode::with_context(&coded, "parcels.gpkg");
+        assert_eq!(once, "[error.permission-denied] parcels.gpkg: system detail");
+        assert_eq!(ErrorCode::with_context(&once, "Add Data"), "[error.permission-denied] Add Data: parcels.gpkg: system detail");
+        assert_eq!(ErrorCode::with_context("plain diagnostic", "path"), "path: plain diagnostic");
+        for code in ErrorCode::ALL {
+            let context = code.message("parcels.geojson");
+            let message = ErrorCode::with_context("plain diagnostic", &context);
+            assert_eq!(ErrorCode::from_message(&message), None, "{message}");
+            assert!(message.contains(&context));
+            let message = ErrorCode::with_context(&coded, &context);
+            assert_eq!(ErrorCode::from_message(&message), Some(ErrorCode::PermissionDenied));
+        }
+    }
+
+    #[test]
+    fn error_codes_have_matching_guide_entries() {
+        let guide = include_str!("../../../docs/user-guide/error-codes.md").replace("\r\n", "\n");
+        let mut ids = std::collections::HashSet::new();
+        for code in ErrorCode::ALL {
+            let spec = code.spec();
+            assert!(ids.insert(spec.id), "duplicate error identifier: {}", spec.id);
+            let heading = format!("### `{0}` {{ #{0} }}", spec.id);
+            let entry = guide.split(&heading).nth(1).unwrap().split("\n### ").next().unwrap();
+            assert!(entry.contains(spec.meaning));
+            assert!(entry.contains(&format!("**What to do:** {}", spec.action)));
+            assert_eq!(ErrorCode::from_id(spec.id), Some(*code));
+            assert_eq!(ErrorCode::from_message(&code.message("details")), Some(*code));
+            assert!(code.doc_url().ends_with(&format!("#{}", spec.id)));
+        }
+        for heading in guide.lines().filter_map(|line| line.strip_prefix("### `")) {
+            let id = heading.split('`').next().unwrap();
+            assert!(ErrorCode::from_id(id).is_some(), "guide lists unknown error code {id}");
+        }
+        assert_eq!(ErrorCode::from_message("no layer named '[error.no-active-layer] x'"), None);
+        assert_eq!(ErrorCode::from_message("[error.unknown] details"), None);
+    }
+}

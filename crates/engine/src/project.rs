@@ -109,6 +109,7 @@ pub const CAPABILITIES: &[&str] = &[
     "graticule-color",
     "raster-shared-files",
     "ascii-grid-crs",
+    "geotiff-crs",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
@@ -188,6 +189,8 @@ pub const CAPABILITIES: &[&str] = &[
     "label-stack",
     "label-shrink",
     "label-overrun",
+    "label-repel",
+    "label-callout-from",
     "layer-raster-mask",
     "layer-shadow",
     "layer-glow",
@@ -230,7 +233,13 @@ pub const CAPABILITIES: &[&str] = &[
     "raster-classify-manual",
     "layout-element-shadow",
     "layout-ellipse-shadow",
+    KEYFRAME_TURN,
 ];
+/// An animation keyframe keeping the view's bearing or pitch (`Keyframe::bearing`,
+/// `Keyframe::pitch`, #4497), north-up and untilted too: an older reader would play and export it
+/// at the camera's own bearing and pitch, and save the project without them, so that it would
+/// follow the camera from then on.
+pub(crate) const KEYFRAME_TURN: &str = "keyframe-turn";
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
 pub(crate) const FIELD_CONFLICTS: &str = "field-conflicts";
@@ -354,12 +363,19 @@ pub(crate) fn json_within<T: Serialize + ?Sized>(value: &T, max: u64) -> Result<
         buf: Vec<u8>,
         max: usize,
         over: bool,
+        /// Where Cancel was last looked at.
+        checked: usize,
     }
     impl std::io::Write for Capped {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
             if self.buf.len().saturating_add(b.len()) > self.max {
                 self.over = true;
                 return Err(std::io::Error::other("past the limit"));
+            }
+            // A save made off the window stops on Cancel between pieces of its text.
+            if self.buf.len().saturating_sub(self.checked) >= 8 << 20 {
+                self.checked = self.buf.len();
+                rustgis_data::progress::check().map_err(std::io::Error::other)?;
             }
             // A machine short of memory gets an error, not an abort.
             self.buf.try_reserve(b.len()).map_err(|_| std::io::Error::other("out of memory"))?;
@@ -370,7 +386,7 @@ pub(crate) fn json_within<T: Serialize + ?Sized>(value: &T, max: u64) -> Result<
             Ok(())
         }
     }
-    let mut w = Capped { buf: Vec::new(), max: usize::try_from(max).unwrap_or(usize::MAX), over: false };
+    let mut w = Capped { buf: Vec::new(), max: usize::try_from(max).unwrap_or(usize::MAX), over: false, checked: 0 };
     match serde_json::to_writer(&mut w, value) {
         Ok(()) => String::from_utf8(w.buf).map(Some).map_err(|e| e.to_string()),
         Err(_) if w.over => Ok(None),
@@ -685,7 +701,7 @@ pub struct Project {
 
 /// The layers a project taking its system from the first layer added has looked at, by instance
 /// id: those looked at (each once, by the innermost step that added it), and rasters added whose
-/// pixels were still to come.
+/// pixels were still to come and that weren't drawn from a header that says their system.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FirstLayerSeen {
     pub(crate) considered: std::collections::HashSet<u64>,
@@ -1168,11 +1184,22 @@ pub struct StyleItem {
     /// the style: two styles alike but for it are equal.
     #[serde(skip)]
     pub levels_unread: u32,
+    /// Runtime counts of repaired renderer strokes; excluded from saved styles and equality.
+    #[serde(skip)]
+    pub stroke_repairs: rustgis_map::symbology::StrokeRepairs,
+}
+
+impl StyleItem {
+    /// Clears transient renderer repairs once an imported style has reported them.
+    pub(crate) fn clear_read_counts(&mut self) {
+        self.levels_unread = 0;
+        self.stroke_repairs = Default::default();
+    }
 }
 
 impl PartialEq for StyleItem {
     fn eq(&self, other: &Self) -> bool {
-        let Self { name, geometry, renderer, labels, transparency, levels_unread: _ } = self;
+        let Self { name, geometry, renderer, labels, transparency, levels_unread: _, stroke_repairs: _ } = self;
         *name == other.name
             && *geometry == other.geometry
             && *renderer == other.renderer
@@ -1190,9 +1217,11 @@ impl Serialize for StyleItem {
 impl<'de> Deserialize<'de> for StyleItem {
     /// Read as saved, keeping the count of its own levels read as other than saved.
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (read, n) = rustgis_map::fills::counted(|| StyleItem::deserialize(d));
+        let ((read, strokes), n) =
+            rustgis_map::fills::counted(|| rustgis_map::symbology::counted_stroke_repairs(|| StyleItem::deserialize(d)));
         let mut item = read?;
         item.levels_unread = u32::try_from(n).unwrap_or(u32::MAX);
+        item.stroke_repairs = strokes;
         Ok(item)
     }
 }
@@ -1464,7 +1493,8 @@ pub(crate) fn check_format(text: &str, kind: &str) -> Result<(), String> {
     }
     let header: FileFormat = serde_json::from_str(text).map_err(|e| format!("not a RustGIS {kind}: {e}"))?;
     if header.format > u64::from(READ_FORMAT) {
-        return Err(format!("this {kind} was saved by a newer RustGIS (format {}). Update RustGIS to open it.", header.format));
+        let detail = format!("this {kind} was saved by a newer RustGIS (format {}). Update RustGIS to open it.", header.format);
+        return Err(rustgis_data::error::ErrorCode::UnsupportedDocumentVersion.message(detail));
     }
     requires_known(&header.requires, kind, "open")
 }
@@ -1720,14 +1750,14 @@ impl Project {
                     .into_iter()
                     .map(ReadNotice::from),
             );
-            if let Some((code, text)) = crate::levels_unread_notice(layers, &self.styles) {
+            for (code, text) in crate::style_read_notices(layers, &self.styles) {
                 notices.push(ReadNotice::loss(code, text));
             }
             // Said once.
             let layers =
                 self.maps.iter_mut().chain(self.offline_areas.iter_mut().map(|a| &mut a.data)).flat_map(|map| map.layers.iter_mut());
-            layers.for_each(|l| l.levels_unread = rustgis_map::LevelsUnread::default());
-            self.styles.iter_mut().for_each(|s| s.levels_unread = 0);
+            layers.for_each(rustgis_map::Layer::clear_read_counts);
+            self.styles.iter_mut().for_each(crate::project::StyleItem::clear_read_counts);
         }
         notices
     }
@@ -2224,8 +2254,11 @@ impl Project {
         let mut hash = rustgis_data::provenance::FileHash::default();
         let (staged, ()) = rustgis_data::io::stage_streamed(path, |out| {
             let mut out = hash.track(out);
+            // Counted as it is written, and stopped by Cancel, a megabyte at a time.
+            rustgis_data::progress::begin(text.len());
             for bytes in text.as_bytes().chunks(1 << 20) {
                 out.write_all(bytes)?;
+                rustgis_data::progress::step(bytes.len()).map_err(std::io::Error::other)?;
             }
             Ok::<(), std::io::Error>(())
         })

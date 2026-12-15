@@ -1,0 +1,122 @@
+# Error codes
+
+Ordinary errors stop an operation. Each coded error keeps its diagnostic details and starts
+with a stable identifier in brackets. The identifier is never translated, renamed or reused.
+Use `rustgis-cli explain CODE` for the same explanation offline.
+
+These are separate from [loss codes](loss-codes.md): they do not use `--allow` or turn into
+Python data-loss warnings. Not every ordinary error has a code yet.
+
+### `error.unsupported-document-version` { #error.unsupported-document-version }
+
+The saved document uses a format version this RustGIS cannot read.
+
+**What to do:** Update RustGIS to open the document. Keep the original file unchanged until a compatible version can read it.
+
+### `error.unknown-command` { #error.unknown-command }
+
+The command identifier is not registered in this RustGIS session.
+
+**What to do:** Check the command identifier in Command Search or in the list returned by rustgis-cli commands.
+
+### `error.layer-not-found` { #error.layer-not-found }
+
+The requested layer is not in the current map.
+
+**What to do:** Check the layer name or id in the current map. Reopen the source or select a layer that still exists.
+
+### `error.no-active-layer` { #error.no-active-layer }
+
+The command needs a layer, but no existing layer is selected.
+
+**What to do:** Select a layer in the Layers pane, or give the command a layer name or id.
+
+### `error.file-not-found` { #error.file-not-found }
+
+A requested file, folder or program could not be found.
+
+**What to do:** Check the path and whether the file was moved or removed. Restore it or choose an existing path.
+
+### `error.source-access-denied` { #error.source-access-denied }
+
+A database source requires a login or refused the supplied login.
+
+**What to do:** Check the connection credentials and whether the account is authorized to log in to this database. Reconnect with an authorized account.
+
+### `error.permission-denied` { #error.permission-denied }
+
+The operating system refused access to a file or folder.
+
+**What to do:** Check the file and folder permissions, or choose a location you can read or write.
+
+### `error.storage-full` { #error.storage-full }
+
+A write failed because the disk was full or its storage quota was used up.
+
+**What to do:** Free space or quota, or save to another disk. Check the result before relying on an incomplete output.
+
+### `error.read-only` { #error.read-only }
+
+A write targeted a read-only disk or folder.
+
+**What to do:** Choose a writable location, or make the intended disk or folder writable before retrying.
+
+### `error.file-too-large` { #error.file-too-large }
+
+A file exceeded the size the operating system or filesystem permits.
+
+**What to do:** Write the output in smaller pieces, or choose a filesystem that supports larger files.
+
+### `error.out-of-memory` { #error.out-of-memory }
+
+The operating system reported that an allocation could not be satisfied.
+
+**What to do:** Close other programs or work on a smaller part of the data, for example by filtering or clipping first.
+
+### `error.invalid-expression` { #error.invalid-expression }
+
+An expression could not be read because its syntax is invalid.
+
+**What to do:** Check the expression syntax, including quotes and brackets, and check field and function names against the target data and expression guide.
+
+### `error.missing-parameter` { #error.missing-parameter }
+
+A required command parameter was not supplied.
+
+**What to do:** Supply the parameter named in the diagnostic. Check the command description for its accepted inputs.
+
+### `error.invalid-crs` { #error.invalid-crs }
+
+The supplied coordinate system identifier is malformed or ambiguous.
+
+**What to do:** Supply an explicit coordinate system identifier, such as EPSG:4326, or a complete WKT or PROJ definition.
+
+### `error.invalid-parameter` { #error.invalid-parameter }
+
+A supplied command parameter has an unsupported type, value or size.
+
+**What to do:** Correct the parameter named in the diagnostic using the accepted type, range or choices in the command description.
+
+### `error.field-not-found` { #error.field-not-found }
+
+The requested field is not in the resolved layer or standalone table.
+
+**What to do:** Check the field name in the target data. Choose an existing field or add it before retrying.
+
+### `error.unsupported-package` { #error.unsupported-package }
+
+RustGIS recognises this project, map or layer package but cannot read its package format.
+
+**What to do:** Unpack the archive with a compatible archive program, then add the data inside. See the diagnostic for the package type and suggested files.
+
+### `error.table-not-found` { #error.table-not-found }
+
+The requested standalone table is not in the current project.
+
+**What to do:** Check the table name or id in the current project. Reopen the source or choose an existing table.
+
+### `error.missing-program` { #error.missing-program }
+
+A required external program or its launch dependency could not be found when starting it.
+
+**What to do:** Check that the external program used by this operation and its runtime dependencies are installed. Check its configured program folder and PATH, then retry.

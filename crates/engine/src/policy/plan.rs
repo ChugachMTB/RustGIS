@@ -698,7 +698,11 @@ impl<'a> Builder<'a> {
             self.bind(&mut n, params, None)?;
             return Ok(n);
         }
-        let spec = *self.s.registry.get(id).ok_or_else(|| format!("unknown command '{id}'"))?;
+        let spec = *self
+            .s
+            .registry
+            .get(id)
+            .ok_or_else(|| rustgis_data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{id}'")))?;
         // `~` and a relative path are resolved first, so the node's effects, its bound files and
         // the access check all see the file the command will use (#3390).
         let resolved = self.s.given_paths(self.agent, id, params)?;
@@ -725,6 +729,7 @@ impl<'a> Builder<'a> {
                 n.effects = n.effects.union(batch_tool_effects(tool)?);
             }
             "gp.spatialJoin" => n.children.push(self.tool("spatialJoin", params)?),
+            "lidar.grid" => n.children.push(self.tool("lidarGrid", params)?),
             "gp.zonalStats" => n.children.push(self.tool("zonalStats", params)?),
             "script.run" if self.strict => {
                 n.children = self.script(params.get("script").and_then(Value::as_str).ok_or("script is required")?, depth)?

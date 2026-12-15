@@ -7,6 +7,7 @@ mod contour;
 mod dissolve_lines;
 mod flowpath;
 mod geometry;
+mod lidar;
 mod network_analysis;
 mod repair_geometry;
 mod tabulate_area;
@@ -954,6 +955,47 @@ pub static TOOLS: &[ToolSpec] = &[
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
         ],
         run: export_features,
+    },
+    ToolSpec {
+        id: "lidarGrid",
+        name: "LiDAR Terrain and Surface",
+        toolbox: "Analysis › LiDAR",
+        summary: "Builds aligned terrain and surface rasters from classified points in a projected coordinate system.",
+        params: &[
+            P {
+                name: "input",
+                label: "Classified Points",
+                kind: K::PointLayer,
+                required: true,
+                default: "",
+                help: "Complete point layer with numeric z and classification fields. Class 2 is ground. The surface excludes noise classes 7 and 18.",
+            },
+            P {
+                name: "grid",
+                label: "Reference Raster",
+                kind: K::RasterLayer,
+                required: false,
+                default: "",
+                help: "Match a full-resolution north-up grid and mask cells missing in band 1. Leave empty to use Cell Size.",
+            },
+            P {
+                name: "cellSize",
+                label: "Cell Size",
+                kind: K::Number,
+                required: false,
+                default: "",
+                help: "Positive spacing in projected units when there is no reference raster.",
+            },
+            P {
+                name: "radius",
+                label: "Ground Search Radius",
+                kind: K::Number,
+                required: true,
+                default: "",
+                help: "Maximum distance from a cell centre in projected units for inverse distance weighting.",
+            },
+        ],
+        run: lidar::grid,
     },
     ToolSpec {
         id: "idwInterpolation",
@@ -4424,6 +4466,24 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     Ok(r)
 }
 
+/// The grouping field and the columns before the statistics. The key keeps its name, so it
+/// must not hide a column Dissolve adds.
+fn dissolve_fields(ds: &Dataset, p: &Json) -> Result<(Option<usize>, Vec<Field>), String> {
+    let field = s(p, "field").trim();
+    let fi = if field.is_empty() { None } else { Some(find_field_case_insensitive(ds, field)?) };
+    let mut fields = vec![Field::new("count", FieldType::Integer)];
+    if ds.geometry_type == GeometryType::Polyline {
+        fields.push(Field::new("length_km", FieldType::Double));
+    }
+    if let Some(key) = fi.and_then(|i| ds.fields.get(i)) {
+        if let Some(taken) = fields.iter().find(|f| key.name.eq_ignore_ascii_case(&f.name)) {
+            return Err(format!("the output would have two fields named '{}'", taken.name));
+        }
+        fields.insert(0, key.clone());
+    }
+    Ok((fi, fields))
+}
+
 /// Dissolve: one feature for each value of the dissolve field (one for all without it), merging
 /// the (selected) polygons or lines holding it, with the value, `count` (the features merged),
 /// geodesic `length_km` (for line layers), and the statistics asked for, as `<STAT>_<field>`, over
@@ -4442,8 +4502,7 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         return Err("Dissolve needs a polygon or line layer".into());
     }
     let ignored_unsplit = p.get("unsplit").and_then(Json::as_bool).unwrap_or(false);
-    let field = s(p, "field").trim();
-    let fi = if field.is_empty() { None } else { Some(find_field_case_insensitive(ds, field)?) };
+    let (fi, mut fields) = dissolve_fields(ds, p)?;
     let (requests, separator) = summary_requests(ds, p)?;
     // Each group's key, polygons and records, in the order first met; found by its key's hash.
     let mut groups: Vec<(Value, Vec<MultiPolygon<f64>>, Vec<usize>)> = Vec::new();
@@ -4477,10 +4536,6 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             }
         }
     }
-    let mut fields = match fi.and_then(|i| ds.fields.get(i)) {
-        Some(f) => vec![f.clone(), Field::new("count", FieldType::Integer)],
-        None => vec![Field::new("count", FieldType::Integer)],
-    };
     let added = statistic_fields(ds, &requests, false, &fields)?;
     let first_added = fields.len();
     fields.extend(added);
@@ -6378,7 +6433,12 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
     let mut messages = vec![format!("Selected {n} features in {}", ds.name)];
     let without = ds.features.rows().filter(|f| f.geometry().is_none()).count();
     if without > 0 {
-        messages.push(format!("{without} of {} features lack geometry, so they are not selected", ds.features.len()));
+        // With Add or Remove a feature keeps the selection it had: it is left as it was, not "not
+        // selected" (#4595).
+        let mode = s(p, "mode").trim();
+        let keeps = mode.eq_ignore_ascii_case("add") || mode.eq_ignore_ascii_case("remove");
+        let what = if keeps { "are left as they were" } else { "are not selected" };
+        messages.push(format!("{without} of {} features lack geometry, so they {what}", ds.features.len()));
     }
     if picked.len() < chosen.len() {
         messages.push(format!(
@@ -9290,6 +9350,37 @@ const MAX_PIVOT_CELLS: usize = 10_000_000;
 /// The most characters of a pivot value Pivot Table keeps in a field name, besides the pivot
 /// field's name and any suffix that tells two names apart.
 const MAX_PIVOT_NAME: usize = 64;
+
+/// The fields of its layer parameter `param` that a run of `tool` with `params` reads, by their
+/// places in `schema` (that layer's fields, no rows needed), in ascending order, when it reads
+/// nothing else of that layer: no geometry and no other field. A layer read in place is then read
+/// for those fields alone. `None` for a tool that reads more, or parameters it would refuse, which
+/// the whole read then reports as before. The fields are found as the tool finds them.
+pub fn fields_read(tool: &str, param: &str, schema: &Dataset, params: &Json) -> Option<Vec<usize>> {
+    let mut keep = match (tool, param) {
+        ("summaryStatistics", "input") => {
+            let mut keep: Vec<usize> =
+                crate::stats::parse_requests(schema, params.get("statistics")).ok()?.iter().map(|r| r.field).collect();
+            keep.extend(key_fields(schema, params.get("case"), "Case Field").ok()?);
+            let field = s(params, "field").trim();
+            if !field.is_empty() {
+                keep.push(find_field_case_insensitive(schema, field).ok()?);
+            }
+            keep
+        }
+        ("pivotTable", "input") => {
+            let mut keep = key_fields(schema, params.get("fields"), "Row Field").ok()?;
+            for k in ["pivot", "value"] {
+                keep.push(find_field_case_insensitive(schema, params.get(k)?.as_str()?.trim()).ok()?);
+            }
+            keep
+        }
+        _ => return None,
+    };
+    keep.sort_unstable();
+    keep.dedup();
+    (!keep.is_empty()).then_some(keep)
+}
 
 /// Pivot Table: a row for each combination of the row fields' values (one row without them), then
 /// a field for each value of the pivot field, sorted by value, holding the value field's values in
@@ -12748,6 +12839,21 @@ mod tests {
             let union = union_all([&collapsed, &square]);
             assert_eq!(union, union_all([&square]), "{union:?}");
         });
+    }
+
+    #[test]
+    fn dissolve_refuses_a_polygon_key_named_count_but_allows_length_km() {
+        let fields = vec![Field::new("CoUnT", FieldType::Integer), Field::new("length_km", FieldType::Integer)];
+        let mut polys = Dataset::new("zones", GeometryType::Polygon, fields);
+        for x in [0.0, 1.0] {
+            polys.push(Some(sq(x, 0.0, 1.0)), vec![Value::Int(7), Value::Int(9)]);
+        }
+        let m = Map(HashMap::from([("zones".to_string(), polys)]));
+        let run = |field| crate::run("dissolve", &m, &serde_json::json!({"input": "zones", "field": field}));
+        assert_eq!(run("count").unwrap_err(), "the output would have two fields named 'count'");
+        let out = layer(run("length_km").unwrap());
+        assert_eq!(out.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["length_km", "count"]);
+        assert_eq!((out.value(0, 0), out.value(0, 1)), (&Value::Int(9), &Value::Int(2)));
     }
 
     /// Dissolve says how many features it left out for having no polygon: a point and a line in a
@@ -21233,6 +21339,27 @@ mod tests {
         match res.output {
             Output::Selection { rows, .. } => assert_eq!(rows, vec![0]),
             _ => panic!("expected selection"),
+        }
+    }
+
+    /// Features without geometry are "not selected" by New and Subset, and left as they were by Add and
+    /// Remove, which keep the selection they had (#4595).
+    #[test]
+    fn select_by_location_says_what_becomes_of_features_without_geometry_by_selection_type() {
+        let mut polys = Dataset::new("polys", GeometryType::Polygon, vec![]);
+        polys.push(Some(sq(0.0, 0.0, 2.0)), vec![]);
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
+        pts.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![]);
+        pts.push(None, vec![]);
+        let m = Map(HashMap::from([("polys".to_string(), polys), ("pts".to_string(), pts)]));
+        for (mode, said) in [
+            ("new", "1 of 2 features lack geometry, so they are not selected"),
+            ("subset", "1 of 2 features lack geometry, so they are not selected"),
+            ("add", "1 of 2 features lack geometry, so they are left as they were"),
+            ("Remove", "1 of 2 features lack geometry, so they are left as they were"),
+        ] {
+            let res = crate::run("selectByLocation", &m, &serde_json::json!({"input": "pts", "select": "polys", "mode": mode})).unwrap();
+            assert!(res.messages.iter().any(|t| t == said), "{mode}: {:?}", res.messages);
         }
     }
 

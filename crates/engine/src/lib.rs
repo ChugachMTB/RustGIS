@@ -1007,6 +1007,9 @@ pub struct Session {
     /// How rasters added from now on are drawn (`raster.setDefaultStyle`; kept with the app's
     /// preferences, not the project).
     pub raster_defaults: rustgis_map::RasterDefaults,
+    /// Raised each time `raster.setDefaultStyle` chooses a default, the one in use included, so the
+    /// app keeps that choice over a preference that was brought into range as it was read (#4577).
+    pub raster_defaults_chosen: u64,
     /// The favourite arrangement of publication layouts (`layout.arrangement`, #1379): a name or a
     /// corner for each surround, kept with the app's preferences, not the project.
     pub layout_favourite: serde_json::Value,
@@ -1744,6 +1747,7 @@ impl Session {
             database_logins: connections::DatabaseLogins::default(),
             web_logins: service_logins::SessionLogins::new(),
             raster_defaults: rustgis_map::RasterDefaults::default(),
+            raster_defaults_chosen: 0,
             layout_favourite: serde_json::Value::String("classic".into()),
             layout_arrangements: serde_json::Map::new(),
             relief_presets: serde_json::Map::new(),
@@ -2550,7 +2554,11 @@ impl Session {
             self.merge = merge;
             return self.invoke(op, policy::Txn::Own);
         }
-        let Some(&spec) = self.registry.get(id) else { return Err(format!("unknown command '{}'", project_log::log_identifier(id))) };
+        let Some(&spec) = self.registry.get(id) else {
+            return Err(
+                rustgis_data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{}'", project_log::log_identifier(id)))
+            );
+        };
         // A command of an extension that is off says so before anything else about it (before
         // its parameters are read or a layer is made active for its conditions).
         if let Some(why) = self.extensions.blocks(id) {
@@ -2568,7 +2576,7 @@ impl Session {
         self.reclaim_rooms();
         let (blocked, named, table) = self.conditions(&spec, params);
         if let Some(why) = blocked {
-            return Err(format!("{}: {why}", spec.label));
+            return Err(self.condition_error(&spec, params, why));
         }
         let (mutates, label) = (spec.mutates, spec.label);
         let target = if id == "edit.addPoint" { cmd::edit::point_target(self, params)? } else { named.or(active) };
@@ -2628,6 +2636,47 @@ impl Session {
     pub fn why_blocked(&mut self, id: &str, params: &Value) -> Option<&'static str> {
         let spec = *self.registry.get(id)?;
         self.conditions(&spec, params).0
+    }
+
+    /// Preserve named-layer failures and classify known selection conditions only when their
+    /// resolved target is absent. In particular, the raster prompt also refuses vector layers.
+    pub(crate) fn condition_error(&self, spec: &CommandSpec, params: &Value, why: &str) -> String {
+        let layer_params = if spec.id == "edit.applyShapeConversion" { params.get("preview").unwrap_or(params) } else { params };
+        let table = cmd::table_given_as_layer(self, layer_params).is_some();
+        let first;
+        let layer_params = match layer_params.get("layer") {
+            Some(Value::Array(layers)) => {
+                first = serde_json::json!({"layer": layers.first()});
+                &first
+            }
+            _ => layer_params,
+        };
+        let named = if table {
+            None
+        } else {
+            match cmd::given_layer(self.map(), layer_params, "layer") {
+                Some(Err(error)) => return error,
+                Some(Ok(layer)) => Some(layer),
+                None => None,
+            }
+        };
+        // A command accepting a standalone table must report its failed lookup before the
+        // selection prompt that ran without that missing table as its condition target.
+        if why == cmd::NO_ACTIVE_LAYER
+            && params.get("layer").is_none_or(Value::is_null)
+            && spec.param_keys().is_some_and(|keys| keys.contains(&"table"))
+            && let Err(error) = self.table_index(params)
+            && rustgis_data::error::ErrorCode::from_message(&error) == Some(rustgis_data::error::ErrorCode::TableNotFound)
+        {
+            return error;
+        }
+        let target = named.or_else(|| self.active_layer.and_then(|id| self.map().layer(id)));
+        let detail = format!("{}: {why}", spec.label);
+        if !table && target.is_none() && matches!(why, cmd::NO_ACTIVE_LAYER | cmd::NO_ACTIVE_RASTER | cmd::NO_ACTIVE_POLYGONS) {
+            rustgis_data::error::ErrorCode::NoActiveLayer.message(detail)
+        } else {
+            detail
+        }
     }
 
     /// Command `spec`'s conditions with `params`, and the layer and table they name. Layer
@@ -5300,11 +5349,12 @@ impl Session {
     pub fn table_index(&self, p: &Value) -> Result<usize, String> {
         let tables = &self.project.tables;
         match p.get("table") {
-            Some(Value::Number(n)) => n
-                .as_u64()
-                .and_then(|id| tables.iter().position(|t| u64::from(t.id) == id))
-                .ok_or_else(|| format!("no standalone table with id {n}")),
-            Some(Value::String(s)) => project::find_table(tables, s).ok_or_else(|| format!("no standalone table named '{s}'")),
+            Some(Value::Number(n)) => n.as_u64().and_then(|id| tables.iter().position(|t| u64::from(t.id) == id)).ok_or_else(|| {
+                let detail = format!("no standalone table with id {n}");
+                if n.as_u64().is_some() { rustgis_data::error::ErrorCode::TableNotFound.message(detail) } else { detail }
+            }),
+            Some(Value::String(s)) => project::find_table(tables, s)
+                .ok_or_else(|| rustgis_data::error::ErrorCode::TableNotFound.message(format!("no standalone table named '{s}'"))),
             _ => Err("give the table's name or id (\"table\")".to_string()),
         }
     }
@@ -5538,10 +5588,49 @@ fn take_cjk_scan_summary_for_session() -> Option<rustgis_render::fonts::CjkRootS
     rustgis_render::fonts::take_cjk_scan_summary()
 }
 
-/// The notice for the layers and saved styles read with fill or outline levels other than saved
-/// (`levels_unread`), naming them; `None` when none was. Said where they are kept: what a read
-/// leaves out says nothing of its levels.
-pub(crate) fn levels_unread_notice<'a>(
+/// Coded repairs of the layers and styles retained by a read. Dropped strokes and changed
+/// settings have separate counts; unrelated layers and styles contribute nothing.
+pub(crate) fn style_read_notices<'a>(
+    layers: impl IntoIterator<Item = &'a rustgis_map::Layer>,
+    styles: impl IntoIterator<Item = &'a project::StyleItem>,
+) -> Vec<(rustgis_data::loss::LossCode, notice_text::NoticeText)> {
+    use notice_text::NoticeText;
+    use rustgis_data::loss::LossCode;
+    let layers: Vec<_> = layers.into_iter().collect();
+    let styles: Vec<_> = styles.into_iter().collect();
+    let mut notices: Vec<_> = levels_unread_notice(layers.iter().copied(), styles.iter().copied()).into_iter().collect();
+    for (dropped, code, message) in [
+        (true, LossCode::DroppedOverLimit, "{n} line stroke(s) past the limit of {limit} in {names} dropped while reading"),
+        (false, LossCode::ChangedRepaired, "{n} line stroke setting(s) in {names} brought into range while reading"),
+    ] {
+        let read = layers.iter().map(|l| (&l.name, l.stroke_reads.all)).chain(styles.iter().map(|s| (&s.name, s.stroke_repairs)));
+        let (mut n, mut names) = (0usize, Vec::new());
+        for (name, repairs) in read {
+            let count = if dropped { repairs.dropped } else { repairs.adjusted };
+            if count > 0 {
+                n = n.saturating_add(count);
+                names.push(format!("'{}'", project::short_name(name)).into());
+            }
+        }
+        if n > 0 {
+            notices.push((
+                code,
+                NoticeText::format(
+                    message,
+                    [
+                        ("n", n.to_string().into()),
+                        ("names", NoticeText::list_capped(names)),
+                        ("limit", rustgis_map::symbology::MAX_STROKES.to_string().into()),
+                    ],
+                ),
+            ));
+        }
+    }
+    notices
+}
+
+/// Fill or outline levels read otherwise, named only for the items the read retains.
+fn levels_unread_notice<'a>(
     layers: impl IntoIterator<Item = &'a rustgis_map::Layer>,
     styles: impl IntoIterator<Item = &'a project::StyleItem>,
 ) -> Option<(rustgis_data::loss::LossCode, notice_text::NoticeText)> {

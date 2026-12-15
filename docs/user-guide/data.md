@@ -1866,7 +1866,13 @@ to a north-up grid as it is read, and a notice gives the grid's size and cell, a
 to be coarser than the file's original full-resolution cells to stay within the sample limit,
 including when an overview or every few pixels of the image were read. A GeoTIFF with no coordinate system whose
 coordinates fit in degrees is read as WGS 84 with a notice, as is one whose own projection can't be read
-(the notice says why); metres of a system that can't be read are refused. The coordinate system is an EPSG code,
+(the notice says why); metres of a system that can't be read are refused. A GeoTIFF with a georeference but no
+coordinate system, or only a local one (`LOCAL_CS`, as an old scan georeferenced in a site grid has), is refused
+with what is wrong and the two ways out: give `"crs"` to `layer.addData` (or `layer.addDataBytes`), such as
+`"crs": "EPSG:31255"`, and it is read in that system, with a notice, and kept with the layer when the project
+reopens (a RustGIS older than this refuses such a project by name); or open it with `"as": "scan"` and place it
+with **Georeference**. A `"crs"` given for a GeoTIFF that names its own usable system is set aside for the
+file's, and a notice says which was used. The coordinate system is an EPSG code,
 or the file's own projection described in its GeoKeys (Albers, Lambert conformal conic, transverse
 Mercator, Mercator, Lambert azimuthal, stereographic, equirectangular, sinusoidal and others), which an
 exported GeoTIFF keeps. A raster too large to hold in memory (more than 120 million samples, or
@@ -1895,7 +1901,9 @@ immutable object address when the server cannot expose a validator.
 
 On the desktop, a large tiled GeoTIFF with usable overviews opens in place. The map draws tiles
 from the part in view while the overview loads in the background. Cancel in the status bar stops
-the overview read. The map can still draw source tiles within its cache budget.
+the overview read. The map can still draw source tiles within its cache budget. A raster turned
+meanwhile (`raster.rotation`) isn't drawn from its tiles on a flat map: the map leaves it out, says
+so, and draws it turned once the overview is ready (after Cancel, use **Reload Data**).
 
 In the desktop and phone apps, `layer.addData` can return before the overview is ready, with
 `"pending": true` and null `width` and `height`. This applies to every caller in those apps: the
@@ -1941,6 +1949,12 @@ With a raster layer selected in Layers, the **Style** and **Data** tabs show its
 | Style › Rendering | **Symbology**: Stretch, RGB, Classify, Unique Values, Colormap, Shaded Relief; **Stretch Type**: None, Minimum Maximum, Custom Min/Max (your own bounds, one pair per colour channel on an RGB layer), Percent Clip, Standard Deviation, Histogram Equalize; **DRA** (stretch the pixels in view); **Resampling** (nearest or bilinear); **Band Combination** (natural colour, colour infrared, or any bands) |
 | Style › Enhancement | Brightness, contrast, gamma; a tone **Curve** (in the Symbology pane) |
 | Data | Raster information (size, bands, statistics, coordinate system) and Export Raster (GeoTIFF) |
+
+Percent Clip takes 0 to 49 % at each end, Standard Deviation 0.1 to 10, brightness and contrast
+−100 to 100, and gamma 0.1 to 10. A project, map, layer file or offline map holding one past its
+range, as one edited by hand can, opens with it at the nearest end of the range. A notice for each
+of these settings gives the layers, the value in the file and the one drawn (`changed.repaired`).
+Past five layers it names the first five and counts the rest.
 
 **Classify** draws one band in classes, worked out by the same methods as Graduated Colors, or
 typed by hand with **Manual** (`raster.symbology` with `"method": "manual", "breaks": [5, 10, 15]`):

@@ -273,6 +273,15 @@ A label class with an overrun (`labels.placement` with an `overrun`) requires `l
 layer, a saved style or a saved `labels.placement` step: an older reader would place the labels with
 the usual overrun and save the layer again without the setting, or run the step without it.
 
+A label class that repels its crowded labels (its `repel` settings) requires `label-repel`, in a
+layer or a saved style: an older reader would place the labels one at a time and save the layer
+again without the setting.
+
+A label class starting its callout lines at fields (`callout_from`, set by Convert To Annotation for
+the labels the map draws a line from) requires `label-callout-from`, in a layer or a saved style: an older
+reader would start every line at the annotation's own point, drawing none, and save the layer again
+without the setting.
+
 Projects and map files with a tile layer drawn nearest (`map.setTiles` with `"resampling":
 "nearest"`) require `tile-resampling`, so an older reader refuses them instead of drawing the layer
 blended and saving it again without the setting. So do projects with a saved `map.addTiles` or
@@ -486,6 +495,14 @@ drops it. One on an ellipse also requires `layout-ellipse-shadow`, in a project 
 import, since a reader whose rectangles alone cast one would drop it. A saved `layout.update`
 doesn't say which kind it changes, and needs no more: that reader refuses the shadow there, saying
 so.
+
+Projects with an animation keyframe keeping the view's bearing or pitch (`bearing` or `pitch` on
+a keyframe, which `animation.add` always sets) require `keyframe-turn`, so an older reader refuses
+them instead of playing and exporting the animation at the camera's own bearing and pitch and
+saving the keyframes again without (#4497). A north-up, untilted keyframe (0) requires it too:
+saved again without its fields, it would follow the camera when read back. A keyframe without the
+fields (one saved before them) needs nothing and follows the camera, as it did. A saved
+`animation.add` needs nothing: it takes no new parameter, and the keyframe it adds is the view.
 
 Projects with a layout element other than a text turned (`rotation` on the element) require
 `layout-element-rotation`, so an older reader refuses them instead of drawing it upright and
@@ -821,3 +838,23 @@ A proposal for a dependency answers:
 One maintainer takes the [release quality pass](contributing.md#releases) for each release and
 says so in the version-bump pull request. Each point left for the pass is fixed, filed as an issue,
 or dropped with a reply on its comment; none carries into a second release unrecorded.
+
+## Review outcomes
+
+The review-deferral check also reports **advisory** missing outcomes for categorized defects
+and human replies deferring a finding (including other reviewers' findings). It does not decide
+whether an unclassified suggestion is a defect. A PR author or maintainer records the outcome
+on a line of its own in the review thread:
+
+- `Review outcome: fixed <commit or other verification evidence>`
+- `Review outcome: rejected <reason the finding does not apply>`
+- `Review outcome: tracked https://github.com/opengeos/RustGIS/issues/123`
+
+Resolved threads are checked too: resolving a thread alone does not record its disposition.
+The latest explicit outcome is used. Tracked links must name an accessible issue in this
+repository; a privately drafted issue is not tracking. Open and closed issues both count, so a
+follow-up already fixed stays linked. Fixed/rejected explanations are human evidence, not proof
+that CI independently validates. These advisories leave the existing release-quality deferral
+rule in force and do not block merging. Categorized security findings are excluded from these advisories; they stay in private
+reporting and need no public issue or sensitive explanation. Categorized quality points use the
+existing quality marker instead of a defect outcome. The check never creates issues or posts replies.

@@ -508,6 +508,11 @@ start, back from its end, on from its middle), `"averageAngle"` turns a mark at 
 the line over that stretch of it (smoother on a line of many short bends), `"rotate": false`
 keeps marks upright, and `"outline"` gives markers an outline as wide as the stroke.
 
+Line stroke widths, offsets, saved dash patterns and marker settings outside their supported ranges are brought
+into range with a `changed.repaired` loss notice. Reading a project, map, layer/group or style file
+also reports excess strokes under `dropped.over-limit`; each stack keeps its first 16.
+Finite marker angles wrap to the equivalent turn without a loss notice.
+
 A stroke can also draw an arrow along the line, as flows, routes and annotations are drawn, as
 QGIS's arrow line draws it: **Draw** › **Arrow**. Its body runs from a **Start width** at its tail
 to an **End width** where it meets the head (with heads at both ends, its end width throughout).
@@ -609,24 +614,29 @@ The new layer contains a copy of the selected features. Recreate it if the flag 
 
 RustGIS measures sizes in two kinds of point, and both are shown as "pt":
 
-- **Symbol sizes and line widths** (marker sizes, Proportional Symbols' smallest and largest
-  sizes, outline, line and stroke widths and offsets, dash lengths, and the widths of layout
-  lines, rectangles, ellipses and grids) are in points of 1/96 inch, a screen pixel at 100 %:
+- **Symbol sizes and line widths** are in points of 1/96 inch, a screen pixel at 100 %. These
+  include marker sizes, Proportional Symbols' smallest and largest sizes, outline, line and
+  stroke widths and offsets, dash lengths, line marks, fill patterns, diagrams, drop shadows and
+  glows, clusters, heat maps and point displacement, graphics, and the widths of layout lines,
+  rectangles, ellipses, grids, frame borders and backgrounds. Three label lengths are measured
+  this way too: a class's clearance, the distance within which duplicates are left out, and a
+  callout's longest line. Such a size is drawn so:
   a 72 pt circle marker is 72 pixels across in a map exported at 96 dpi, which is 0.75 inch, and
   1 pt is 0.75 of a typographic point. Other shapes differ from the circle: a square is 0.9 of
   its size across, a diamond 0.9 wide and 1.15 tall, a triangle as wide and 0.93 tall, and a star
   about 1.14 wide and 1.09 tall.
 - **Text sizes** (labels, layout text, legend and chart text) are typographic points, 1/72 inch,
-  as in other programs: a 72 pt label's em is one inch.
+  as in other programs: a 72 pt label's em is one inch. So are the lengths drawn with the text:
+  a label's offset, halo, letter spacing, repeat, distance from its line and background, and a
+  layout text's outline and halo.
 
 So a size from ArcGIS Pro, QGIS or a style guide, where every point is 1/72 inch, is typed as is
 for text and multiplied by 4/3 for a symbol or a line: a 3 pt marker is 4 here, a 0.75 pt line
-is 1. Styles imported from QGIS are converted already. The symbols of an ArcGIS map or feature
-service layer are not converted yet, a known gap, so for now they draw at 3/4 of the size the
-service gives them. The help of the main symbol commands (`layer.marker`, `layer.outline`,
-`layer.symbology`, `layer.sizeBy` and `layout.addElement`) names these sizes as points of 1/96
-inch, `layer.lineStrokes` does so for its widths and offsets, and `layout.update` for the widths
-of rectangles, ellipses and lines; other entries say only "points", or give no unit.
+is 1. Styles imported from QGIS, and the symbols of an ArcGIS map or feature service layer, are
+converted when they come in: a service's 9 pt marker is 12 here, as large as ArcGIS draws it.
+In the panes, both read "pt", and a size in points of 1/96 inch says so when the pointer rests
+on it. The command help names these sizes as points of 1/96 inch; a length it gives in points
+with no more is a text's.
 
 ### Reference scale
 
@@ -1123,6 +1133,17 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   of two), which can be some way from where the label was drawn: its angle, curve, repeats and
   distance from the line are left out, and the conversion says how many, and how many of them
   belong to a class that repeats along lines (each becomes one point).
+  A label the map draws a line from back to its feature (one a callout moved, or one moved by hand
+  in a class with callouts; not one along a line, which becomes a point at its line's middle
+  vertex and gets none) keeps that line: the annotation gets two number fields,
+  `FROM_X` and `FROM_Y`, holding the feature's place in longitude and latitude as the map drew it,
+  and its classes draw the line from there to the text, with the length and style of the class's
+  callouts at the conversion. The fields exist only when the map draws such a line, and are empty
+  for the other labels. When you move an annotation point by hand, the line stays on the feature and
+  its text end follows the text, and turning **Callouts** off on the annotation hides the lines. The
+  conversion says how many labels keep their feature's place, and how many lines it couldn't keep
+  (a point with no longitude and latitude). A project with these lines requires the `label-callout-from`
+  capability: an older version refuses it instead of drawing the annotation without them.
 - **Label classes** label different features differently, such as large cities in larger text.
   Each class has a SQL clause choosing its features, and its own field, text symbol, placement
   and visibility range. Each class labels every feature its clause matches, the **Default**

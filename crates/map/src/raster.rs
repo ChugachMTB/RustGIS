@@ -526,11 +526,13 @@ impl RasterLayer {
         if !self.restyle {
             return self.style.clone();
         }
+        // Set on the layer, not found from its pixels, so it is the stand-in's too.
+        let rotation = self.style.rotation;
         if let Some(style) = self.look.as_ref().and_then(|look| RasterStyle::for_look(grid, look)) {
-            return style;
+            return RasterStyle { rotation, ..style };
         }
         let defaults = self.pending_defaults();
-        let mut style = RasterStyle::default_with(grid, &defaults);
+        let mut style = RasterStyle { rotation, ..RasterStyle::default_with(grid, &defaults) };
         default_rgb_style(&mut style, grid, defaults.stretch, defaults.resampling);
         style
     }
@@ -624,6 +626,8 @@ impl RasterLayer {
         // An SRTM tile or DTED file takes no subdataset or coordinate system: the ones the layer
         // had were said to be ignored as it was read, and aren't kept.
         let elevation = rustgis_data::raster::is_elevation_name(path);
+        // A GeoTIFF's `"crs"` is kept only while it places the file (#4500).
+        let set_aside = rustgis_data::raster::is_tiff_name(path) && !r.crs_given;
         let mut layer = RasterLayer {
             path: Some(path.into()),
             in_place: false,
@@ -636,7 +640,7 @@ impl RasterLayer {
             embedded_same: None,
             embedded_lost: false,
             subdataset: sub.filter(|_| !elevation).map(String::from),
-            crs: self.crs.clone().filter(|_| !elevation),
+            crs: self.crs.clone().filter(|_| !elevation && !set_aside),
             time_zarr: None,
             placement: self.placement,
             rows: None,
@@ -1199,7 +1203,7 @@ impl RasterLayer {
         match r {
             Ok(mut r) => {
                 physical_units(&mut r, self.scaled);
-                self.forget_ignored_options();
+                self.forget_ignored_options(&r);
                 self.repair_style(&r);
                 self.say_stored_values(&r);
                 self.data = Some(Arc::new(r));
@@ -1423,11 +1427,13 @@ impl RasterLayer {
             Ok(raster) => {
                 self.pixels_said = false;
                 self.lost_said = false;
+                self.forget_ignored_options(&raster);
                 let look = self.look.take();
                 if let Some(look) = &look {
                     self.look_lost = RasterStyle::look_lost(&raster, look);
                 }
                 if std::mem::take(&mut self.restyle) {
+                    let rotation = self.style.rotation;
                     let look = look.and_then(|look| RasterStyle::for_look(&raster, &look));
                     match look {
                         Some(style) => self.set_explicit_style(style),
@@ -1437,11 +1443,13 @@ impl RasterLayer {
                             self.apply_default_rgb(&raster, defaults.stretch, defaults.resampling);
                         }
                     }
+                    // The look is the file's or its address's; the rotation was set while they were
+                    // read (`raster.rotation`), and stays.
+                    self.style.rotation = rotation;
                 } else {
                     self.repair_style(&raster);
                 }
                 self.say_stored_values(&raster);
-                self.forget_ignored_options();
                 self.data = Some(raster);
                 self.header_grid = HeaderGrid::default();
                 if matches!(self.overview_display, Some(OverviewDisplay::Opening(_))) {
@@ -2235,9 +2243,20 @@ impl RasterLayer {
     /// (a project saved when these files went through GDAL kept them): reading it said they are
     /// ignored, once, and the project saved again leaves them out, so the next open doesn't say it
     /// again.
-    fn forget_ignored_options(&mut self) {
+    fn forget_ignored_options(&mut self, read: &Raster) {
         if self.embedded.is_none() && self.path.as_deref().is_some_and(rustgis_data::raster::is_elevation_name) {
             self.subdataset = None;
+            self.crs = None;
+        }
+        self.forget_set_aside_crs(read);
+    }
+
+    /// Drops the `"crs"` a GeoTIFF layer keeps once a read of its file didn't place it by it (#4500):
+    /// the file names a usable system of its own now (one put in its place), which the read used and
+    /// said set aside the one given, so the project doesn't keep a request its file sets aside.
+    fn forget_set_aside_crs(&mut self, read: &Raster) {
+        let name = self.file_name.as_deref().or(self.path.as_deref());
+        if self.crs.is_some() && !read.crs_given && name.is_some_and(rustgis_data::raster::is_tiff_name) {
             self.crs = None;
         }
     }
@@ -3050,16 +3069,95 @@ impl Stretch {
         max: Option<f64>,
         stats: Option<&BandStats>,
     ) -> Option<Stretch> {
-        let pct = |v: Option<f64>| v.unwrap_or(0.5).clamp(0.0, 49.0);
+        let pct = |v: Option<f64>| Ranged::ClipLow.nearest(v.unwrap_or(0.5));
         Some(match code.trim().to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
             "none" => Stretch::None,
             "minmax" | "minimummaximum" => Stretch::MinMax,
             "custom" | "custommin/max" => Stretch::custom(min.or(stats.map(|s| s.min))?, max.or(stats.map(|s| s.max))?),
             "percentclip" => Stretch::PercentClip { low: pct(low), high: pct(high) },
-            "standarddeviation" | "stddev" => Stretch::StandardDeviation { n: n.unwrap_or(2.0).clamp(0.1, 10.0) },
+            "standarddeviation" | "stddev" => Stretch::StandardDeviation { n: Ranged::Deviations.nearest(n.unwrap_or(2.0)) },
             "histogramequalize" | "histogramequalization" => Stretch::HistogramEqualize,
             _ => return None,
         })
+    }
+}
+
+/// A number of a raster's stretch or enhancement that has a range (#4577).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ranged {
+    /// A Percent Clip's `low`.
+    ClipLow,
+    /// A Percent Clip's `high`.
+    ClipHigh,
+    /// A Standard Deviation's `n`.
+    Deviations,
+    Brightness,
+    Contrast,
+    Gamma,
+}
+
+/// A value [`RasterStyle::bring_into_range`] changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BroughtIn {
+    pub what: Ranged,
+    pub was: f64,
+    pub now: f64,
+}
+
+impl Ranged {
+    /// The least and the most `raster.stretch` and `raster.enhance` take.
+    pub fn range(self) -> (f64, f64) {
+        match self {
+            Ranged::ClipLow | Ranged::ClipHigh => (0.0, 49.0),
+            Ranged::Deviations | Ranged::Gamma => (0.1, 10.0),
+            Ranged::Brightness | Ranged::Contrast => (-100.0, 100.0),
+        }
+    }
+
+    /// The value of the range nearest to `v` (not a number stays so).
+    pub fn nearest(self, v: f64) -> f64 {
+        let (least, most) = self.range();
+        v.clamp(least, most)
+    }
+
+    /// Sets `v` to the nearest value of the range, or to the default when it isn't a number, and
+    /// adds the change to `changed`. A value in range stays as it is.
+    fn bring(self, v: &mut f64, changed: &mut Vec<BroughtIn>) {
+        let (least, most) = self.range();
+        if (least..=most).contains(v) {
+            return;
+        }
+        let default = match self {
+            Ranged::ClipLow | Ranged::ClipHigh => 0.5,
+            Ranged::Deviations => 2.0,
+            Ranged::Brightness | Ranged::Contrast => 0.0,
+            Ranged::Gamma => 1.0,
+        };
+        let now = if v.is_nan() { default } else { self.nearest(*v) };
+        changed.push(BroughtIn { what: self, was: *v, now });
+        *v = now;
+    }
+}
+
+/// `v` for a notice: as it is written, and with an exponent when it is very large or very small
+/// ("20", "0.1", "1e300"), where all its digits would fill the notice.
+pub fn short_num(v: f64) -> String {
+    let text = format!("{v:?}");
+    text.strip_suffix(".0").map(str::to_string).unwrap_or(text)
+}
+
+impl Stretch {
+    /// Brings a Percent Clip's ends and a Standard Deviation's `n` into their ranges, adding what
+    /// changed to `changed`.
+    fn bring_into_range(&mut self, changed: &mut Vec<BroughtIn>) {
+        match self {
+            Stretch::PercentClip { low, high } => {
+                Ranged::ClipLow.bring(low, changed);
+                Ranged::ClipHigh.bring(high, changed);
+            }
+            Stretch::StandardDeviation { n } => Ranged::Deviations.bring(n, changed),
+            Stretch::None | Stretch::MinMax | Stretch::Custom { .. } | Stretch::HistogramEqualize => {}
+        }
     }
 }
 
@@ -3395,18 +3493,15 @@ impl Default for RasterDefaults {
 
 impl RasterDefaults {
     /// Settings read from a file or preference, made safe to use: a custom stretch falls back to
-    /// the default one and parameters are clamped to what `raster.stretch` accepts.
-    pub fn sanitized(mut self) -> RasterDefaults {
-        self.stretch = match self.stretch {
-            Stretch::Custom { .. } => Stretch::default(),
-            Stretch::PercentClip { low, high } => {
-                let pct = |v: f64| if v.is_finite() { v.clamp(0.0, 49.0) } else { 0.5 };
-                Stretch::PercentClip { low: pct(low), high: pct(high) }
-            }
-            Stretch::StandardDeviation { n } => Stretch::StandardDeviation { n: if n.is_finite() { n.clamp(0.1, 10.0) } else { 2.0 } },
-            st => st,
-        };
-        self
+    /// the default one and parameters are brought into what `raster.stretch` accepts. Gives those
+    /// it changed too, for the caller to say.
+    pub fn sanitized(mut self) -> (RasterDefaults, Vec<BroughtIn>) {
+        if matches!(self.stretch, Stretch::Custom { .. }) {
+            self.stretch = Stretch::default();
+        }
+        let mut changed = Vec::new();
+        self.stretch.bring_into_range(&mut changed);
+        (self, changed)
     }
 }
 
@@ -3844,6 +3939,18 @@ impl RasterStyle {
             }
             RasterRenderer::Rgb { .. } | RasterRenderer::Colormap { .. } => {}
         }
+    }
+
+    /// Brings the stretch's percentages or deviations, the brightness, the contrast and the gamma
+    /// into the ranges their commands take, giving those it changed (a file can hold any number,
+    /// #4577): a Percent Clip whose two cuts meet, or a negative `n`, would draw every cell alike.
+    pub fn bring_into_range(&mut self) -> Vec<BroughtIn> {
+        let mut changed = Vec::new();
+        self.stretch.bring_into_range(&mut changed);
+        Ranged::Brightness.bring(&mut self.brightness, &mut changed);
+        Ranged::Contrast.bring(&mut self.contrast, &mut changed);
+        Ranged::Gamma.bring(&mut self.gamma, &mut changed);
+        changed
     }
 
     /// Keeps band numbers inside the raster and replaces an unavailable Colormap renderer
@@ -6083,6 +6190,35 @@ mod tests {
         layer
     }
 
+    /// A rotation doesn't depend on the pixels, so one set while the overview is read is in the
+    /// preview's style and kept as the pixels land: in the file's own look or its address's, after
+    /// a read that failed, and in a project saved meanwhile. The rest of the style is the look the
+    /// pixels give.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_rotation_set_while_the_overview_reads_is_kept_as_it_lands() {
+        let ranged = AddressLook { bands: Vec::new(), range: Some((1.0, 5.0)) };
+        for look in [None, Some(ranged)] {
+            let mut finish = None;
+            let mut layer = RasterLayer::opening_tiled("dem.tif".into(), dem(), false, |done| finish = Some(done));
+            layer.look = look;
+            let mut plain = layer.clone();
+            layer.style.rotation = 30.0;
+            assert_eq!(layer.preview_style(&dem()), RasterStyle { rotation: 30.0, ..plain.preview_style(&dem()) });
+            // Saved before the pixels landed, read again by the project opened.
+            let mut reopened: RasterLayer = serde_json::from_str(&serde_json::to_string(&layer).unwrap()).unwrap();
+            reopened.land(Err("no answer".into()));
+            assert_eq!(reopened.style.rotation, 30.0);
+            reopened.land(Ok(Arc::new(dem())));
+            finish.unwrap()(Ok((dem(), false)));
+            assert!(!layer.poll_reload() && !plain.poll_reload());
+            assert_eq!(plain.style.rotation, 0.0);
+            let turned = RasterStyle { rotation: 30.0, ..plain.style.clone() };
+            assert_eq!(layer.style, turned);
+            assert_eq!(reopened.style, turned);
+        }
+    }
+
     #[test]
     fn palette_loss_repairs_only_the_renderer() {
         let r = dem();
@@ -6599,6 +6735,43 @@ mod tests {
         assert_eq!(serde_json::from_value::<RasterStyle>(json).unwrap(), rl.style);
         let plain = serde_json::to_value(RasterStyle::default_for(&r)).unwrap();
         assert!(plain.get("mask").is_none(), "no mask, nothing saved");
+    }
+
+    /// A style's numbers past their ranges are brought to the nearest in them, one that isn't a
+    /// number to its default, and each change is given; those in range stay as they are (#4577).
+    #[test]
+    fn a_style_past_its_ranges_is_brought_into_them() {
+        let mut style = RasterStyle::placeholder();
+        let was = style.clone();
+        assert_eq!(style.bring_into_range(), []);
+        assert_eq!(style, was);
+        let clip = |low, high| Stretch::PercentClip { low, high };
+        let deviations = |n| Stretch::StandardDeviation { n };
+        for (given, want, changes) in [
+            (clip(0.0, 49.0), clip(0.0, 49.0), 0),
+            (clip(60.0, 49.0), clip(49.0, 49.0), 1),
+            (clip(-1.0, f64::INFINITY), clip(0.0, 49.0), 2),
+            (clip(f64::NAN, f64::NEG_INFINITY), clip(0.5, 0.0), 2),
+            (deviations(0.1), deviations(0.1), 0),
+            (deviations(-1.0), deviations(0.1), 1),
+            (deviations(1e20), deviations(10.0), 1),
+            (deviations(f64::NAN), deviations(2.0), 1),
+        ] {
+            style.stretch = given;
+            assert_eq!(style.bring_into_range().len(), changes, "{given:?}");
+            assert_eq!(style.stretch, want, "{given:?}");
+            // The default style for new rasters alike.
+            let (defaults, changed) = RasterDefaults { stretch: given, ..Default::default() }.sanitized();
+            assert_eq!((defaults.stretch, changed.len()), (want, changes), "{given:?}");
+        }
+        assert_eq!([20.0, 0.1, -3.0, -1e20, 1e300, 1e-300].map(short_num), ["20", "0.1", "-3", "-1e20", "1e300", "1e-300"]);
+        (style.brightness, style.contrast, style.gamma) = (f64::NAN, -100.5, 0.0);
+        let changed = style.bring_into_range();
+        assert_eq!(
+            changed.iter().map(|c| (c.what, c.now)).collect::<Vec<_>>(),
+            [(Ranged::Brightness, 0.0), (Ranged::Contrast, -100.0), (Ranged::Gamma, 0.1)]
+        );
+        assert_eq!((style.brightness, style.contrast, style.gamma), (0.0, -100.0, 0.1));
     }
 
     #[test]

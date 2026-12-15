@@ -9,8 +9,8 @@ use rustgis_data::raster::{self, Raster};
 use rustgis_geom::Extent;
 use rustgis_map::curve::{self, Channel, ToneCurve};
 use rustgis_map::raster::{
-    Flats, GENERALIZE_MAX, Normalizer, RasterLayer, RasterMask, RasterRenderer, RasterStyle, Resampling, Rock, Stretch, classify_manual,
-    classify_masked, unique_values,
+    BroughtIn, Flats, GENERALIZE_MAX, Normalizer, Ranged, RasterLayer, RasterMask, RasterRenderer, RasterStyle, Resampling, Rock, Stretch,
+    classify_manual, classify_masked, short_num, unique_values,
 };
 use rustgis_map::{ClassMethod, Ramp, RasterDefaults};
 use serde_json::{Value, json};
@@ -54,7 +54,7 @@ pub(crate) fn need_raster(s: &Session) -> Option<&'static str> {
         Some(l) if l.raster.as_ref().is_some_and(|r| r.data.is_some()) => None,
         Some(l) if l.raster.as_ref().is_some_and(|r| r.overview_reading()) => Some(OVERVIEW_PENDING),
         Some(l) if l.is_raster() => Some("the raster's data couldn't be read"),
-        _ => Some("select a raster layer in the Layers pane first"),
+        _ => Some(super::NO_ACTIVE_RASTER),
     }
 }
 
@@ -101,9 +101,9 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"layer"?, "red"?: a whole band number from 1, "green"?: a whole band number from 1, "blue"?: a whole band number from 1, "preset"?: "natural"|"colorInfrared"}"#),
         C::new("raster.enhance", "Enhancement", "Style › Enhancement", |s, p| {
             let (br, co, ga) = (
-                f(p, "brightness").map(|v| v.clamp(-100.0, 100.0)),
-                f(p, "contrast").map(|v| v.clamp(-100.0, 100.0)),
-                f(p, "gamma").map(|v| v.clamp(0.1, 10.0)),
+                f(p, "brightness").map(|v| Ranged::Brightness.nearest(v)),
+                f(p, "contrast").map(|v| Ranged::Contrast.nearest(v)),
+                f(p, "gamma").map(|v| Ranged::Gamma.nearest(v)),
             );
             // A value past its range, or not a number, is refused before any is set (#4221).
             kept(p, "brightness", br, "brightness takes -100 to 100")?;
@@ -551,6 +551,17 @@ pub(crate) fn band_number(p: &Value, k: &str, default: u64) -> Result<u64, Strin
     }
 }
 
+/// Only automatic Classify methods take a count. Manual bounds set their own count.
+fn automatic_class_count(p: &Value) -> Result<usize, String> {
+    match p.get("classes") {
+        None | Some(Value::Null) => Ok(5),
+        Some(v) => uint(p, "classes")
+            .filter(|n| (1..=32).contains(n))
+            .map(|n| n as usize)
+            .ok_or_else(|| format!("classes {v}: Classify takes a whole number of classes from 1 to 32")),
+    }
+}
+
 /// Refuses `k` when it is given (and not null) and isn't `took`, what the command takes of it: a
 /// value past its range, held to it, or one that isn't a number. `range` says what it takes.
 fn kept(p: &Value, k: &str, took: Option<f64>, range: &str) -> Result<(), String> {
@@ -617,9 +628,64 @@ fn set_default_style(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(name) = ps(p, "resampling") {
         d.resampling = Resampling::from_name(name).ok_or_else(|| format!("unknown resampling '{name}'"))?;
     }
-    s.raster_defaults = d.sanitized();
+    use_default_style(s, d);
+    let flag = |k: &str| b(p, k) == Some(true);
+    if flag("reset")
+        || flag("fromLayer")
+        || b(p, "invert").is_some()
+        || ["ramp", "stretch", "resampling"].iter().any(|k| ps(p, k).is_some())
+    {
+        s.raster_defaults_chosen = s.raster_defaults_chosen.wrapping_add(1);
+    }
     notify_left_aside(s, p, ps(p, "stretch"), b(p, "fromLayer") == Some(true));
     Ok(default_style_json(&s.raster_defaults))
+}
+
+/// Makes `d` the session's default raster style, saying what of it had to change: a number past
+/// the range its command takes is brought into it, and a custom stretch, in one raster's own
+/// units, is left out. The app reads its saved preference with it.
+pub fn use_default_style(s: &mut Session, d: RasterDefaults) {
+    let code = rustgis_data::loss::LossCode::ChangedRepaired;
+    if matches!(d.stretch, Stretch::Custom { .. }) {
+        let text = "The default raster style held a custom stretch, in one raster's own units, so it was changed to the built-in stretch";
+        s.notify_loss(code, NoticeText::term(text));
+    }
+    let (d, changed) = d.sanitized();
+    s.raster_defaults = d;
+    for (setting, (lowest, highest), values) in by_setting(&changed) {
+        let text = NoticeText::format(
+            "The default raster style had its {setting} outside {lowest} to {highest}, so it was changed: {values}",
+            [("setting", setting), ("lowest", lowest.to_string().into()), ("highest", highest.to_string().into()), ("values", values)],
+        );
+        s.notify_loss(code, text);
+    }
+}
+
+/// The values [`RasterStyle::bring_into_range`] changed in one style, by setting (a Percent Clip's
+/// two ends are one): its name, its range, and each value's "{was} is now {now}".
+fn by_setting(changed: &[BroughtIn]) -> Vec<(NoticeText, (f64, f64), NoticeText)> {
+    let named = |what: Ranged| match what {
+        Ranged::ClipLow | Ranged::ClipHigh => "Percent Clip",
+        Ranged::Deviations => "Standard Deviation",
+        Ranged::Brightness => "brightness",
+        Ranged::Contrast => "contrast",
+        Ranged::Gamma => "gamma",
+    };
+    let value = |c: &BroughtIn| {
+        let key = match c.what {
+            Ranged::ClipLow => "low {was} is now {now}",
+            Ranged::ClipHigh => "high {was} is now {now}",
+            _ => "{was} is now {now}",
+        };
+        NoticeText::format(key, [("was", short_num(c.was).into()), ("now", short_num(c.now).into())])
+    };
+    changed
+        .chunk_by(|a, b| named(a.what) == named(b.what))
+        .filter_map(|of_one| {
+            let what = of_one.first()?.what;
+            Some((NoticeText::term(named(what)), what.range(), NoticeText::list(of_one.iter().map(value))))
+        })
+        .collect()
 }
 
 /// The default raster style as `raster.setDefaultStyle` takes it.
@@ -1042,8 +1108,24 @@ fn add_path_read(
     scaled: bool,
 ) -> CmdResult {
     let ReadRaster { raster: mut r, admission } = read?;
+    let keep_crs = keeps_crs(path, scan, &r);
     #[cfg(not(target_arch = "wasm32"))]
     let preview = matches!(&admission, RasterAdmission::Preview(_));
+    // Read in place, a file naming its own system takes it from its header: a `"crs"` given that
+    // differs is set aside, and said (#4500). A whole read says it as it reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    let ignored = match (&admission, crs) {
+        (RasterAdmission::Tiled(_) | RasterAdmission::Preview(_), Some(given)) if !scan => {
+            match raster::given_crs_set_aside(given, r.crs).map_err(|e| format!("{path}: {e}"))? {
+                Some(aside) => Some(match ignored {
+                    Some(i) => format!("{i}; {aside}"),
+                    None => aside,
+                }),
+                None => ignored,
+            }
+        }
+        _ => ignored,
+    };
     // On the drawing grid too: a preview whose overview never lands says the grid's losses.
     r.lost.extend(ignored.clone());
     if scan {
@@ -1102,7 +1184,7 @@ fn add_path_read(
     };
     // A PDF's page, kept so the project opens the same page again.
     rl.subdataset = page.map(str::to_string);
-    rl.crs = crs.map(str::to_string);
+    rl.crs = crs.filter(|_| keep_crs).map(str::to_string);
     add_file_raster(s, &name, rl, None, reason)
 }
 
@@ -1111,6 +1193,46 @@ pub fn ascii_crs<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, String
     if !raster::is_ascii_name(name) {
         return Ok(None);
     }
+    crs_text(p)
+}
+
+/// The explicit CRS of a raster file added by path: an ASCII grid's ([`ascii_crs`]), or a TIFF's not
+/// opened as a scan, which places one whose own system doesn't (#4500).
+pub fn given_crs<'a>(p: &'a Value, name: &str, scan: bool) -> Result<Option<&'a str>, String> {
+    if raster::is_tiff_name(name) && !scan {
+        return crs_text(p);
+    }
+    ascii_crs(p, name)
+}
+
+/// Whether a layer keeps the `"crs"` it was added with to read its file again: not a scan's, which
+/// has no coordinates, nor a TIFF's that the file's own system set aside (#4500), which would
+/// otherwise place a file put in its place later.
+fn keeps_crs(name: &str, scan: bool, read: &Raster) -> bool {
+    !scan && (!raster::is_tiff_name(name) || read.crs_given)
+}
+
+/// What a picture says of a `"crs"` given (`name` its file's): a scan has no coordinates, and a PNG,
+/// JPEG or PDF page takes none from it.
+pub(crate) fn scan_ignores_crs(p: &Value, name: &str, scan: bool) -> Option<String> {
+    if !ps(p, "crs").is_some_and(|c| !c.trim().is_empty()) {
+        return None;
+    }
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if scan {
+        Some("the \"crs\" given is ignored: a picture opened as a scan has no coordinates".to_string())
+    } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "pdf") {
+        Some(
+            "the \"crs\" given is ignored: a PNG, JPEG or PDF page is placed by a world file and .prj beside it, or by its own coordinates (a GeoPDF), not by \"crs\""
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+/// The `"crs"` parameter's text, trimmed; `None` when absent, null or blank.
+fn crs_text(p: &Value) -> Result<Option<&str>, String> {
     match p.get("crs") {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.trim()).filter(|c| !c.is_empty())),
@@ -1470,6 +1592,11 @@ pub(crate) fn read_raster(path: &str, page: Option<&str>, scan: bool, scaled: bo
             }
             Err(AdmissionRefusal::NotLocalTiff) => None,
             Err(AdmissionRefusal::Header(error)) if cog::local_revision_changed(&error) => return Err(error),
+            // The in-place reader takes a file's system from its header only: one placed by the
+            // `"crs"` given (#4500) is read whole, or its overview.
+            Err(AdmissionRefusal::Header(error)) if crs.is_some() && error.contains(raster::geotiff::GIVE_CRS) => {
+                Some(AdmissionRefusal::GivenCrs)
+            }
             Err(refusal) => Some(refusal),
         }
     } else {
@@ -1567,6 +1694,7 @@ enum AdmissionRefusal {
     OverviewLimit(crate::render::rustgis_tiles::cog::raster::OverviewRefusal),
     OverviewRead(String),
     PreviewGrid(String),
+    GivenCrs,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1609,6 +1737,9 @@ impl AdmissionRefusal {
             Self::PreviewGrid(error) => {
                 NoticeText::format("its in-place preview could not be prepared ({detail})", [("detail", error.into())])
             }
+            Self::GivenCrs => NoticeText::term(
+                "the in-place reader takes the coordinate system from the TIFF header, which names none that can be placed, so it is read with the \"crs\" given instead",
+            ),
         }
     }
 }
@@ -1700,8 +1831,8 @@ pub(crate) type GdalRead = Result<(rustgis_data::raster::gdal::Converted, Raster
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_gdal(path: &str, layer: Option<&str>, crs: Option<&str>, scaled: bool) -> GdalRead {
     use rustgis_data::raster::gdal;
-    let c = gdal::convert(Path::new(path), layer, crs).map_err(|e| format!("{path}: {e}"))?;
-    let mut r = raster::read_converted(Path::new(path), &c).map_err(|e| format!("{path}: {e}"))?;
+    let c = gdal::convert(Path::new(path), layer, crs).map_err(|e| e.with_context(path))?;
+    let mut r = raster::read_converted(Path::new(path), &c).map_err(|e| e.with_context(path))?;
     rustgis_map::raster::physical_units(&mut r, scaled);
     Ok((c, r))
 }
@@ -1788,14 +1919,26 @@ pub(crate) fn bytes_is_jpeg2000(p: &Value) -> bool {
 fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
     use base64::Engine;
     let encoding = super::layer::dbf_encoding(p)?;
-    let raw_name = ps(p, "fileName").ok_or("fileName is required")?;
-    let name = bytes_file_name(raw_name).ok_or("fileName is required")?.to_string();
+    let raw_name = match p.get("fileName") {
+        None => return Err(rustgis_data::error::ErrorCode::MissingParameter.message("fileName is required")),
+        Some(value) => {
+            value.as_str().ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("fileName must be a string"))?
+        }
+    };
+    let name = bytes_file_name(raw_name)
+        .ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("fileName must have a usable file name"))?
+        .to_string();
     // An Esri package is refused by name before its bytes are decoded (#4159).
     if let Some(refused) = rustgis_data::formats::package_refusal(std::path::Path::new(&name)) {
-        return Err(format!("{name}: {refused}"));
+        return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!("{name}: {refused}")));
     }
     ascii_crs(p, &name)?;
-    let data = ps(p, "data").ok_or("data is required")?;
+    let data = match p.get("data") {
+        None => return Err(rustgis_data::error::ErrorCode::MissingParameter.message("data is required")),
+        Some(value) => {
+            value.as_str().ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("data must be a base64 string"))?
+        }
+    };
     // Base64 is 4 characters per 3 bytes; refuse files past the upload limit before decoding.
     if decoded_len(data) > LIMIT {
         return Err(rustgis_data::io::file_size_error(&name, LIMIT as u64));
@@ -2150,7 +2293,7 @@ pub(crate) fn add_named_bytes_read(
         return Err(JPEG2000_WEB_LIMITATION.into());
     }
     if raster::is_raster_name(&name) {
-        let crs = ascii_crs(p, &name)?;
+        let crs = given_crs(p, &name, scan)?;
         let bytes = std::sync::Arc::new(bytes);
         // A PDF's page, kept so the project reads the same page from its copy again.
         let page = pdf_page(&name, p)?;
@@ -2159,7 +2302,7 @@ pub(crate) fn add_named_bytes_read(
             None if wants_pdf_layers(&name, p, page.as_deref(), scan)? => Some(read_shared_pdf(&name, bytes.clone(), page.as_deref())?),
             drawn => drawn,
         };
-        let ignored = raster::elevation_ignores(&name, ps(p, "layer"), ps(p, "crs"));
+        let ignored = raster::elevation_ignores(&name, ps(p, "layer"), ps(p, "crs")).or_else(|| scan_ignores_crs(p, &name, scan));
         let drawn = match drawn {
             Some(DownloadRead::Layers(all)) => {
                 let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty());
@@ -2194,9 +2337,10 @@ pub(crate) fn add_named_bytes_read(
         let scaled = super::layer::scaled(p);
         rustgis_map::raster::physical_units(&mut r, scaled);
         let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
+        let keep_crs = keeps_crs(&name, scan, &r);
         let mut rl = RasterLayer::from_shared(r, name, bytes).with_scaled(scaled);
         rl.subdataset = page;
-        rl.crs = crs.map(str::to_string);
+        rl.crs = crs.filter(|_| keep_crs).map(str::to_string);
         return add_file_raster(s, &title, rl, zoom, None);
     }
     // An MBTiles archive: held in memory and drawn as a tile layer.
@@ -2335,7 +2479,6 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                 }
             }
             "classify" => {
-                let classes = f(p, "classes").map(|c| c.clamp(1.0, 32.0) as usize).unwrap_or(5);
                 // Left out, a Classify keeps its own ramp, even a qualitative one, so applying it
                 // again on the same breaks keeps the colours set by hand.
                 let keep_ramp = matches!(rl.style.renderer, RasterRenderer::Classify { .. }).then(|| cur_ramp.clone()).flatten();
@@ -2362,7 +2505,7 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                         }
                         _ => return Err("manual classes need their breaks: give \"breaks\", the classes' upper bounds".into()),
                     },
-                    _ => classify_masked(r, bi, classes, method, ramp, &rl.style.mask),
+                    _ => classify_masked(r, bi, automatic_class_count(p)?, method, ramp, &rl.style.mask),
                 };
                 if let (
                     RasterRenderer::Classify {
@@ -2805,7 +2948,9 @@ fn relief_aerial(v: Option<f64>) -> Result<f64, String> {
 /// pixels are still being read is recorded, and both said as they land ([`say_landed_reliefs`]).
 /// Its light adapted to the landforms (#3149) likewise, within 0 to 45°
 /// ([`say_adapt_out_of_range`]), and its light colours (#3772)
-/// the command would refuse are made usable too ([`repair_relief_light_colours`]).
+/// the command would refuse are made usable too ([`repair_relief_light_colours`]). A raster's
+/// stretch and enhancement, whatever its symbology, go with them ([`say_style_out_of_range`]), so every
+/// raster layer passes here, not only a Shaded Relief.
 pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which: impl Fn(&rustgis_map::Layer) -> bool) {
     let (mut generalized, mut textured, mut holes, mut odd, mut landing) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for m in s.project.maps.get_mut(range.clone()).unwrap_or_default() {
@@ -2859,7 +3004,49 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
     say_holes(s, &holes);
     say_out_of_range(s, &odd);
     repair_relief_light_colours(s, range.clone(), &which);
-    say_adapt_out_of_range(s, range, &which);
+    say_adapt_out_of_range(s, range.clone(), &which);
+    say_style_out_of_range(s, range, &which);
+}
+
+/// Brings into range a Percent Clip, Standard Deviation, brightness, contrast or gamma that
+/// `raster.stretch` or `raster.enhance` would refuse, in the layers `which` picks of the maps
+/// `range` (#4577): a file can hold any number, and a Percent Clip whose two cuts meet draws the
+/// layer flat grey. Said as a loss (`changed.repaired`), one notice for each setting, with the
+/// layers (the first few, and how many more), the values the file held and those drawn.
+fn say_style_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which: &impl Fn(&rustgis_map::Layer) -> bool) {
+    // Each setting with its range and the layers it changed on, in the order of the first.
+    let mut said: Vec<(NoticeText, (f64, f64), Vec<NoticeText>)> = Vec::new();
+    for m in s.project.maps.get_mut(range).unwrap_or_default() {
+        let map = m.name.clone();
+        for l in m.layers.iter_mut().filter(|l| which(l)) {
+            let Some(rl) = l.raster.as_mut() else { continue };
+            for (setting, limits, values) in by_setting(&rl.style.bring_into_range()) {
+                let layer = NoticeText::format(
+                    "{layer} in {map} ({values})",
+                    [("layer", l.name.clone().into()), ("map", map.clone().into()), ("values", values)],
+                );
+                match said.iter_mut().find(|(of, ..)| *of == setting) {
+                    Some((.., layers)) => layers.push(layer),
+                    None => said.push((setting, limits, vec![layer])),
+                }
+            }
+        }
+    }
+    for (setting, (lowest, highest), layers) in said {
+        let key = if layers.len() == 1 {
+            "{count} raster layer had its {setting} outside {lowest} to {highest}, so it was changed: {layers}"
+        } else {
+            "{count} raster layers had their {setting} outside {lowest} to {highest}, so each was changed: {layers}"
+        };
+        let args = [
+            ("count", layers.len().to_string().into()),
+            ("setting", setting),
+            ("lowest", lowest.to_string().into()),
+            ("highest", highest.to_string().into()),
+            ("layers", NoticeText::list_capped(layers)),
+        ];
+        s.notify_loss(rustgis_data::loss::LossCode::ChangedRepaired, NoticeText::format(key, args));
+    }
 }
 
 /// A Shaded Relief's light colours (#3772) the command would refuse, in the layers `which` picks

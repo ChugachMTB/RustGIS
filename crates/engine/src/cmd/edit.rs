@@ -264,7 +264,8 @@ fn data_mut(s: &mut Session, t: Target) -> Result<&mut Dataset, String> {
 
 /// Field `name`'s index in the data of `t` ([`field_in`]).
 fn field_of(s: &Session, t: Target, name: &str) -> Result<usize, String> {
-    field_in(&data(s, t)?.fields, name)?.ok_or_else(|| format!("no field named '{name}'"))
+    field_in(&data(s, t)?.fields, name)?
+        .ok_or_else(|| rustgis_data::error::ErrorCode::FieldNotFound.message(format!("no field named '{name}'")))
 }
 
 /// The field a command that changes a field's values, or the field itself, names
@@ -1735,6 +1736,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // it labels with Default's field instead. A class clause naming it no longer reads, and takes
     // no features, which go on to the next class: it is kept to edit, not dropped with its text
     // symbol; a class whose clause would read its twin was turned off above.
+    // A class whose callout lines start at the deleted field loses its line setting: it can't come
+    // back. Counted before Default starts again, which clears its own (added below).
+    let mut lines_gone = l.labels.drop_callout_lines(|f| f.iter().any(|n| names_removed(n)));
     let mut restart_note = None;
     if names_removed(&l.labels.default.field) {
         let by_text = l.labels.default.by.text.as_deref().is_some_and(|t| rustgis_data::query::parse_fields(t, &l.dataset).is_ok());
@@ -1742,6 +1746,12 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
             l.labels.default.field.clear();
         } else {
             let was_on = l.labels.enabled;
+            // Starting again clears Default's line setting with the rest of its symbol, though its
+            // fields may be there still, whether or not its callouts are on: it is saved data, said
+            // in the same notice as the classes whose line started at the field (#4558).
+            if l.labels.default.callout_from.is_some() {
+                lines_gone.push(l.labels.default.name.clone());
+            }
             l.labels.restart_default(&l.dataset);
             let d = &l.labels.default;
             let on = if d.field.is_empty() { "with no field and".to_string() } else { format!("on field {} with", d.field) };
@@ -1757,6 +1767,16 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     // Another class on the deleted field labels with Default's field instead, said (#1955). One
     // whose text is an expression shows the same text either way.
     let moved = l.labels.repoint_fields(&l.dataset, names_removed);
+    let lines_note = (!lines_gone.is_empty()).then(|| {
+        NoticeText::format(
+            "{layer}: deleting the field {field} removes the callout line setting of its label class(es) {classes}",
+            [
+                ("layer", l.name.clone().into()),
+                ("classes", super::items::class_names_said(&lines_gone).into()),
+                ("field", removed.clone().into()),
+            ],
+        )
+    });
     let moved_note = (!moved.is_empty()).then(|| {
         let on = match l.labels.classes.iter().find(|c| moved.contains(&c.name)).map(|c| c.field.as_str()) {
             Some(f) if !f.is_empty() => NoticeText::format("field {field}", [("field", f.to_string().into())]),
@@ -1933,6 +1953,9 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
     .flatten()
     {
         s.notify_text(note, false);
+    }
+    if let Some(note) = lines_note {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedCalloutLine, note);
     }
     if let Some(note) = diagram_note {
         s.notify(note, false);
@@ -2651,7 +2674,7 @@ impl Calculation {
             }
             return Ok(Calculation::Calc(c));
         }
-        match rustgis_data::query::parse(expr, ds) {
+        match rustgis_data::query::parse_with_diagnostics(expr, ds) {
             Ok(e) => Ok(Calculation::Expr(e)),
             Err(err) => match Calc::parse(expr, ds) {
                 Ok(c) if date_field(&c).is_some() => Err(err),
@@ -2806,6 +2829,52 @@ fn split_op(e: &str) -> (&str, Option<char>, Option<&str>) {
 mod tests {
     use super::*;
     use rustgis_data::{Dataset, Field};
+
+    #[test]
+    fn named_field_and_table_lookup_errors_keep_their_codes() {
+        use rustgis_data::error::ErrorCode;
+        let mut s = Session::new(crate::Project::default());
+        let ds = Dataset::new("lookup", GeometryType::None, vec![Field::new("n", FieldType::Double)]);
+        let table = s.project.add_table(ds.clone());
+        let layer = s.map_mut().add_dataset(ds);
+        for target in [json!({"layer": layer}), json!({"table": table}), json!({"table": "lookup"})] {
+            let mut p = target.clone();
+            p["field"] = json!("gone");
+            let error = s.run("edit.fieldAlias", &p).unwrap_err();
+            assert_eq!(error, "[error.field-not-found] no field named 'gone'");
+            assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::FieldNotFound));
+            p["field"] = json!("n");
+            p["alias"] = json!("Number");
+            let result = s.run("edit.fieldAlias", &p).unwrap();
+            assert_eq!(result["alias"], "Number");
+            // An absent or malformed field parameter isn't a failed field lookup.
+            for field in [Json::Null, json!(true)] {
+                p["field"] = field;
+                let error = s.run("edit.fieldAlias", &p).unwrap_err();
+                assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::FieldNotFound));
+            }
+        }
+        for (table, detail) in
+            [(json!("gone"), "no standalone table named 'gone'"), (json!(4294967295u64), "no standalone table with id 4294967295")]
+        {
+            let error = s.run("edit.fieldAlias", &json!({"table": table, "field": "n"})).unwrap_err();
+            assert_eq!(error, format!("[error.table-not-found] {detail}"));
+            assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::TableNotFound));
+        }
+        for table in [json!(true), json!(-1), json!(1.5), json!({})] {
+            let error = s.run("edit.fieldAlias", &json!({"table": table, "field": "n"})).unwrap_err();
+            assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::TableNotFound));
+        }
+        // Ambiguous field names remain a distinct refusal, not a missing field.
+        s.map_mut()
+            .layer_mut(layer)
+            .unwrap()
+            .dataset
+            .fields
+            .extend([Field::new("Name", FieldType::Text), Field::new("NAME", FieldType::Text)]);
+        let error = s.run("edit.fieldAlias", &json!({"layer": layer, "field": "name"})).unwrap_err();
+        assert_ne!(ErrorCode::from_message(&error), Some(ErrorCode::FieldNotFound));
+    }
 
     /// What a tally of one write says in a preview (`WriteLosses::previewed`) is what the preview
     /// says of the same result when it holds it (`held`, then `Loss::previewed`): the two readings

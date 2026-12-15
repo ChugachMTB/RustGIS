@@ -328,6 +328,8 @@ fn class(
         clearance: crate::symbology::DEFAULT_LABEL_CLEARANCE,
         remove_duplicates: None,
         callout: None,
+        repel: None,
+        callout_from: None,
         square_to: None,
         guide: None,
         fit: Default::default(),

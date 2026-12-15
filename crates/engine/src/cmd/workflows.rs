@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 
 use rustgis_analysis::{network, rasterops};
+use rustgis_data::error::ErrorCode;
 #[cfg(not(target_arch = "wasm32"))]
 use rustgis_data::raster::pam;
 use rustgis_data::raster::{Crs, Raster};
@@ -129,7 +130,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer"?}"#),
         C::new("data.explore", "Exploratory Analysis", "Analyze › Workflows", explore).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number}"#),
+            .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number} → only the features the layer's definition query keeps, reporting rows, definitionQuery and hiddenByQuery (and a notice when rows are left out)"#),
         C::new("data.similar", "Embeddings", "Analyze › Workflows", super::similar::run).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .read_ahead("Find Similar", true, |s, p, _| Ok(super::similar::ahead(s, p).into()))
@@ -189,7 +190,6 @@ impl Input {
     }
 
     /// The layer's name, as the map has it.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn layer_name(&self) -> &str {
         &self.layer_name
     }
@@ -1792,7 +1792,9 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool) -> CmdResult {
     }
     let mut out = Vec::new();
     for (n, id, params) in lines {
-        let spec = *s.registry.get(&id).ok_or_else(|| format!("line {n}: unknown command '{id}'"))?;
+        let spec = *s.registry.get(&id).ok_or_else(|| {
+            ErrorCode::UnknownCommand.message(format!("line {n}: unknown command '{}'", crate::project_log::log_identifier(&id)))
+        })?;
         let (mutates, label) = (spec.mutates, spec.label);
         // On a copy of the session ([`ahead_on_copy`]): from a line that may reach outside it,
         // the run here runs the rest.
@@ -1809,14 +1811,19 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool) -> CmdResult {
         // And a line naming a standalone table, against that table.
         let (blocked, table) = s.check_conditions(&spec, &params);
         if let Some(why) = blocked.unwrap_or_else(|panic| std::panic::resume_unwind(panic)) {
-            return Err(format!("line {n}: {id}: {why}"));
+            return Err(ErrorCode::with_context(
+                &s.condition_error(&spec, &params, why),
+                format!("line {n}: {}", crate::project_log::log_identifier(&id)),
+            ));
         }
         // As Session::run does: an edit to a layer read in place would be lost at its next read
         // (an edit of a table edits no layer).
         if let Some(e) = s.streamed_edit(&id, mutates, label, if table.is_some() { None } else { s.active_layer }) {
-            return Err(format!("line {n}: {e}"));
+            return Err(ErrorCode::with_context(&e, format!("line {n}")));
         }
-        let op = s.authorize(&id, &params).map_err(|e| format!("line {n} ({id}): {e}"))?;
+        let op = s
+            .authorize(&id, &params)
+            .map_err(|e| ErrorCode::with_context(&e, format!("line {n} ({})", crate::project_log::log_identifier(&id))))?;
         let invoke = |s: &mut Session| steps_of(s, |s| s.invoke(op, crate::policy::Txn::Shared));
         #[cfg(not(target_arch = "wasm32"))]
         let r = if super::edit::table_edit_in_background(&id).is_some() && params.get("table").is_some_and(|t| !t.is_null()) {
@@ -1826,7 +1833,7 @@ fn run_script_here(s: &mut Session, p: &Value, prepared: bool) -> CmdResult {
         };
         #[cfg(target_arch = "wasm32")]
         let r = invoke(s);
-        let r = r.map_err(|e| format!("line {n}: {id}: {e}"))?;
+        let r = r.map_err(|e| ErrorCode::with_context(&e, format!("line {n}: {}", crate::project_log::log_identifier(&id))))?;
         out.push(json!({"line": n, "command": id, "result": r}));
     }
     // An undo step only when a line edited ([`Session::shared_step`]); run inside a task, the
@@ -1883,6 +1890,8 @@ pub fn script_commands(script: &str) -> Result<Vec<(usize, String, Value)>, Stri
 /// under its permissions. The refusal of `check_prepared_prefix`, from a run ahead or the run that
 /// uses it, does name its line and is marked like any other stop.
 pub fn script_error_at(script: &str, error: &str) -> Option<(usize, Option<usize>)> {
+    // Only a recognized explicit code may precede the line context.
+    let error = if ErrorCode::from_message(error).is_some() { error.split_once("] ")?.1 } else { error };
     let rest = error.strip_prefix("line ")?;
     let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     if !rest[digits..].starts_with([':', ' ']) {
@@ -2100,8 +2109,10 @@ fn band_math_plan(s: &Session, p: &Value, src: &Input) -> Result<Option<BandMath
     Ok(Some(BandMathPlan { primary_name: src.layer_name.clone(), primary_bands, extras, resampling }))
 }
 
-fn same_raster_grid(a: &Raster, b: &Raster) -> bool {
-    a.width == b.width && a.height == b.height && a.transform == b.transform && a.crs == b.crs
+/// What an `approximated.resampled` notice says of `layer` resampled onto `primary`'s grid by
+/// `method` (its id: `nearest`, `bilinear`…).
+pub(crate) fn resampled_note(layer: &str, primary: &str, method: &str) -> String {
+    format!("{layer} resampled onto {primary}'s grid, {method}")
 }
 
 /// Takes band `band` out of `projected` (made by `warp::project_values` onto `Grid::of(primary)`,
@@ -2156,7 +2167,7 @@ fn load_band_math_extras(src: &Raster, plan: &BandMathPlan, remaps: &mut Remaps)
     let mut loaded: Vec<(String, Read, Vec<usize>, bool)> = Vec::with_capacity(plan.extras.len());
     for layer in &plan.extras {
         let read = layer.input.read()?;
-        let same = same_raster_grid(&read, src);
+        let same = rasterops::same_grid(&read, src);
         loaded.push((layer.input.layer_name.clone(), read, layer.bands.clone(), same));
     }
     let any_resampled = loaded.iter().any(|(_, _, _, same)| !*same);
@@ -2210,7 +2221,7 @@ fn load_band_math_extras(src: &Raster, plan: &BandMathPlan, remaps: &mut Remaps)
         // `project_values` leaves every cell without a value NaN: a resampled value equal to the
         // source's no-data marker (one bilinear made) is a value.
         let nodata = None;
-        remaps.resampled.push(format!("{layer_name} resampled onto {}'s grid, {}", plan.primary_name, used.id()));
+        remaps.resampled.push(resampled_note(&layer_name, &plan.primary_name, used.id()));
         storage.push(ExtraStorage::Resampled { layer: layer_name, bands: kept, nodata });
     }
     Ok(storage)
@@ -3281,16 +3292,41 @@ pub(super) fn numeric_fields(ds: &Dataset, p: &Value) -> Result<Vec<usize>, Stri
     }
 }
 
-/// Histograms and correlations over All resident rows, independent of map filters/selection.
+/// Histograms and correlations over the rows the layer's definition query keeps (#4518), read
+/// through `Layer::query_rows` as the map reads them. On a layer that holds all its rows this
+/// matches `table.statistics`; on a windowed layer a query on `@row_number` counts from the
+/// window's source offset here, as on the map, while `table.statistics` counts resident rows.
 fn explore(s: &mut Session, p: &Value) -> CmdResult {
-    let ds = feature_ds(s, p)?;
+    let id = s.layer_id(p)?;
+    let l = s.map().layer(id).ok_or("no such layer")?;
+    if l.is_raster() {
+        return Err("this works on feature layers".into());
+    }
+    let ds = &l.dataset;
     let fields = numeric_fields(ds, p)?;
     if fields.is_empty() {
         return Err("the layer has no numeric fields".into());
     }
     let bins = p.get("bins").and_then(Value::as_u64).unwrap_or(10).clamp(2, 100) as usize;
-    let cols: Vec<Vec<Option<f64>>> =
-        fields.iter().map(|fi| (0..ds.features.len()).map(|r| ds.value(r, *fi).as_f64().filter(|v| v.is_finite())).collect()).collect();
+    let total_rows = ds.features.len();
+    let (has_query, query_error) = match rustgis_data::rows::Query::compile(l.definition_query.as_deref(), ds) {
+        Ok(query) => (query.is_filtered(), None),
+        Err(error) => (false, Some(error)),
+    };
+    let kept = if has_query { l.query_rows(ds) } else { None };
+    let mut hidden = 0usize;
+    let mut cols: Vec<Vec<Option<f64>>> = fields.iter().map(|_| Vec::new()).collect();
+    for r in 0..total_rows {
+        if !kept.as_deref().is_none_or(|k| k.get(r).copied().unwrap_or(false)) {
+            hidden += 1;
+            continue;
+        }
+        for (fi, col) in fields.iter().zip(&mut cols) {
+            col.push(ds.value(r, *fi).as_f64().filter(|v| v.is_finite()));
+        }
+    }
+    let kept_rows = total_rows.saturating_sub(hidden);
+    let field_names: Vec<String> = fields.iter().filter_map(|fi| ds.fields.get(*fi).map(|f| f.name.clone())).collect();
     let hist: Vec<Value> = fields
         .iter()
         .zip(&cols)
@@ -3319,9 +3355,43 @@ fn explore(s: &mut Session, p: &Value) -> CmdResult {
         (sxx > 0.0 && syy > 0.0).then(|| sxy / (sxx * syy).sqrt())
     };
     let matrix: Vec<Vec<Option<f64>>> = cols.iter().map(|a| cols.iter().map(|b| corr(a, b)).collect()).collect();
-    Ok(
-        json!({"histograms": hist, "fields": fields.iter().filter_map(|fi| ds.fields.get(*fi).map(|f| f.name.clone())).collect::<Vec<_>>(), "correlation": matrix}),
-    )
+    let layer_name = l.name.clone();
+    if let Some(error) = query_error {
+        use crate::notice_text::NoticeText;
+        let detail = NoticeText::format("{layer}: {error}", [("layer", layer_name.clone().into()), ("error", error.into())]);
+        if let Some(notice) = NoticeText::unreadable_queries(1, vec![detail]) {
+            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+        }
+    }
+    if hidden > 0 {
+        use crate::notice_text::NoticeText;
+        let (template, fields_arg) = if field_names.len() <= 3 {
+            (
+                "{layer}: the exploration of {fields} leaves out the {count} feature(s) its definition query hides",
+                field_names.iter().map(|name| format!("'{name}'")).collect::<Vec<_>>().join(", "),
+            )
+        } else {
+            (
+                "{layer}: the exploration of {fields} fields leaves out the {count} feature(s) its definition query hides",
+                field_names.len().to_string(),
+            )
+        };
+        s.notify_text(
+            NoticeText::format(
+                template,
+                [("layer", layer_name.into()), ("fields", fields_arg.into()), ("count", hidden.to_string().into())],
+            ),
+            false,
+        );
+    }
+    Ok(json!({
+        "histograms": hist,
+        "fields": field_names,
+        "correlation": matrix,
+        "rows": kept_rows,
+        "definitionQuery": has_query,
+        "hiddenByQuery": hidden,
+    }))
 }
 
 /// Converts text on the caller's thread for scripts and browser downloads. A streamed layer
@@ -3396,6 +3466,7 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
                 notes.extend(result.csv.coordinates_note(&ds.fields, &path));
                 notes.extend(result.text.notes(&ds.fields, &path));
             }
+            notes.extend(result.format_notes);
             if result.skipped > 0 {
                 notes.push(super::whole::unread_note(&path, result.skipped));
             }

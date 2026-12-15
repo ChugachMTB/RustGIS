@@ -2514,21 +2514,34 @@ impl SourceLayer {
     /// error past them ([`rustgis_data::source::materialize_up_to`]).
     pub(crate) fn read_all_within(&self, limit: Option<(u64, &str)>) -> Result<(rustgis_data::Dataset, rustgis_data::ReadReport), String> {
         let h = self.handle.clone().ok_or("the layer's source isn't open")?;
+        let context = h.info().name.clone();
         let read = |source: &dyn FeatureSource| match limit {
             Some((budget, refusal)) => rustgis_data::source::materialize_up_to(source, budget, refusal),
             None => rustgis_data::source::materialize(source),
         };
         #[cfg(not(target_arch = "wasm32"))]
         if h.remote().is_some() {
-            return read(&rustgis_data::source::Fetching(h)).map_err(|e| e.to_string());
+            return read(&rustgis_data::source::Fetching(h)).map_err(|e| e.with_context(&context));
         }
-        let r = read(h.as_ref()).map_err(|e| e.to_string());
-        match r {
-            Err(e) if rustgis_data::source::remote::own_words(&e).contains(rustgis_data::source::remote::NEED) => {
+        match read(h.as_ref()) {
+            Err(e) if rustgis_data::source::remote::own_words(&e.to_string()).contains(rustgis_data::source::remote::NEED) => {
                 Err("the web app reads a file by its address a view at a time: download it to load it whole".into())
             }
-            r => r,
+            r => r.map_err(|e| e.with_context(&context)),
         }
+    }
+
+    /// A whole read of only the fields at `keep` and no geometry
+    /// ([`rustgis_data::source::materialize_fields`]): `None` for a source that can't leave the
+    /// rest unread, or one read by its web address.
+    pub(crate) fn read_fields(&self, keep: &[usize]) -> Option<Result<(rustgis_data::Dataset, rustgis_data::ReadReport), String>> {
+        let h = self.handle.as_ref()?;
+        rustgis_data::source::materialize_fields(h.as_ref(), keep).map(|r| r.map_err(|e| e.to_string()))
+    }
+
+    /// Whether [`SourceLayer::read_fields`] reads the fields at `keep`.
+    pub(crate) fn reads_fields(&self, keep: &[usize]) -> bool {
+        self.handle.as_ref().is_some_and(|h| rustgis_data::source::reads_fields(h.as_ref(), keep))
     }
 
     pub fn window(&self) -> Option<&Window> {

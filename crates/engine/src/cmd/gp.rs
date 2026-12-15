@@ -30,6 +30,10 @@ pub fn commands() -> Vec<C> {
             .params(
                 r#"{"target": layer, "join": layer, "match"?: "Intersects" (default) | "Contains" | "Within" | "Have their center in" | "Largest overlap" | "Closest" | "Within a distance", "distance"?: number (Closest: how far to look; Within a distance: required), "units"?: "Kilometers" (default) | "Meters" | "Miles" | "Feet", "distanceField"?: text (a field for the distance, Closest and Within a distance), "operation"?: "Join one to one" (default) | "Join one to many", "keepAll"?: "Keep all" (default) | "Keep only matching", "fields"?: [join field names] (default: all), "merge"?: [{"field", "rule": "first" | "last" | "sum" | "mean" | "min" | "max" | "count" | "join", "delimiter"?}] (one to one), "prefix"?: "join_", "output"?: text}"#,
             ),
+        C::new("lidar.grid", "LiDAR Terrain and Surface", "Analyze › Geoprocessing", lidar_grid).roles(&[]).effects(crate::policy::Effects::NONE)
+            .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .when(need_layers)
+            .params(r#"{"input": point layer, "grid"?: raster, "cellSize"?: number, "radius": number}"#),
         C::new("gp.zonalStats", "Zonal Statistics", "Analyze › Raster", zonal_stats).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .when(need_layers)
@@ -690,7 +694,8 @@ fn complete(
     {
         full_ids.insert(now, ids);
     }
-    fit_to_windows(s, &mut result, &full_ids);
+    let keeps = keeps_selection(&run.tool, &run.params);
+    fit_to_windows(s, &mut result, &full_ids, keeps);
     s.pending.push(crate::PendingRun {
         inputs: Vec::new(),
         id,
@@ -1320,12 +1325,18 @@ fn read_layers(s: &Session, spec: &rustgis_analysis::ToolSpec, resolved: &Value)
         .collect()
 }
 
+/// Whether a tool's selection leaves the selection a feature had when the tool doesn't reach it: Select
+/// By Location with the Add or Remove selection type (#4595).
+fn keeps_selection(tool: &str, params: &Value) -> bool {
+    tool == "selectByLocation" && matches!(super::select::mode(params), super::select::Mode::Add | super::select::Mode::Remove)
+}
+
 /// Fits a tool's result to the map: a selection made on the complete streamed source becomes
 /// rows of the current window, and a selection leaves out the features the map doesn't draw at its
 /// scale (the layer's definition query, time window and display filters; the Select tools read the
 /// whole layer). An update from a selection is still
 /// refused: it would replace the complete source with just those selected features.
-fn fit_to_windows(s: &Session, res: &mut Result<rustgis_analysis::ToolResult, String>, full_ids: &FullIds) {
+fn fit_to_windows(s: &Session, res: &mut Result<rustgis_analysis::ToolResult, String>, full_ids: &FullIds, keeps: bool) {
     if let Ok(r) = res
         && let Output::Selection { layer, rows } = &mut r.output
         && let Some(full) = full_ids.get(&layer.to_ascii_lowercase())
@@ -1337,7 +1348,9 @@ fn fit_to_windows(s: &Session, res: &mut Result<rustgis_analysis::ToolResult, St
         if gone > 0 {
             // Still streamed: outside the window. Loaded whole since: deleted meanwhile.
             let place = if l.is_streamed() { "are outside the part of it read for the view" } else { "were deleted while it ran" };
-            r.messages.push(format!("{gone} of the features selected in {layer} {place}, and aren't selected"));
+            // With Add or Remove they keep the selection they had, so they are left as they were (#4595).
+            let outcome = if keeps && l.is_streamed() { "so they are left as they were" } else { "and aren't selected" };
+            r.messages.push(format!("{gone} of the features selected in {layer} {place}, {outcome}"));
         }
     }
     if let Ok(r) = res
@@ -1349,8 +1362,10 @@ fn fit_to_windows(s: &Session, res: &mut Result<rustgis_analysis::ToolResult, St
         rows.retain(|row| drawn.get(*row).is_none_or(|d| *d));
         let hidden = before - rows.len();
         if hidden > 0 {
-            r.messages
-                .push(format!("{hidden} of the features selected in {layer} aren't drawn (its definition query, time window or display filters hide them), and aren't selected"));
+            let outcome = if keeps { "so they are left as they were" } else { "and aren't selected" };
+            r.messages.push(format!(
+                "{hidden} of the features selected in {layer} aren't drawn (its definition query, time window or display filters hide them), {outcome}"
+            ));
         }
     }
     if let Ok(r) = res
@@ -2359,6 +2374,13 @@ fn streamed_inputs(
 ) -> Result<(std::collections::HashMap<String, Dataset>, rustgis_data::loss::Notes), String> {
     let mut full = std::collections::HashMap::new();
     let mut said = rustgis_data::loss::Notes::new();
+    if spec.is_some_and(|tool| tool.id == "lidarGrid")
+        && let Some(points) = params.get("input").and_then(Value::as_str).and_then(|name| map.layer_by_name(name))
+        && points.is_streamed()
+        && !points.selection.is_empty()
+    {
+        return Err("Clear the selection on the streamed point layer or load a complete subset before gridding".into());
+    }
     let clip = (!has_environment_extent && spec.is_some_and(|t| t.id == "clip" && t.works_in_own_system()))
         .then(|| {
             let input = map.layer_by_name(params.get("input")?.as_str()?)?;
@@ -2369,7 +2391,7 @@ fn streamed_inputs(
             (reads_full_source(input, spec) && input.definition_query.is_none() && input.id != mask.id).then_some((input, mask))
         })
         .flatten();
-    let whole = |l: &rustgis_map::Layer| l.load_all_counted().map_err(|e| format!("{}: {e}", l.name));
+    let whole = |l: &rustgis_map::Layer| l.load_all_counted().map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, &l.name));
     let mut loaded_mask = None;
     for n in layer_names(spec, params) {
         let key = n.to_ascii_lowercase();
@@ -2388,10 +2410,18 @@ fn streamed_inputs(
                         let dataset = loaded_mask.as_ref().map(|(ds, _)| ds).unwrap_or(&mask.dataset);
                         clip_extent_request(dataset, crs, bounds)
                     })
-                    .map_err(|e| format!("{}: {e}", l.name))?
+                    .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, &l.name))?
                 }
                 Some((_, mask)) if l.id == mask.id => loaded_mask.take(),
                 _ => None,
+            };
+            let narrowed = match narrowed {
+                Some(read) => Some(read),
+                None => fields_alone(l, spec, params, has_environment_extent)
+                    .map(|keep| l.load_fields_counted(&keep))
+                    .transpose()
+                    .map_err(|e| format!("{}: {e}", l.name))?
+                    .flatten(),
             };
             let (ds, unread) = match narrowed {
                 Some(read) => read,
@@ -2402,6 +2432,30 @@ fn streamed_inputs(
         }
     }
     Ok((full, said))
+}
+
+/// The fields of `l` a tool reads when it reads nothing else of it ([`rustgis_analysis::fields_read`]),
+/// so that a layer read in place is read for those alone: a few columns of a large table rather
+/// than every field and geometry. `None` when the run reads more of it: an environment extent
+/// (which places its rows), a definition query (whose fields and geometry it tests), or the layer
+/// named by another of the tool's parameters too.
+fn fields_alone(
+    l: &rustgis_map::Layer,
+    spec: Option<&rustgis_analysis::ToolSpec>,
+    params: &Value,
+    has_environment_extent: bool,
+) -> Option<Vec<usize>> {
+    if has_environment_extent || l.definition_query.is_some() {
+        return None;
+    }
+    let spec = spec?;
+    let mut naming =
+        spec.params.iter().filter(|p| params.get(p.name).and_then(Value::as_str).is_some_and(|v| v.eq_ignore_ascii_case(&l.name)));
+    let param = naming.next()?;
+    if naming.next().is_some() || layer_names(Some(spec), params).iter().filter(|n| n.eq_ignore_ascii_case(&l.name)).count() != 1 {
+        return None;
+    }
+    rustgis_analysis::fields_read(spec.id, param.name, &l.dataset, params)
 }
 
 /// Bounds the mask by all its vertices in Clip's working plane, where Clip joins the vertices
@@ -4044,6 +4098,11 @@ fn spatial_join(s: &mut Session, p: &Value) -> CmdResult {
     run_tool(s, "spatialJoin", p)
 }
 
+/// Builds a terrain model and a surface model on the same projected grid.
+fn lidar_grid(s: &mut Session, p: &Value) -> CmdResult {
+    run_tool(s, "lidarGrid", p)
+}
+
 /// Calculates raster summary statistics for polygon zones.
 fn zonal_stats(s: &mut Session, p: &Value) -> CmdResult {
     run_tool(s, "zonalStats", p)
@@ -4295,7 +4354,8 @@ pub(crate) fn execute(
     };
     pin.current()?;
     continuation.check()?;
-    fit_to_windows(s, &mut res, &ids);
+    let keeps = keeps_selection(spec.id, params);
+    fit_to_windows(s, &mut res, &ids, keeps);
     let applied = apply_with(s, run_of(t0), kept(), res, millis, opts);
     #[cfg(not(target_arch = "wasm32"))]
     if let Ok((out, _)) = &applied
@@ -7903,7 +7963,7 @@ mod batch_tests {
         let join = json!({"target": "Cities", "join": "Parks", "match": "Within a distance", "distance": 5000, "units": "Miles", "distanceField": "d"});
         s.run("gp.spatialJoin", &join).unwrap();
         assert!(said(&s, mark).is_empty(), "{:?}", said(&s, mark));
-        for (cmd, tool) in [("gp.spatialJoin", "spatialJoin"), ("gp.zonalStats", "zonalStats")] {
+        for (cmd, tool) in [("gp.spatialJoin", "spatialJoin"), ("gp.zonalStats", "zonalStats"), ("lidar.grid", "lidarGrid")] {
             let command = s.registry.get(cmd).and_then(|c| c.param_keys()).unwrap();
             let tool = resolve_tool(tool).unwrap();
             let missing: Vec<&str> = tool.params.iter().map(|p| p.name).filter(|k| !command.contains(k)).collect();
@@ -9123,6 +9183,26 @@ mod replay_rollback_tests {
 mod raster_input_tests {
     use super::*;
 
+    #[test]
+    fn lidar_grid_command_adds_both_models() {
+        use rustgis_data::{Field, FieldType, Geometry, GeometryType, Value as Cell};
+        let mut s = Session::new(crate::Project::default());
+        let mut points = Dataset::new(
+            "Cloud",
+            GeometryType::Point,
+            vec![Field::new("z", FieldType::Double), Field::new("classification", FieldType::Integer)],
+        );
+        points.held_in = rustgis_data::raster::Crs::Epsg(32618);
+        points.crs = Some(points.held_in);
+        points.push(Some(Geometry::Point(rustgis_geom::Coord::new(500000., 4500000.))), vec![Cell::Float(8.), Cell::Int(2)]);
+        s.map_mut().add_dataset(points);
+        s.run("lidar.grid", &json!({"input":"Cloud","cellSize":1,"radius":1})).unwrap();
+        assert_eq!(s.map().layers.len(), 3);
+        for name in ["Cloud_DTM", "Cloud_DSM"] {
+            assert!(s.map().layer_by_name(name).unwrap().is_raster());
+        }
+    }
+
     /// A layer that is part of its file (a PDF's layer or page, a NetCDF variable: its subdataset)
     /// reaches a tool as its pixels: given the file, a tool reads it whole, the PDF's page 1 drawn
     /// whole instead of the layer (#3442). A layer that is the whole file is given as the file.
@@ -9361,6 +9441,20 @@ mod raster_input_tests {
             assert_eq!(out, json!({"selected": 1}));
             assert_eq!(sel(&s, pts_id), vec![2]);
         }
+
+        // A feature the definition query hides that the select layer reaches keeps its selection with
+        // Add and Remove: the notice says it is left as it was, not that it "isn't selected"; New and
+        // Subset do drop it (#4595).
+        s.run("layer.definitionQuery", &json!({"layer": "pts", "where": "id >= 2"})).unwrap();
+        for mode in ["add", "remove"] {
+            let (_, said) = run_loc(&mut s, json!({"input": "pts", "select": "west", "mode": mode}));
+            assert!(said.iter().any(|m| m.contains("aren't drawn") && m.ends_with("so they are left as they were")), "{mode}: {said:?}");
+            assert!(said.iter().all(|m| !m.contains("aren't selected")), "{mode}: {said:?}");
+        }
+        for mode in ["new", "subset"] {
+            let (_, said) = run_loc(&mut s, json!({"input": "pts", "select": "west", "mode": mode}));
+            assert!(said.iter().any(|m| m.contains("aren't drawn") && m.ends_with("and aren't selected")), "{mode}: {said:?}");
+        }
     }
 }
 
@@ -9440,6 +9534,19 @@ mod clip_read_tests {
     }
 
     #[test]
+    fn lidar_grid_refuses_a_selection_from_a_display_window() {
+        let (mask, handle) = fixture();
+        let mut s = session(mask, handle);
+        let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "lidarGrid");
+        let p = json!({"input":"Roads"});
+        let (full, _) = streamed_inputs(s.map(), spec, &p, false).unwrap();
+        assert_eq!(full["roads"].features.len(), 4);
+        s.map_mut().layers.iter_mut().find(|l| l.name == "Roads").unwrap().selection = vec![0];
+        let Err(e) = streamed_inputs(s.map(), spec, &p, false) else { panic!("used display selection") };
+        assert!(e.contains("Clear the selection"));
+    }
+
+    #[test]
     fn clip_extent_read_matches_whole_read() {
         let (mask, handle) = fixture();
         let mut narrowed = session(mask.clone(), handle);
@@ -9483,5 +9590,92 @@ mod clip_read_tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows.value(0, 0), &rustgis_data::Value::Int(1));
         assert_eq!(rows.value(1, 0), &rustgis_data::Value::Int(3));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fields_alone_tests {
+    use super::*;
+    use rustgis_data::{Field, FieldType, Geometry, GeometryType, Value};
+    use rustgis_geom::Coord;
+
+    /// Points with two fields the tools below group by, a number and a field none of them names.
+    fn points() -> Dataset {
+        let fields = vec![
+            Field::new("zone", FieldType::Text),
+            Field::new("note", FieldType::Text),
+            Field::new("value", FieldType::Double),
+            Field::new("tag", FieldType::Text),
+        ];
+        let mut ds = Dataset::new("pts", GeometryType::Point, fields);
+        for i in 0..300u32 {
+            let attrs = vec![
+                Value::Text(format!("z{}", i % 7)),
+                Value::Text(format!("n{i}")),
+                Value::Float(f64::from(i) * 1.5),
+                Value::Text(format!("t{}", i % 3)),
+            ];
+            ds.push_next(Some(Geometry::Point(Coord::new(f64::from(i % 20), f64::from(i / 20)))), attrs);
+        }
+        ds
+    }
+
+    /// A tool that reads only the fields it names reads only those of a GeoPackage read in place,
+    /// with no geometry, and gives the same table and notices as on the layer read whole.
+    #[test]
+    fn a_tool_reads_only_the_fields_it_names() {
+        let dir = std::env::temp_dir().join(format!("rustgis-fields-alone-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pts.gpkg");
+        let mut s = Session::new(crate::Project::default());
+        s.map_mut().add_dataset(points());
+        s.run("share.exportLayer", &json!({"layer": "pts", "path": path})).unwrap();
+        let open = |stream: bool| {
+            let mut s = Session::new(crate::Project::default());
+            s.run("layer.addData", &json!({"path": path, "name": "pts", "stream": stream})).unwrap();
+            s
+        };
+        let (mut streamed, mut whole) = (open(true), open(false));
+        assert!(streamed.map().layer_by_name("pts").unwrap().is_streamed());
+        for (tool, params, read) in [
+            ("summaryStatistics", json!({"input": "pts", "field": "value", "case": "zone"}), vec!["zone", "value"]),
+            (
+                "summaryStatistics",
+                json!({"input": "pts", "statistics": [{"field": "note", "statistic": "FIRST"}, {"field": "VALUE", "statistic": "SUM"}], "case": ["tag"]}),
+                vec!["note", "value", "tag"],
+            ),
+            (
+                "pivotTable",
+                json!({"input": "pts", "fields": "zone", "pivot": "tag", "value": "value", "statistic": "SUM"}),
+                vec!["zone", "value", "tag"],
+            ),
+        ] {
+            let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == tool);
+            let (data, _) = streamed_inputs(streamed.map(), spec, &params, false).unwrap();
+            let names: Vec<&str> = data["pts"].fields.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, read, "{tool}");
+            assert_eq!(data["pts"].features.len(), 300, "{tool}");
+            assert!((0..300).all(|r| data["pts"].features.geometry(r).is_none()), "{tool}");
+
+            let cmd = json!({"tool": tool, "params": params});
+            let marks = (streamed.notice_mark(), whole.notice_mark());
+            streamed.run("gp.run", &cmd).unwrap();
+            whole.run("gp.run", &cmd).unwrap();
+            let said = |s: &Session, mark| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+            assert_eq!(said(&streamed, marks.0), said(&whole, marks.1), "{tool}");
+            let (a, b) = (&streamed.project.tables.last().unwrap().dataset, &whole.project.tables.last().unwrap().dataset);
+            assert_eq!((&a.name, &a.fields), (&b.name, &b.fields), "{tool}");
+            assert_eq!(a.features, b.features, "{tool}");
+        }
+
+        // A definition query tests its own fields: the layer is read whole.
+        let id = streamed.map().layer_by_name("pts").unwrap().id;
+        streamed.map_mut().layer_mut(id).unwrap().definition_query = Some("note <> 'n0'".into());
+        let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "summaryStatistics");
+        let params = json!({"input": "pts", "field": "value"});
+        let (data, _) = streamed_inputs(streamed.map(), spec, &params, false).unwrap();
+        assert_eq!(data["pts"].fields.len(), 4);
+        drop((streamed, whole));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

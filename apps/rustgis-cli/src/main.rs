@@ -3,7 +3,7 @@
 //! ```text
 //! rustgis-cli commands                                  # list command ids and parameters
 //! rustgis-cli tools                                     # list geoprocessing tools
-//! rustgis-cli explain changed.rounded                   # what a loss code means and what to do, offline
+//! rustgis-cli explain changed.rounded                   # what an error or loss code means and what to do, offline
 //! rustgis-cli info data.geojson                         # layer summary as JSON
 //! rustgis-cli render data.geojson out.png [--basemap ocean] [--tiles URL] [--width 1600 --height 900]
 //! rustgis-cli run [--sample | --project p.rgis | --data f.geojson …] \
@@ -60,7 +60,7 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-/// `explain [CODE]`: what a loss code means and what to do about it, from the text built into
+/// `explain [CODE]`: what an error or loss code means and what to do about it, from the text built into
 /// RustGIS, so it reads offline, as a compiler explains its error codes; with no code, every code.
 fn explain(code: Option<&str>) -> Result<(), String> {
     let Some(id) = code else {
@@ -68,9 +68,19 @@ fn explain(code: Option<&str>) -> Result<(), String> {
             let spec = code.spec();
             out!("{:<28} {}", spec.id, spec.meaning);
         }
+        for code in rustgis_engine::data::error::ErrorCode::ALL {
+            let spec = code.spec();
+            out!("{:<28} {}", spec.id, spec.meaning);
+        }
         return Ok(());
     };
-    let code = LossCode::from_id(id).ok_or_else(|| format!("explain {id}: not a loss code (`rustgis-cli explain` lists them)"))?;
+    if let Some(code) = rustgis_engine::data::error::ErrorCode::from_id(id) {
+        let spec = code.spec();
+        out!("{}: error\n\n{}\n\nWhat to do: {}\n\nMore: {}", spec.id, spec.meaning, spec.action, code.doc_url());
+        return Ok(());
+    }
+    let code =
+        LossCode::from_id(id).ok_or_else(|| format!("explain {id}: not an error or loss code (`rustgis-cli explain` lists them)"))?;
     let spec = code.spec();
     out!("{}: {}\n\n{}\n\nWhat to do: {}\n\nMore: {}", spec.id, spec.kind.id(), spec.meaning, spec.action, code.doc_url());
     Ok(())
@@ -257,6 +267,45 @@ fn run_strict(s: &mut Session, strict: Option<&Strict>, id: &str, p: Value) -> R
 
 fn is_project(path: &str) -> bool {
     rustgis_engine::project::opens_as_project(path)
+}
+
+/// The projects the inputs open: `--project`, and each `--data` that is a project
+/// ([`open_inputs`]). Any of them may be saved over.
+fn opened_projects(args: &[String]) -> Vec<&str> {
+    let data = args.iter().zip(args.iter().skip(1)).filter(|(a, p)| *a == "--data" && is_project(p)).map(|(_, p)| p.as_str());
+    opt(args, "--project").into_iter().chain(data).collect()
+}
+
+/// Whether `ask` is given an option that asks no model: listing models, signing in or out, or
+/// managing accounts. [`ask`] returns after doing what it asks.
+fn ask_setup_option(args: &[String]) -> bool {
+    args.iter().any(|a| ["--models", "--login", "--logout", "--accounts", "--remove-account"].contains(&a.as_str()))
+}
+
+/// Whether `ask` asks a model: it has a request and no [`ask_setup_option`].
+fn ask_asks_model(args: &[String]) -> bool {
+    ask_request(args).is_some() && !ask_setup_option(args)
+}
+
+/// The `--save` value, trimmed once so the file checked is the file saved (commands trim their
+/// paths too).
+fn save_arg(args: &[String]) -> Option<&str> {
+    opt(args, "--save").map(str::trim)
+}
+
+/// Refuses a `--save` path that can't be saved to before anything is read, downloaded or run
+/// (#4603), though after the other options' checks: `run`'s commands, `ask`'s model and `mcp`'s agent would otherwise work for nothing.
+/// `run` saves over an existing file, as a script rerun with the same `--save` does; `ask` and
+/// `mcp`, an agent's session, over none but a project the inputs opened. An `ask` call that asks
+/// no model is checked just before its save, after its own message; `mcp --attach` saves nothing.
+fn early_save_check(cmd: &str, args: &[String]) -> Result<(), String> {
+    let Some(path) = save_arg(args) else { return Ok(()) };
+    match cmd {
+        "run" => save_target("run", path, &opened_projects(args), true),
+        "ask" if ask_asks_model(args) => save_target("ask", path, &opened_projects(args), false),
+        "mcp" if !args.iter().any(|a| a == "--attach") => save_target("mcp", path, &opened_projects(args), false),
+        _ => Ok(()),
+    }
 }
 
 /// The options that take exactly one value. Left out: `--allow` (checked by [`Strict::from_args`],
@@ -1037,8 +1086,8 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
     use rustgis_assistant::AssistantAccess;
     let allow_access = args.iter().any(|a| a == "--yes");
     let level = opt(args, "--access");
-    // Trimmed once, so the file checked is the file saved.
-    let save = opt(args, "--save").map(str::trim);
+    // Checked before the session starts ([`early_save_check`]).
+    let save = save_arg(args);
     if allow_access && level.is_some() {
         return Err("mcp: choose either --yes or --access".into());
     }
@@ -1066,9 +1115,6 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
     }
     if args.iter().any(|a| a == "--timeout") {
         return Err("mcp --timeout sets how long calls wait for the open app; use it with --attach".into());
-    }
-    if let Some(path) = save {
-        save_target(path, opt(args, "--project"))?;
     }
     let mut server = rustgis_assistant::mcp::Server::new(allow_access);
     server.skills = rustgis_assistant::skills::installed();
@@ -1135,10 +1181,11 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
     saved
 }
 
-/// Refuses a `--save` path before the session starts, rather than after the agent's work: one
-/// that names a folder rather than a file (#4045), one that isn't a project file, and an existing
-/// file other than the project the session opened (`--project`), which the save would overwrite.
-fn save_target(path: &str, opened: Option<&str>) -> Result<(), String> {
+/// Refuses `sub`'s `--save` path before the session starts, rather than after the commands or the
+/// agent's work (#4603): one that names a folder rather than a file (#4045), one that isn't a
+/// project file, one in a folder that doesn't exist, and, unless `overwrite`, an existing file
+/// other than a project the inputs opened (`--project`, `--data`), which the save would overwrite.
+fn save_target(sub: &str, path: &str, opened: &[&str], overwrite: bool) -> Result<(), String> {
     // A folder (`.`, `..`, `out/`, `out/.`, `~`) names no file. Its last part is read as typed,
     // since `Path` drops a trailing `.`; `out/~` is a file named `~`.
     let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
@@ -1152,31 +1199,43 @@ fn save_target(path: &str, opened: Option<&str>) -> Result<(), String> {
         } else {
             folder
         };
-        return Err(format!("mcp --save {path}: name the project file to save to, such as {folder}/session.rgis"));
+        return Err(format!("{sub} --save {path}: name the project file to save to, such as {folder}/session.rgis"));
     }
     // The file the save will write: `~` is the home folder (#3390).
-    let (path_given, opened) = (path, opened.map(in_shell));
+    let (path_given, opened) = (path, opened.iter().map(|o| in_shell(o)).collect::<Vec<_>>());
     let full = in_shell(path_given);
-    let target = std::path::Path::new(&full);
-    let target =
-        if target.extension().is_none() { target.with_extension(rustgis_engine::project::EXTENSION) } else { target.to_path_buf() };
-    if !rustgis_engine::project::is_project_file(&target.to_string_lossy()) {
-        return Err(format!("mcp --save {path}: a project saves to a .rgis file"));
+    let given = std::path::Path::new(&full);
+    let folder = |folder: &std::path::Path| {
+        format!(
+            "{sub} --save {path}: {} is a folder; name the project file to save to, such as {}",
+            folder.display(),
+            folder.join("session.rgis").display()
+        )
+    };
+    // A folder named as it is: `out`, not `out.rgis` beside it.
+    if given.is_dir() {
+        return Err(folder(given));
+    }
+    // The file `project.saveAs` writes, refused with its message when it is another kind of file.
+    let target = rustgis_engine::cmd::project::project_path(given.to_path_buf()).map_err(|e| format!("{sub} --save {path}: {e}"))?;
+    // A folder named like a project file (`folder.rgis`), which the save can't write over.
+    if target.is_dir() {
+        return Err(folder(&target));
     }
     // Said now, not once the session's work is done and the save fails.
     if let Some(folder) = target.parent().filter(|f| !f.as_os_str().is_empty())
         && !folder.is_dir()
     {
         return Err(format!(
-            "mcp --save {path}: the folder {} doesn't exist; make it first, or name a file in a folder that does",
+            "{sub} --save {path}: the folder {} doesn't exist; make it first, or name a file in a folder that does",
             folder.display()
         ));
     }
     let same = |a: &std::path::Path, b: &std::path::Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
     let path = path_given;
-    if target.exists() && !opened.is_some_and(|o| same(std::path::Path::new(&o), &target)) {
+    if !overwrite && target.exists() && !opened.iter().any(|o| same(std::path::Path::new(o), &target)) {
         return Err(format!(
-            "mcp --save {path}: that file exists and the session didn't open it; name a new file, or open it with --project to save over it"
+            "{sub} --save {path}: that file exists and the session didn't open it; name a new file, or open it with --project to save over it"
         ));
     }
     Ok(())
@@ -1313,11 +1372,16 @@ fn cli() -> ExitCode {
     // `mcp --attach` relays to the running app, which shows its own worldview; `ask`'s model,
     // sign-in and account options draw nothing.
     let ask_setup = cmd == "ask"
-        && (args.iter().any(|a| ["--models", "--login", "--logout", "--accounts", "--remove-account"].contains(&a.as_str()))
+        && (ask_setup_option(&args)
             // Without a request, nothing is drawn by `--account`, nor unless a project is read or saved.
             || (ask_request(&args).is_none()
                 && (args.iter().any(|a| a == "--account")
                     || !args.iter().any(|a| ["--sample", "--project", "--data", "--save"].contains(&a.as_str())))));
+    // After the options' own checks, before the download and the work.
+    if let Err(e) = early_save_check(cmd, &args) {
+        eprintln!("rustgis-cli: {e}");
+        return ExitCode::FAILURE;
+    }
     if matches!(cmd, "render" | "run" | "ask" | "mcp")
         && !attaching
         && !ask_setup
@@ -1397,7 +1461,7 @@ fn cli() -> ExitCode {
             match words.as_slice() {
                 [] => explain(None),
                 [code] => explain(Some(code)),
-                _ => Err("explain takes one loss code, or none to list them all".into()),
+                _ => Err("explain takes one error or loss code, or none to list them all".into()),
             }
         }
         "skills" => skills(&args),
@@ -1479,12 +1543,22 @@ fn cli() -> ExitCode {
             Ok(())
         }
         "ask" => {
+            // A call that asks a model was checked before anything ran ([`early_save_check`]);
+            // one that asks none is checked just before its save, after its own message.
+            let save = save_arg(&args).filter(|_| !args.iter().any(|a| a == "--models"));
             open_inputs(&mut s, None, &args)?;
             // What the assistant did is saved even when it couldn't finish.
             let asked = ask(&mut s, &args, saved.as_ref(), &Environment::process());
-            if let Some(p) = opt(&args, "--save")
-                && !args.iter().any(|a| a == "--models")
-            {
+            if let Some(p) = save {
+                if !ask_asks_model(&args)
+                    && let Err(e) = save_target("ask", p, &opened_projects(&args), false)
+                {
+                    // Both said: the call's own message, and why nothing was saved.
+                    if let Err(a) = asked {
+                        eprintln!("rustgis-cli: {a}");
+                    }
+                    return Err(e);
+                }
                 let path = typed(&s, p);
                 run(&mut s, "project.saveAs", json!({"path": path}))?;
             }
@@ -1504,6 +1578,8 @@ fn cli() -> ExitCode {
             s.long_runs = Some(progress);
             s.stoppable = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
             let strict = strict.as_ref();
+            // Checked before anything ran ([`early_save_check`]).
+            let save = save_arg(&args);
             open_inputs(&mut s, strict, &args)?;
             for (a, c) in args.iter().zip(args.iter().skip(1)) {
                 if a == "--cmd" {
@@ -1525,7 +1601,7 @@ fn cli() -> ExitCode {
                     }
                 }
             }
-            if let Some(p) = opt(&args, "--save") {
+            if let Some(p) = save {
                 let path = typed(&s, p);
                 run_strict(&mut s, strict, "project.saveAs", json!({"path": path}))?;
             }

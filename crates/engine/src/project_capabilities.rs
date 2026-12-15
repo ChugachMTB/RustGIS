@@ -212,6 +212,10 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (labels().any(|c| c.min_size.is_some()), "label-shrink"),
         // And overruns (#4442).
         (labels().any(|c| c.overrun.is_some()), "label-overrun"),
+        // And repel (#4528).
+        (labels().any(|c| c.repel.is_some()), "label-repel"),
+        // And a callout line starting at fields (#4558).
+        (labels().any(|c| c.callout_from.is_some()), "label-callout-from"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -489,6 +493,7 @@ fn merge_opened(required: &mut Vec<&'static str>, opened: RefCell<Vec<&'static s
 type CommandCheck = fn(&str, &Value) -> bool;
 const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("ascii-grid-crs", command_uses_ascii_crs),
+    ("geotiff-crs", command_gives_geotiff_crs),
     ("slope-percent", command_uses_percent_slope),
     ("layer-credit", command_sets_layer_credit),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
@@ -634,6 +639,38 @@ fn command_uses_ascii_crs(id: &str, params: &Value) -> bool {
         crate::cmd::layer::url_may_be_ascii(name)
     } else {
         rustgis_data::raster::is_ascii_name(name)
+    }
+}
+
+/// A saved import that gives a GeoTIFF its system (#4500): an older reader ignores it and refuses
+/// a file whose own system can't place it. A scan has no system to give.
+fn command_gives_geotiff_crs(id: &str, params: &Value) -> bool {
+    if id == "script.run" {
+        return params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_gives_geotiff_crs));
+    }
+    if !params.get("crs").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty())
+        || crate::cmd::raster::as_scan(params).unwrap_or(false)
+    {
+        return false;
+    }
+    let raw = match id {
+        "layer.addData" => params.get("path"),
+        "layer.addDataBytes" => params.get("fileName"),
+        "layer.addUrl" | "layer.addDownload" => params.get("url"),
+        _ => None,
+    };
+    // A plain download without an address is read as `layer.addDownload` reads it: named "data",
+    // whose contents are sniffed, so it may be a TIFF.
+    let raw = match (id, raw.and_then(Value::as_str)) {
+        (_, Some(raw)) => raw,
+        ("layer.addDownload", None) => "data",
+        _ => return false,
+    };
+    match id {
+        // An address whose name doesn't say its format may serve a TIFF (named by its contents).
+        "layer.addUrl" | "layer.addDownload" => crate::cmd::layer::url_may_be_tiff(raw),
+        "layer.addDataBytes" => crate::cmd::raster::bytes_file_name(raw).is_some_and(rustgis_data::raster::is_tiff_name),
+        _ => rustgis_data::raster::is_tiff_name(raw),
     }
 }
 
@@ -2987,9 +3024,21 @@ fn stacks_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.stack)
 }
 
+/// Whether a layer's label classes move their crowded labels apart (#4528): an older reader would
+/// drop the setting, and place them one at a time.
+fn repels_labels(layer: &Layer) -> bool {
+    layer.labels.in_order().any(|c| c.repel.is_some())
+}
+
 /// Whether a layer's label classes have an overrun (#4442).
 fn overruns_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.overrun.is_some())
+}
+
+/// Whether a layer's label classes start their callout lines at fields (#4558): an older reader would
+/// start them at the annotation's own point, and save the layer again without the setting.
+fn callouts_from_fields(layer: &Layer) -> bool {
+    layer.labels.in_order().any(|c| c.callout_from.is_some())
 }
 
 /// Whether a layer's label classes have a minimum size (#3898): an older reader would drop it, and
@@ -3054,6 +3103,14 @@ fn command_outlines_centre(id: &str, params: &Value) -> bool {
 /// unused. A mapping kept unused here too (a layer of graphics) draws alike in both.
 fn sizes_lines(layer: &Layer) -> bool {
     layer.size_by.is_some() && rustgis_map::symbol_by::SizeBy::applies_to(layer) && rustgis_map::symbol_by::SizeBy::sets_widths(layer)
+}
+
+/// A GeoTIFF layer given its system (#4500), which an older reader would ignore.
+fn geotiff_crs(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| {
+        r.crs.as_deref().is_some_and(|c| !c.trim().is_empty())
+            && r.file_name.as_deref().or(r.path.as_deref()).is_some_and(rustgis_data::raster::is_tiff_name)
+    })
 }
 
 fn ascii_grid_crs(layer: &Layer) -> bool {
@@ -3146,11 +3203,14 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (stacks_labels(layer), "label-stack"),
         (shrinks_labels(layer), "label-shrink"),
         (overruns_labels(layer), "label-overrun"),
+        (repels_labels(layer), "label-repel"),
+        (callouts_from_fields(layer), "label-callout-from"),
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
         (has_dbf_encoding(layer), super::DBF_ENCODING),
         (has_lidar_crs_override(layer), super::LIDAR_CRS_OVERRIDE),
         (has_parquet_columns(layer), super::PARQUET_COLUMNS),
         (ascii_grid_crs(layer), "ascii-grid-crs"),
+        (geotiff_crs(layer), "geotiff-crs"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -3188,6 +3248,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut obstructing = false;
     let mut shrunk = false;
     let mut overrunning = false;
+    let mut repelling = false;
+    let mut callouts_from = false;
     let mut dbf_encoding = false;
     let mut lidar_crs = false;
     let mut parquet_columns = false;
@@ -3195,6 +3257,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
     let mut ascii_crs = false;
+    let mut tiff_crs = false;
     let mut light_color = false;
     let mut widths = false;
     let mut tone_curve = false;
@@ -3204,7 +3267,11 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut displacing = false;
     let mut texture = false;
     let mut raster_class_style = false;
+    let mut keyframe_turn = false;
     for map in maps {
+        // A keyframe keeping a bearing or pitch (#4497), 0 included: an older reader would play
+        // and export it at the camera's own and save it without, so it would follow the camera.
+        keyframe_turn |= map.animation.iter().any(rustgis_map::view::Keyframe::keeps_turn);
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
         offline_area_id |= map.offline_area_id.is_some();
         // A blank basemap's paper colour (#2532), which an older reader would draw and save white.
@@ -3217,12 +3284,15 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         stacked |= map.layers.iter().any(stacks_labels);
         shrunk |= map.layers.iter().any(shrinks_labels);
         overrunning |= map.layers.iter().any(overruns_labels);
+        repelling |= map.layers.iter().any(repels_labels);
+        callouts_from |= map.layers.iter().any(callouts_from_fields);
         dbf_encoding |= map.layers.iter().any(has_dbf_encoding);
         lidar_crs |= map.layers.iter().any(has_lidar_crs_override);
         parquet_columns |= map.layers.iter().any(has_parquet_columns);
         // A tile layer drawn nearest (#2804), which an older reader would draw and save blended.
         crisp |= map.tiles.iter().any(|t| t.resampling != rustgis_map::raster::Resampling::Bilinear);
         ascii_crs |= map.layers.iter().any(ascii_grid_crs);
+        tiff_crs |= map.layers.iter().any(geotiff_crs);
         // An older reader doesn't know the MGRS graticule (#1042 piece 8): it refuses the
         // project by name rather than failing to read the type.
         mgrs |= map.graticule_type == rustgis_map::graticule::GraticuleType::Mgrs;
@@ -3334,6 +3404,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (stacked, "label-stack"),
         (shrunk, "label-shrink"),
         (overrunning, "label-overrun"),
+        (repelling, "label-repel"),
+        (callouts_from, "label-callout-from"),
         (crisp, "tile-resampling"),
         (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
@@ -3347,6 +3419,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (grid_color, "graticule-color"),
         (shared, "raster-shared-files"),
         (ascii_crs, "ascii-grid-crs"),
+        (tiff_crs, "geotiff-crs"),
+        (keyframe_turn, super::KEYFRAME_TURN),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -3735,6 +3809,37 @@ mod tests {
             ("layer.addDownload", json!({"url": "https://example.org/data.geojson", "crs": "EPSG:2180"})),
         ] {
             assert!(!requires("ascii-grid-crs", id, params), "{id}");
+        }
+    }
+
+    /// A GeoTIFF given its system (#4500) needs a reader that takes it; a scan, or another file,
+    /// doesn't.
+    #[test]
+    fn a_geotiff_given_its_system_requires_the_capability() {
+        for (id, params) in [
+            ("layer.addData", json!({"path": "local.tif", "crs": "EPSG:31255"})),
+            ("layer.addData", json!({"path": "C:/scans/OLD.TIFF", "crs": "EPSG:31255"})),
+            ("layer.addDataBytes", json!({"fileName": "local.tif", "data": "", "crs": "EPSG:31255"})),
+            ("layer.addUrl", json!({"url": "https://example.org/local.tif?x=1", "crs": "EPSG:31255"})),
+            ("script.run", json!({"script": "layer.addData {\"path\":\"local.tif\",\"crs\":\"EPSG:31255\"}"})),
+            // An address whose name doesn't say its format may serve a TIFF, named by its contents.
+            ("layer.addUrl", json!({"url": "https://example.org/coverage?id=1", "whole": true, "crs": "EPSG:31255"})),
+            ("layer.addDownload", json!({"url": "https://example.org/download", "crs": "EPSG:31255"})),
+            ("layer.addDownload", json!({"id": 1, "crs": "EPSG:31255"})),
+        ] {
+            assert!(requires("geotiff-crs", id, params.clone()), "{id} {params}");
+        }
+        for (id, params) in [
+            ("layer.addData", json!({"path": "local.tif"})),
+            ("layer.addData", json!({"path": "local.tif", "crs": " "})),
+            ("layer.addData", json!({"path": "local.tif", "crs": "EPSG:31255", "as": "scan"})),
+            ("layer.addData", json!({"path": "grid.asc", "crs": "EPSG:31255"})),
+            ("layer.addUrl", json!({"url": "https://example.org/data.geojson", "crs": "EPSG:31255"})),
+            ("layer.addDownload", json!({"url": "https://example.org/grid.asc", "crs": "EPSG:31255"})),
+            ("layer.addUrl", json!({"url": "https://example.org/coverage?id=1", "as": "scan", "crs": "EPSG:31255"})),
+            ("layer.addDownload", json!({"id": 1})),
+        ] {
+            assert!(!requires("geotiff-crs", id, params.clone()), "{id} {params}");
         }
     }
 
@@ -4901,6 +5006,7 @@ mod tests {
         let chart = json!({"kind": "chart"});
         let samples: Vec<(&[&str], &str, Value)> = vec![
             (&["ascii-grid-crs"], "layer.addData", json!({"path": "grid.asc", "crs": "EPSG:32630"})),
+            (&["geotiff-crs"], "layer.addData", json!({"path": "local.tif", "crs": "EPSG:31255"})),
             (&["slope-percent"], "raster.function", json!({"function": "slope", "units": "percent"})),
             (&["slope-percent"], "raster.functionChain", json!({"steps": [{"function": "slope", "units": "percent"}]})),
             (&["tabulate-intersection-unit"], "tabulateIntersection", json!({"areaUnit": "ac"})),
@@ -5206,6 +5312,7 @@ mod tests {
             renderer: l.renderer.clone(),
             labels: l.labels.clone(),
             transparency: 0.0,
+            stroke_repairs: Default::default(),
             levels_unread: 0,
         };
         serde_json::to_string(&[item]).unwrap()
