@@ -130,6 +130,114 @@ fn remove_takes_one_entry_off_the_list() {
     assert!(h.state().session.path.is_none(), "Remove opens nothing");
 }
 
+/// The Start page listing b.rgis, then a.rgis, both in `dir`.
+fn two_projects(dir: &Folder, store: &Store) -> Harness<'static> {
+    let mut app = RustGisApp::with_sample().with_services(services(store));
+    for name in ["a.rgis", "b.rgis"] {
+        app.run("project.saveAs", json!({"path": dir.file(name)})).unwrap();
+    }
+    start_page(RustGisApp::with_sample().with_services(services(store)))
+}
+
+/// Just left of b.rgis's Remove button: in its row, far from its name.
+fn far_from_the_name(h: &Harness) -> egui::Pos2 {
+    h.get_by_role_and_label(Role::Button, "Remove b.rgis from Recent Projects").rect().left_center() - egui::vec2(20.0, 0.0)
+}
+
+/// The wide filled rectangles drawn across the middle of b.rgis's row: their fill and outline.
+fn highlights(h: &Harness) -> Vec<(egui::Color32, egui::Stroke)> {
+    let at = far_from_the_name(h);
+    let shapes = h.output().shapes.iter().filter_map(|s| match &s.shape {
+        egui::Shape::Rect(r) if r.rect.contains(at) && r.rect.height() < 40.0 && r.rect.width() > 400.0 => Some((r.fill, r.stroke)),
+        _ => None,
+    });
+    shapes.collect()
+}
+
+#[test]
+fn a_click_anywhere_on_a_row_opens_its_project() {
+    let dir = Folder::new("row");
+    let mut h = two_projects(&dir, &Store::default());
+    let at = far_from_the_name(&h);
+    h.hover_at(at);
+    h.drag_at(at);
+    h.drop_at(at);
+    h.step();
+    h.step();
+    assert_eq!(h.state().session.path, Some(PathBuf::from(dir.file("b.rgis"))));
+}
+
+#[test]
+fn a_row_highlights_under_the_pointer_and_not_for_a_click_on_remove() {
+    let dir = Folder::new("highlight");
+    let mut h = two_projects(&dir, &Store::default());
+    let t = rustgis_ui_egui::theme::Tokens::get(&h.ctx);
+    assert_eq!(highlights(&h), [], "at rest");
+    let at = far_from_the_name(&h);
+    h.hover_at(at);
+    h.run_steps(2);
+    assert_eq!(highlights(&h), [(t.hover, egui::Stroke::NONE)]);
+    h.drag_at(at);
+    h.step();
+    assert_eq!(highlights(&h), [(t.pressed, egui::Stroke::NONE)], "while pressed");
+    // Let go elsewhere, so nothing opens; then over Remove, which a click there is for.
+    let away = egui::pos2(at.x, 5.0);
+    h.hover_at(away);
+    h.drop_at(away);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Remove b.rgis from Recent Projects").hover();
+    h.run_steps(2);
+    assert_eq!(highlights(&h), [], "over Remove");
+    assert!(h.state().session.path.is_none());
+}
+
+#[test]
+fn a_row_shows_the_keyboard_focus_and_opens_with_enter() {
+    let dir = Folder::new("focus");
+    let mut h = two_projects(&dir, &Store::default());
+    let t = rustgis_ui_egui::theme::Tokens::get(&h.ctx);
+    h.get_by_role_and_label(Role::Button, "b.rgis").focus();
+    h.run_steps(2);
+    assert_eq!(highlights(&h), [(t.hover, egui::Stroke::new(1.0, t.accent))]);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert_eq!(h.state().session.path, Some(PathBuf::from(dir.file("b.rgis"))));
+}
+
+#[test]
+fn a_name_too_long_for_its_row_stays_off_remove_and_shows_its_path_under_the_pointer() {
+    let store = Store::default();
+    let long = format!("/nowhere/{}.rgis", "x".repeat(200));
+    store.lock().unwrap().insert("recent_projects".into(), format!("{long}\n/nowhere/short.rgis"));
+    let mut h = start_page(RustGisApp::with_sample().with_services(services(&store)));
+    h.set_size(egui::vec2(900.0, 1000.0));
+    h.run_steps(2);
+    let removes: Vec<_> = h.query_all_by_label_contains("from Recent Projects").map(|n| n.rect()).collect();
+    assert_eq!(removes.len(), 2);
+    for s in &h.output().shapes {
+        let egui::Shape::Text(text) = &s.shape else { continue };
+        let seen = text.visual_bounding_rect().intersect(s.clip_rect);
+        if text.galley.text() != "Remove" && seen.is_positive() {
+            assert!(removes.iter().all(|r| !r.shrink(1.0).intersects(seen)), "{:?} at {seen:?}", text.galley.text());
+        }
+    }
+    // The whole path shows for the row that is cut, and not for the one that isn't.
+    for (remove, path, shown) in [(removes[0], long.as_str(), true), (removes[1], "/nowhere/short.rgis", false)] {
+        h.hover_at(remove.left_center() - egui::vec2(20.0, 0.0));
+        h.run_steps(8);
+        assert_eq!(h.query_by_label(path).is_some(), shown, "{path}");
+    }
+}
+
+#[test]
+fn rows_leave_no_gap_between_them_and_keep_clear_of_remove() {
+    let dir = Folder::new("gap");
+    let h = two_projects(&dir, &Store::default());
+    let row = |name: &str| h.get_by_role_and_label(Role::Button, name).rect();
+    assert!((row("b.rgis").bottom() - row("a.rgis").top()).abs() < 0.5, "{:?} {:?}", row("b.rgis"), row("a.rgis"));
+    assert!(row("b.rgis").right() <= row("Remove b.rgis from Recent Projects").left());
+}
+
 #[test]
 fn a_hostile_list_is_cut_to_ten_project_files_and_opens_nothing() {
     let store = Store::default();
