@@ -238,6 +238,54 @@ fn rows_leave_no_gap_between_them_and_keep_clear_of_remove() {
     assert!(row("b.rgis").right() <= row("Remove b.rgis from Recent Projects").left());
 }
 
+/// Draws with a custom theme's sizes: Light's, changed by `set`.
+fn resize(h: &mut Harness, set: impl FnOnce(&mut rustgis_ui_egui::theme::Metrics)) {
+    let mut sizes = rustgis_ui_egui::theme::Metrics::standard();
+    set(&mut sizes);
+    rustgis_ui_egui::theme::apply(&h.ctx, &rustgis_ui_egui::theme::Tokens::get(&h.ctx), &sizes);
+    h.run_steps(2);
+}
+
+#[test]
+fn rows_are_as_tall_as_their_text_in_a_custom_theme() {
+    let dir = Folder::new("tall");
+    let mut h = two_projects(&dir, &Store::default());
+    let folder = dir.0.display().to_string();
+    for (body, rest) in [(36.0, None), (6.0, Some(8.0))] {
+        resize(&mut h, |m| {
+            m.body = body;
+            if let Some(row) = rest {
+                (m.row_height, m.button_text, m.button_padding, m.item_spacing) = (row, 6.0, [0.0; 2], [0.0; 2]);
+            }
+        });
+        let mut seen = 0;
+        for s in &h.output().shapes {
+            let egui::Shape::Text(text) = &s.shape else { continue };
+            if ["a.rgis", "b.rgis", folder.as_str()].contains(&text.galley.text()) {
+                let (drawn, clip) = (text.visual_bounding_rect(), s.clip_rect);
+                assert!(clip.top() <= drawn.top() && drawn.bottom() <= clip.bottom(), "{:?}: {drawn:?} in {clip:?}", text.galley.text());
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 4, "two names and their folders, body {body}");
+    }
+}
+
+#[test]
+fn a_row_reaches_remove_in_a_theme_with_wide_spacing() {
+    let dir = Folder::new("wide");
+    let mut h = two_projects(&dir, &Store::default());
+    resize(&mut h, |m| m.item_spacing[0] = 40.0);
+    let at = far_from_the_name(&h);
+    h.hover_at(at);
+    h.run_steps(2);
+    assert_eq!(highlights(&h).len(), 1);
+    h.drag_at(at);
+    h.drop_at(at);
+    h.run_steps(2);
+    assert_eq!(h.state().session.path, Some(PathBuf::from(dir.file("b.rgis"))));
+}
+
 #[test]
 fn a_hostile_list_is_cut_to_ten_project_files_and_opens_nothing() {
     let store = Store::default();

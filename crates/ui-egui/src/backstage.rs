@@ -218,10 +218,10 @@ fn recent_projects(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     let (mut open, mut remove) = (None, None);
     ui.scope(|ui| {
-        // As tall as Remove in any theme. The rows take the space between them, so none of it is dead.
-        let spacing = ui.spacing();
-        let button = ui.text_style_height(&egui::TextStyle::Button) + 2.0 * spacing.button_padding.y;
-        let height = button.max(spacing.interact_size.y) + spacing.item_spacing.y;
+        // As tall as Remove and the text in any theme. The rows take the space between them, so none of it is dead.
+        let button = ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y;
+        let text = ui.text_style_height(&egui::TextStyle::Body).max(ui.fonts_mut(|f| f.row_height(&semibold(13.0))));
+        let height = button.max(text).max(ui.spacing().interact_size.y) + ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
         for path in &app.ui.recent_projects {
             match recent_project_row(ui, t, path, height) {
@@ -255,6 +255,8 @@ fn recent_project_row(ui: &mut Ui, t: &Tokens, path: &str, height: f32) -> Optio
     // Right to left, so a long folder is cut short rather than pushing Remove away.
     let layout = egui::Layout::right_to_left(egui::Align::Center);
     ui.allocate_ui_with_layout(vec2(ui.available_width(), height), layout, |ui| {
+        // The row reaches Remove, and its text stops `gap` short of it.
+        let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.x);
         let button = ui.button(tl!("Remove")).on_hover_text(tl!("Remove from Recent Projects"));
         // Named by its project, so a screen reader tells the rows apart.
         let named = crate::i18n::fmt("Remove {name} from Recent Projects", &[("name", &name)]);
@@ -263,9 +265,11 @@ fn recent_project_row(ui: &mut Ui, t: &Tokens, path: &str, height: f32) -> Optio
         let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &name));
         ui.ctx().accesskit_node_builder(row.id, |node| node.set_description(folder.as_str()));
-        let mut texts = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let room = rect.with_max_x((rect.right() - gap).max(rect.left()));
+        let mut texts = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        texts.spacing_mut().item_spacing.x = gap;
         // A name that takes the whole row leaves the folder's "…" past its end, on Remove.
-        texts.set_clip_rect(rect.intersect(ui.clip_rect()));
+        texts.set_clip_rect(room.intersect(ui.clip_rect()));
         let mut cut = false;
         for text in [egui::RichText::new(&name).font(semibold(13.0)), egui::RichText::new(&folder).color(t.text_dim)] {
             let (pos, galley, _) = egui::Label::new(text).truncate().selectable(false).layout_in_ui(&mut texts);
