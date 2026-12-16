@@ -202,8 +202,9 @@ fn zoom_to_a_raster_still_being_read_says_it_is_loading() {
 }
 
 /// Zoom To Layer on a loaded vector and a raster still being read says the raster is loading,
-/// rather than framing the vector alone as though it were both (CodeRabbit on #4624). Once the
-/// raster has landed, both are zoomed to.
+/// rather than framing the vector alone as though it were both, and leaves the view as it was
+/// (CodeRabbit and Mavrick-F on #4624). The vector alone zooms meanwhile; once the raster has
+/// landed, both are zoomed to.
 #[test]
 fn zoom_to_a_vector_and_a_raster_still_being_read_says_it_is_loading() {
     let dir = dir("zoom-mixed");
@@ -221,11 +222,21 @@ fn zoom_to_a_vector_and_a_raster_still_being_read_says_it_is_loading() {
     let release = open_held(&mut s, &path);
     let ids: Vec<u32> = s.map().layers.iter().map(|l| l.id).collect();
     assert_eq!(ids.len(), 2, "the project holds the raster and the line");
-    let refused = s.run("layer.zoomTo", &json!({"layer": ids})).unwrap_err();
+    let vector = s.map().layers.iter().find(|l| l.raster.is_none()).map(|l| l.id).unwrap();
+    let opened = s.map().camera;
+    let alone = s.run("layer.zoomTo", &json!({"layer": vector}));
+    let on_vector = s.map().camera;
+    let refused = s.run("layer.zoomTo", &json!({"layer": ids}));
+    let after_refusal = s.map().camera;
     release.send(()).unwrap();
     frames_until_landed(&mut s);
+    alone.unwrap();
+    assert_ne!(on_vector, opened, "the vector alone was zoomed to while the raster loads");
+    let refused = refused.unwrap_err();
     assert!(refused.contains("still being read"), "{refused}");
+    assert_eq!(after_refusal, on_vector, "a refused zoom moved the view");
     s.run("layer.zoomTo", &json!({"layer": ids})).unwrap();
+    assert_ne!(s.map().camera, on_vector, "both layers were zoomed to once the raster landed");
 }
 
 /// Export Raster run on the window's thread (a script step, the Assistant, the phone's own Export)
