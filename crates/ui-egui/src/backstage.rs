@@ -256,7 +256,8 @@ fn recent_project_row(ui: &mut Ui, t: &Tokens, path: &str, height: f32) -> Optio
     let layout = egui::Layout::right_to_left(egui::Align::Center);
     ui.allocate_ui_with_layout(vec2(ui.available_width(), height), layout, |ui| {
         // The row reaches Remove, and its text stops `gap` short of it.
-        let gap = std::mem::take(&mut ui.spacing_mut().item_spacing.x);
+        let gap = ui.spacing().item_spacing.x;
+        ui.spacing_mut().item_spacing.x = 0.0;
         let button = ui.button(tl!("Remove")).on_hover_text(tl!("Remove from Recent Projects"));
         // Named by its project, so a screen reader tells the rows apart.
         let named = crate::i18n::fmt("Remove {name} from Recent Projects", &[("name", &name)]);
@@ -273,7 +274,8 @@ fn recent_project_row(ui: &mut Ui, t: &Tokens, path: &str, height: f32) -> Optio
         let mut cut = false;
         for text in [egui::RichText::new(&name).font(semibold(13.0)), egui::RichText::new(&folder).color(t.text_dim)] {
             let (pos, galley, _) = egui::Label::new(text).truncate().selectable(false).layout_in_ui(&mut texts);
-            cut |= galley.elided;
+            // One letter isn't shortened to "…", only clipped.
+            cut |= galley.elided || pos.x + galley.size().x > room.right() + 0.5;
             texts.painter().galley(pos, galley, t.text);
         }
         // The highlight goes under Remove too, and past the text, which stays in line with the headings.

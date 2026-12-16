@@ -230,6 +230,33 @@ fn a_name_too_long_for_its_row_stays_off_remove_and_shows_its_path_under_the_poi
 }
 
 #[test]
+fn a_one_letter_folder_with_no_room_left_shows_the_path_too() {
+    let listing = |path: &str| {
+        let store = Store::default();
+        store.lock().unwrap().insert("recent_projects".into(), path.into());
+        start_page(RustGisApp::with_sample().with_services(services(&store)))
+    };
+    // A name that fits its row and leaves the folder, "/", less than its own width.
+    let h = listing("/a.rgis");
+    let (row, gap) = (h.get_by_role_and_label(Role::Button, "a.rgis").rect(), h.ctx.global_style().spacing.item_spacing.x);
+    let width = |name: &str| {
+        let font = rustgis_ui_egui::theme::semibold(13.0);
+        h.ctx.fonts_mut(|f| f.layout_no_wrap(name.into(), font, egui::Color32::BLACK).size().x)
+    };
+    let name =
+        (1..2000).map(|n| format!("{}.rgis", "i".repeat(n))).take_while(|name| width(name) <= row.width() - gap - 1.0).last().unwrap();
+    let path = format!("/{name}");
+    let mut h = listing(&path);
+    let clipped = h.output().shapes.iter().any(|s| {
+        matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "/" && !t.galley.elided && t.visual_bounding_rect().right() > s.clip_rect.right())
+    });
+    assert!(clipped, "the folder is past the end of its row");
+    h.hover_at(h.get_by_role_and_label(Role::Button, &name).rect().center());
+    h.run_steps(8);
+    assert!(h.query_by_label(&path).is_some());
+}
+
+#[test]
 fn rows_leave_no_gap_between_them_and_keep_clear_of_remove() {
     let dir = Folder::new("gap");
     let h = two_projects(&dir, &Store::default());
