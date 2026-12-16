@@ -201,6 +201,33 @@ fn zoom_to_a_raster_still_being_read_says_it_is_loading() {
     s.run("layer.zoomTo", &json!({"layer": id})).unwrap();
 }
 
+/// Zoom To Layer on a loaded vector and a raster still being read says the raster is loading,
+/// rather than framing the vector alone as though it were both (CodeRabbit on #4624). Once the
+/// raster has landed, both are zoomed to.
+#[test]
+fn zoom_to_a_vector_and_a_raster_still_being_read_says_it_is_loading() {
+    let dir = dir("zoom-mixed");
+    let tif = dir.0.join("dem.tif");
+    std::fs::write(&tif, geotiff::write(&dem(), 0).unwrap()).unwrap();
+    let line = dir.0.join("trail.geojson");
+    let trail = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"LineString","coordinates":[[-149.9,61.2],[-149.8,61.3]]}}]}"#;
+    std::fs::write(&line, trail).unwrap();
+    let mut saved = Session::new(Project::default());
+    saved.run("layer.addData", &json!({"path": tif})).unwrap();
+    saved.run("layer.addData", &json!({"path": line})).unwrap();
+    let path = dir.0.join("project.rgis");
+    saved.run("project.save", &json!({"path": path})).unwrap();
+    let mut s = window();
+    let release = open_held(&mut s, &path);
+    let ids: Vec<u32> = s.map().layers.iter().map(|l| l.id).collect();
+    assert_eq!(ids.len(), 2, "the project holds the raster and the line");
+    let refused = s.run("layer.zoomTo", &json!({"layer": ids})).unwrap_err();
+    release.send(()).unwrap();
+    frames_until_landed(&mut s);
+    assert!(refused.contains("still being read"), "{refused}");
+    s.run("layer.zoomTo", &json!({"layer": ids})).unwrap();
+}
+
 /// Export Raster run on the window's thread (a script step, the Assistant, the phone's own Export)
 /// on a raster still being read refuses at once, naming it, rather than holding the window until
 /// the read lands; once it has, the export writes (fresh Claude review of #4624).
