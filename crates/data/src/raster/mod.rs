@@ -3196,7 +3196,10 @@ pub fn read_ascii_bytes(file_name: &str, bytes: &[u8], crs: Option<&str>) -> Res
 fn ascii_crs(text: &str) -> Result<(Crs, Vec<crate::loss::Note>)> {
     let (crs, note) = if text.contains('[') {
         let (crs, notes) = wkt::read_wkt_noted(text).map_err(DataError::Format)?;
-        let notes = if crs.is_planetary() { wkt::file_crs_note(text, crs).into_iter().collect() } else { notes };
+        // On another body the body's own notice says the system once; its heights' vertical system,
+        // which isn't kept, is still said (#4859).
+        let notes =
+            if crs.is_planetary() { wkt::file_crs_note(text, crs).into_iter().chain(wkt::vertical_note(text)).collect() } else { notes };
         (crs, notes)
     } else {
         let crs = Crs::parse(text).map_err(DataError::Format)?;
@@ -3278,8 +3281,13 @@ fn sidecar_crs(path: &Path) -> Result<(Option<Crs>, Vec<crate::loss::Note>)> {
         Ok((crs, notes)) => {
             // The raster's body channel reports planetary interpretation once; datum and
             // projection notices from this sidecar must otherwise be preserved, and so must a
-            // shift the file gives that isn't applied.
-            let notes = if crs.is_planetary() { wkt::file_crs_note(&prj, crs).into_iter().collect() } else { notes };
+            // shift the file gives that isn't applied, and a vertical system for heights that isn't kept
+            // (#4859).
+            let notes = if crs.is_planetary() {
+                wkt::file_crs_note(&prj, crs).into_iter().chain(wkt::vertical_note(&prj)).collect()
+            } else {
+                notes
+            };
             Ok((Some(crs), notes))
         }
         Err(e) => match planetary::refused_wkt(&prj, &e) {
@@ -4482,6 +4490,31 @@ pub(crate) mod tests {
             assert_eq!(dropped.len(), vertical, "{:?}", r.lost);
             assert!(dropped.iter().all(|n| n.contains("'NAVD88 height'")), "{dropped:?}");
             assert_eq!(r.lost.len(), vertical, "{:?}", r.lost);
+        }
+    }
+
+    /// On another body, a raster's `.prj` and a WKT given as its system say their heights aren't kept
+    /// too (#4859), beside the body's own notice; the same system without heights says nothing.
+    #[test]
+    fn a_compound_system_on_another_body_says_its_heights_are_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mars.asc");
+        std::fs::write(&path, "ncols 2\nnrows 2\nxllcorner 10\nyllcorner 10\ncellsize 1\n1 2\n3 4\n").unwrap();
+        let mars = r#"GEOGCS["Mars_2015_Ocentric",DATUM["D_Mars_2015",SPHEROID["Mars_2015",3396190.0,0]],PRIMEM["Reference_Meridian",0.0],UNIT["Degree",0.0174532925199433]]"#;
+        let heights = r#"VERT_CS["Mars areoid height",VERT_DATUM["Mars areoid",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
+        let compound = format!(r#"COMPD_CS["Mars + areoid height",{mars},{heights}]"#);
+        for (system, vertical) in [(mars.to_string(), 0), (compound, 1)] {
+            let count = |r: &Raster| r.lost.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count();
+            // Beside the grid, as its `.prj`.
+            std::fs::write(path.with_extension("prj"), &system).unwrap();
+            let r = read_path(&path).unwrap();
+            assert!(r.crs.is_planetary(), "{:?}", r.crs);
+            assert_eq!(count(&r), vertical, "{system}: {:?}", r.lost);
+            // Given as its system, with no `.prj`.
+            std::fs::remove_file(path.with_extension("prj")).unwrap();
+            let r = read_path_with(&path, None, Some(&system)).unwrap();
+            assert!(r.crs.is_planetary(), "{:?}", r.crs);
+            assert_eq!(count(&r), vertical, "{system}: {:?}", r.lost);
         }
     }
 
