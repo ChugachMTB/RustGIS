@@ -4465,6 +4465,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// A `.prj` with a compound system (horizontal and heights) says its heights aren't kept, once
+    /// (#4859); the same system without heights says nothing.
+    #[test]
+    fn a_prj_with_a_compound_system_says_its_heights_are_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.asc");
+        std::fs::write(&path, "ncols 2\nnrows 2\nxllcorner 500000\nyllcorner 3900000\ncellsize 10\n1 2\n3 4\n").unwrap();
+        let wkt = wkt::to_wkt(Crs::Epsg(32615)).unwrap();
+        let heights = r#"VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
+        for (prj, vertical) in [(wkt.clone(), 0), (format!(r#"COMPD_CS["UTM 15N + NAVD88 height",{wkt},{heights}]"#), 1)] {
+            std::fs::write(path.with_extension("prj"), prj).unwrap();
+            let r = read_path(&path).unwrap();
+            assert_eq!(r.crs, Crs::Epsg(32615));
+            let dropped: Vec<_> = r.lost.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).collect();
+            assert_eq!(dropped.len(), vertical, "{:?}", r.lost);
+            assert!(dropped.iter().all(|n| n.contains("'NAVD88 height'")), "{dropped:?}");
+            assert_eq!(r.lost.len(), vertical, "{:?}", r.lost);
+        }
+    }
+
     /// An ASCII grid on disk says it is read as WGS 84 when no `.prj` gives its system, and says
     /// nothing when one does; a `.prj` that can't be read adds why, and the assumption is said once.
     #[test]

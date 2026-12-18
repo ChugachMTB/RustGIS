@@ -181,7 +181,12 @@ These are known limits. Where RustGIS can tell one applies, it says so:
 - **Heights and measures.** Z and M values of vector coordinates are dropped on import
   ([`dropped.zm`](loss-codes.md#dropped.zm)); city models keep heights as fields. There are no
   vertical or compound coordinate systems yet (a compound system is read by its horizontal part),
-  so heights that are kept carry no vertical datum.
+  so heights that are kept carry no vertical datum. A Shapefile or raster `.prj`, a GDAL
+  `.aux.xml`, a GeoPackage, FlatGeobuf, File Geodatabase or PDF whose coordinate system gives
+  heights says their vertical system isn't kept
+  ([`dropped.vertical-crs`](loss-codes.md#dropped.vertical-crs)), except beside a raster on another
+  body than the Earth. Other readers don't say it yet, such as LAS and LAZ, Zarr, a GeoTIFF's
+  vertical GeoKey, imported QGIS projects and a tool's coordinate system given as WKT.
 - **Coordinate epochs.** In a system that moves with the ground (ITRF, a WGS 84 realisation), the
   date the coordinates are valid at isn't kept, so positions are read as if the system didn't
   change over time. GeoParquet and GeoPackage files that give an epoch say so
