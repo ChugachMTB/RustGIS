@@ -5420,14 +5420,24 @@ impl Map {
     /// map holds one already; not taken while labels are unlocked or paused, or when the copy's
     /// label switches differ. Returns whether it was taken.
     pub fn adopt_label_lock(&mut self, drawn: &Map) -> bool {
-        let wanted = self.label_display.locked && !self.label_display.paused && drawn.label_display == self.label_display;
-        if !wanted || self.label_lock.is_some() || drawn.label_lock.is_none() {
+        if !self.takes_label_lock_from(drawn) {
             return false;
         }
         // Cloned: the copy may be drawn again (a scene the GPU declined is drawn on the CPU).
         self.label_lock.clone_from(&drawn.label_lock);
         self.label_lock_line_anchors.clone_from(&drawn.label_lock_line_anchors);
         true
+    }
+
+    /// Whether [`Map::adopt_label_lock`] would take `drawn`'s lock: labels locked and not paused,
+    /// the same label switches, no lock held here and one in the copy. Cheap, so a caller can ask
+    /// before its own, costlier checks.
+    pub fn takes_label_lock_from(&self, drawn: &Map) -> bool {
+        self.label_display.locked
+            && !self.label_display.paused
+            && drawn.label_display == self.label_display
+            && self.label_lock.is_none()
+            && drawn.label_lock.is_some()
     }
 
     pub fn layer_by_name(&self, name: &str) -> Option<&Layer> {

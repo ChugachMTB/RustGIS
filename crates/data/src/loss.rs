@@ -371,6 +371,12 @@ loss_codes! {
         "Labels were locked while a labelled layer drawn from the rows read for the view was still loading or had failed to read, so features whose rows arrived afterwards have no label while the lock holds.",
         "Turn Lock off and on once the layer has loaded.",
     ),
+    DroppedLockedTileLabel => (
+        "dropped.locked-tile-label",
+        Dropped,
+        "A tile layer's own labels, such as a vector basemap's place and road names, are hidden while labels are locked: a frame drawn with a lock draws none of them.",
+        "Turn Lock off to see them again.",
+    ),
     DroppedHiddenFill => (
         "dropped.hidden-fill",
         Dropped,

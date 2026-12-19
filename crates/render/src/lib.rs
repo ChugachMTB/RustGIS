@@ -3430,6 +3430,14 @@ fn tile_candidate(label: PlacedLabel, priority: f64, i: usize) -> Candidate {
     Candidate { weight: 0, ..(label, priority - 1e13, (u32::MAX, i as u64, 0, 0)).into() }
 }
 
+/// How many of a lock's places are tile layers' labels (#4607). A frame with a lock draws no tile
+/// labels (see `tile_labels` in `render_frame_attempt`): a tile label is keyed by its place in one
+/// frame's list, which another frame doesn't keep. So the tile labels a lock took are hidden while
+/// it holds.
+pub fn locked_tile_labels(lock: &[(rustgis_map::LabelKey, rustgis_map::LockedPlace)]) -> usize {
+    lock.iter().filter(|((layer, feature, ..), _)| *layer == u32::MAX && *feature != GRAPHIC_TEXT_KEY.1).count()
+}
+
 /// The order labels are placed in: the heavier first, then the layer above and the class listed
 /// first, then the higher rank among a class's own labels (#4826), then the higher priority; a
 /// priority of no number last, not first (`total_cmp` puts NaN above everything). Among those still
@@ -17444,6 +17452,20 @@ mod tests {
         let layer = Candidate { weight: 0, ..(at("Layer"), 1e12, (1, 0, 0, 0)).into() };
         let placed = place_labels(vec![tile_candidate(at("Tile"), 9.0, 0), layer], Vec::new(), 200.0, 40.0, false);
         assert_eq!(placed.labels.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Layer"]);
+    }
+
+    /// #4607: the places a lock takes for tile labels are counted as tile labels, a layer's and a
+    /// graphic's text not.
+    #[test]
+    fn a_locks_tile_labels_are_counted() {
+        let at = |text: &str, x: f32| label(text, x, None, 0.0);
+        let layer = Candidate { weight: 0, ..(at("Layer", 60.0), 1e12, (1, 0, 0, 0)).into() };
+        let placed = place_labels(vec![tile_candidate(at("Tile", 300.0), 9.0, 0), layer], Vec::new(), 400.0, 40.0, false);
+        assert_eq!(placed.keys.len(), 2, "both placed");
+        assert_eq!(locked_tile_labels(&placed.keys), 1);
+        let graphic = (GRAPHIC_TEXT_KEY, rustgis_map::LockedPlace::default());
+        assert_eq!(locked_tile_labels(&[graphic]), 0, "a graphic's text");
+        assert_eq!(locked_tile_labels(&[]), 0);
     }
 
     /// A fixed label (a graphic's text), placed with the others in a tilted view, still comes

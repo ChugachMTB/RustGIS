@@ -6288,9 +6288,18 @@ fn awaits_rows(map: &rustgis_engine::map::Map) -> bool {
 /// command ran, so the live lock is still empty and the copy's was the worker's own), the same map
 /// and what is drawn the same (`shown_layers`: rows taken in since aren't in the copy, and would
 /// have no label). Rows still on their way, or to be read again after a failed read, aren't waited
-/// for: features they bring have no label while the lock holds, and a notice says so.
+/// for: features they bring have no label while the lock holds, and a notice says so. Nor is a
+/// frame stopped part-way: a stop while its labels were pushed apart (`repel`) leaves the places
+/// placed one at a time, which a finished frame wouldn't lock. It isn't shown, so the next frame,
+/// drawn for the view on screen, takes the lock. A lock that holds tile layers' labels hides them
+/// while it holds, and a notice says so too.
 fn take_back(app: &mut RustGisApp, key: Key, done: &crate::tilt_settle::Done) {
+    use rustgis_engine::data::loss::{LossCode, Note};
     app.session.map_mut().adopt_caches(&done.map);
+    // The cheap checks first: `shown_layers` hashes every layer.
+    if done.cancelled || !app.session.map().takes_label_lock_from(&done.map) {
+        return;
+    }
     if key.rev != app.session.revision || key.map != app.session.map().instance_id() || key.shown != shown_layers(&app.session) {
         return;
     }
@@ -6303,8 +6312,23 @@ fn take_back(app: &mut RustGisApp, key: Key, done: &crate::tilt_settle::Done) {
             "Labels were locked while these layers were still loading or couldn't be read: {layers}. Features that arrive later have no label; turn Lock off and on once they have loaded.",
             &[("layers", &loading.join(", "))],
         );
-        app.session.say(rustgis_engine::data::loss::Note::loss(rustgis_engine::data::loss::LossCode::DroppedLockedLabel, text));
+        app.session.say(Note::loss(LossCode::DroppedLockedLabel, text));
     }
+    let hidden = done.map.label_lock.as_deref().map_or(0, rustgis_engine::render::locked_tile_labels);
+    if hidden > 0 {
+        let text = crate::i18n::fmt(
+            "Lock hides the labels of these tile layers while it is on ({count} were shown): {layers}. Turn Lock off to see them again.",
+            &[("count", &hidden.to_string()), ("layers", &labelled_tile_layers(&done.map).join(", "))],
+        );
+        app.session.say(Note::loss(LossCode::DroppedLockedTileLabel, text));
+    }
+}
+
+/// The tile layers of `map` that can draw labels of their own and are drawn: vector tiles, map
+/// styles and archives (which may hold vector tiles), not raster tiles or a GeoTIFF.
+fn labelled_tile_layers(map: &rustgis_engine::map::Map) -> Vec<String> {
+    use rustgis_engine::map::TileKind;
+    map.tiles.iter().filter(|t| t.draws() && !matches!(t.kind, TileKind::Raster | TileKind::Cog)).map(|t| t.name.clone()).collect()
 }
 
 /// The labelled layers of `drawn`, drawn at `camera`'s scale from the rows read for the view, whose
@@ -7009,6 +7033,7 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustgis_engine::data::loss::LossCode;
 
     /// Play turns from a keyframe saved without a bearing (#4497) at the camera's bearing as Play
     /// started, step after step, as the export does from the camera's bearing as it starts: the
@@ -9660,6 +9685,7 @@ mod tests {
             let mut h = app_harness(app);
             h.step();
             land(&mut h);
+            let mark = h.state().session.notice_mark();
             h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
             h.step();
             assert_eq!(
@@ -9670,7 +9696,90 @@ mod tests {
             assert!(h.state().session.map().label_lock.is_none(), "not drawn on the live map");
             land(&mut h);
             assert!(h.state().session.map().label_lock.is_some(), "the lock the worker took is in the live map");
+            assert_eq!(said_with(h.state(), mark, LossCode::DroppedLockedTileLabel), Vec::<String>::new(), "raster tiles draw no labels");
         }
+    }
+
+    /// #4607: Lock over a vector tile layer that shows labels: the lock takes them with the layers'
+    /// own, a frame drawn with a lock draws none of them, and a notice names the tile layer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_lock_over_tile_labels_says_it_hides_them() {
+        use rustgis_engine::render::rustgis_tiles::{cache, mvt};
+        let _turn = crate::fetching::turn();
+        // A place's name in the middle of every tile.
+        let place = mvt::Feature {
+            id: Some(1),
+            kind: mvt::GeomKind::Point,
+            geometry: vec![vec![[2048.0, 2048.0]]],
+            props: vec![("name".into(), mvt::Value::String("Tileville".into()))],
+        };
+        let tile =
+            mvt::encode(&mvt::Tile { layers: vec![mvt::Layer { name: "place_labels".into(), extent: 4096, features: vec![place] }] });
+        cache::set_fetcher(move |_, done| done(Ok(tile.clone())));
+        let mut app = RustGisApp::with_sample();
+        // The sample's own labels off: a tile label gives way to every layer's.
+        for layer in &mut app.session.map_mut().layers {
+            layer.labels.enabled = false;
+        }
+        // Web Mercator: the tiles' own plane, where their labels are placed.
+        app.run("map.projection", json!({"type": "mercator"})).expect("mercator");
+        // On the label in tile 1/1/0: lon 90°, lat 66.51° (the middle of a tile at level 1).
+        app.run("map.goToXY", json!({"lon": 90.0, "lat": 66.513_26})).expect("go to the label");
+        app.run("map.addTiles", json!({"url": "https://lock-vector.test/{z}/{x}/{y}.pbf", "kind": "vector", "name": "Places"}))
+            .expect("vector tiles");
+        let mut h = app_harness(app);
+        let tileville = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().map.labels.iter().any(|l| l.text == "Tileville");
+        // test-wait: the tiles are fetched and decoded on threads of their own; bounded.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !(tileville(&h) && !h.state().map.key.is_some_and(|k| k.draft)) && std::time::Instant::now() < end {
+            h.step();
+            land(&mut h);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(tileville(&h), "the tile layer's labels show");
+        let mark = h.state().session.notice_mark();
+        h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
+        h.step();
+        assert_eq!(h.state().map.tilt_settle.key().map(|k| k.rev), Some(h.state().session.revision), "Lock's frame is drawn on the worker");
+        land(&mut h);
+        let lock = h.state().session.map().label_lock.clone().expect("the lock the worker took is in the live map");
+        assert!(rustgis_engine::render::locked_tile_labels(&lock) > 0, "the lock took the tile layer's labels: {lock:?}");
+        let said = said_with(h.state(), mark, LossCode::DroppedLockedTileLabel);
+        assert!(said.len() == 1 && said[0].contains("Places"), "{said:?}");
+        assert_eq!(said_with(h.state(), mark, LossCode::DroppedLockedLabel), Vec::<String>::new(), "nothing was loading");
+        // The next frame, drawn with the lock, draws them no more.
+        h.state_mut().run("map.zoomOut", json!({})).expect("zoom out");
+        h.step();
+        land(&mut h);
+        assert!(!tileville(&h), "the tile labels are hidden while Lock holds");
+    }
+
+    /// #4607: a frame stopped part-way brings no lock. A Cancel while its labels were pushed apart
+    /// (`repel`) still leaves the lock it took, of places placed one at a time, and the frame comes
+    /// back without a picture; the same frame finished brings its lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_frame_stopped_part_way_brings_no_lock() {
+        let mut app = RustGisApp::with_sample();
+        app.run("labels.enable", json!({"layer": "Cities", "on": true})).expect("labels");
+        let mut h = app_harness(app);
+        h.step();
+        land(&mut h);
+        h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
+        h.step();
+        assert_eq!(h.state().map.tilt_settle.key().map(|k| k.rev), Some(h.state().session.revision), "Lock's frame is drawn on the worker");
+        h.state_mut().map.tilt_settle.wait_for_result().expect("Lock's frame");
+        let (key, mut done) = h.state_mut().map.tilt_settle.take().expect("Lock's frame");
+        assert!(done.map.label_lock.is_some(), "the copy took a lock");
+        // As a frame stopped after its lock was taken comes back.
+        done.rendered = None;
+        done.cancelled = true;
+        take_back(h.state_mut(), key, &done);
+        assert!(h.state().session.map().label_lock.is_none(), "a stopped frame's lock was taken");
+        done.cancelled = false;
+        take_back(h.state_mut(), key, &done);
+        assert!(h.state().session.map().label_lock.is_some(), "a finished frame's lock is taken");
     }
 
     /// #4607: Lock turned on in a pitched view drawn without a graphics card takes no lock (a tilted
@@ -9708,8 +9817,12 @@ mod tests {
     /// The texts of the notices since `mark` that say labels were locked without some layers' rows
     /// (`DroppedLockedLabel`).
     fn locked_without(app: &RustGisApp, mark: u64) -> Vec<String> {
-        use rustgis_engine::data::loss::LossCode;
-        app.session.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedLockedLabel)).map(|n| n.text.clone()).collect()
+        said_with(app, mark, LossCode::DroppedLockedLabel)
+    }
+
+    /// The texts of the notices since `mark` with the loss code `code`.
+    fn said_with(app: &RustGisApp, mark: u64, code: LossCode) -> Vec<String> {
+        app.session.notices_since(mark).iter().filter(|n| n.loss() == Some(code)).map(|n| n.text.clone()).collect()
     }
 
     /// Takes in the reads of the map's view that have landed, as a frame does before the worker's copy.

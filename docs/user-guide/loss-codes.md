@@ -550,6 +550,14 @@ Labels were locked while a labelled layer drawn from the rows read for the view 
 
 **What to do:** Turn Lock off and on once the layer has loaded.
 
+### `dropped.locked-tile-label` { #dropped.locked-tile-label }
+
+A tile layer's own labels, such as a vector basemap's place and road names, are hidden while labels are locked: a frame drawn with a lock draws none of them.
+
+**Where you see it:** taking Labeling > Lock while a vector tile layer or map style shows labels, on a map drawn in the background.
+
+**What to do:** Turn Lock off to see them again.
+
 ### `dropped.hidden-fill` { #dropped.hidden-fill }
 
 Fills that No Fill hid on a layer, which Restore Fill would have put back, were dropped: No Fill was turned off by a change that gives the layer new fills or symbols (a new symbology, a style applied, symbology pasted, or the fills edited), so what it hid no longer matches.
