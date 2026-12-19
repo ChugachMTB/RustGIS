@@ -1268,8 +1268,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   name can't follow its line (too bent for its wider letters, or outside its polygon), it is set
   at the class's spacing, as without `stretch`; with none set, spacing is as before
   (`labels.style={"layer": "Serras", "italic": true, "stretch": 0.7}`).
-- **Lock** keeps the labelled features fixed while you pan and zoom (tile layers' own labels, such
-  as a vector basemap's place names, are hidden while it holds); **Pause** stops drawing
+- **Lock** keeps the labelled features fixed while you pan and zoom (on a flat map, tile layers' own
+  labels, such as a vector basemap's place names, are hidden from its next redraw while it holds); **Pause** stops drawing
   labels for faster navigation; **View Unplaced** draws the labels that didn't fit in red. They
   apply to the whole map, so they are on the ribbon (Labeling › Map Labeling), not in the pane.
 - **Convert** (Labeling › Map Labeling, or Layers › right-click › **Convert To Annotation**) turns a

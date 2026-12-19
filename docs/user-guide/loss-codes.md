@@ -552,9 +552,9 @@ Labels were locked while a labelled layer drawn from the rows read for the view 
 
 ### `dropped.locked-tile-label` { #dropped.locked-tile-label }
 
-A tile layer's own labels, such as a vector basemap's place and road names, are hidden while labels are locked: a frame drawn with a lock draws none of them.
+A tile layer's own labels, such as a vector basemap's place and road names, are hidden while labels are locked on a flat map: a frame drawn with a lock draws none of them.
 
-**Where you see it:** taking Labeling > Lock while a vector tile layer or map style shows labels, on a map drawn in the background.
+**Where you see it:** taking Labeling > Lock on a flat map drawn in the background that has a vector tile layer, a map style or a vector tile archive. The labels already on screen go when the map next redraws; a tilted view places every label afresh, so it still shows them.
 
 **What to do:** Turn Lock off to see them again.
 

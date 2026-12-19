@@ -6291,8 +6291,8 @@ fn awaits_rows(map: &rustgis_engine::map::Map) -> bool {
 /// for: features they bring have no label while the lock holds, and a notice says so. Nor is a
 /// frame stopped part-way: a stop while its labels were pushed apart (`repel`) leaves the places
 /// placed one at a time, which a finished frame wouldn't lock. It isn't shown, so the next frame,
-/// drawn for the view on screen, takes the lock. A lock that holds tile layers' labels hides them
-/// while it holds, and a notice says so too.
+/// drawn for the view on screen, takes the lock. A frame drawn with a lock draws no tile layer's
+/// labels, so a notice says so too when the map has tile layers that can draw them.
 fn take_back(app: &mut RustGisApp, key: Key, done: &crate::tilt_settle::Done) {
     use rustgis_engine::data::loss::{LossCode, Note};
     app.session.map_mut().adopt_caches(&done.map);
@@ -6309,26 +6309,41 @@ fn take_back(app: &mut RustGisApp, key: Key, done: &crate::tilt_settle::Done) {
     let loading = labels_still_loading(&done.map, &done.view.camera);
     if !loading.is_empty() {
         let text = crate::i18n::fmt(
-            "Labels were locked while these layers were still loading or couldn't be read: {layers}. Features that arrive later have no label; turn Lock off and on once they have loaded.",
-            &[("layers", &loading.join(", "))],
+            "Labels were locked while these layers were still loading or couldn't be read ({count}): {layers}. Features that arrive later have no label; turn Lock off and on once they have loaded.",
+            &[("count", &loading.len().to_string()), ("layers", &loading.join(", "))],
         );
         app.session.say(Note::loss(LossCode::DroppedLockedLabel, text));
     }
-    let hidden = done.map.label_lock.as_deref().map_or(0, rustgis_engine::render::locked_tile_labels);
-    if hidden > 0 {
-        let text = crate::i18n::fmt(
-            "Lock hides the labels of these tile layers while it is on ({count} were shown): {layers}. Turn Lock off to see them again.",
-            &[("count", &hidden.to_string()), ("layers", &labelled_tile_layers(&done.map).join(", "))],
-        );
+    // Every frame drawn with a lock leaves tile labels out, whether this one placed any or not
+    // (its tiles still on their way, its tile labels crowded out by the layers').
+    let tiled = labelled_tile_layers(&done.map);
+    if !tiled.is_empty() {
+        let (count, names) = (tiled.len().to_string(), tiled.join(", "));
+        let hidden = done.map.label_lock.as_deref().map_or(0, rustgis_engine::render::locked_tile_labels);
+        let text = if hidden > 0 {
+            crate::i18n::fmt(
+                "While Lock is on, a flat map draws no labels from these tile layers ({count}): {layers}. Those on screen now ({hidden}) go when the map next redraws. Turn Lock off to see them again.",
+                &[("count", &count), ("layers", &names), ("hidden", &hidden.to_string())],
+            )
+        } else {
+            crate::i18n::fmt(
+                "While Lock is on, a flat map draws no labels from these tile layers ({count}): {layers}. Turn Lock off to see them again.",
+                &[("count", &count), ("layers", &names)],
+            )
+        };
         app.session.say(Note::loss(LossCode::DroppedLockedTileLabel, text));
     }
 }
 
-/// The tile layers of `map` that can draw labels of their own and are drawn: vector tiles, map
-/// styles and archives (which may hold vector tiles), not raster tiles or a GeoTIFF.
+/// The tile layers of `map` that are drawn and can draw labels of their own: vector tiles, map
+/// styles, and archives holding vector tiles or whose header is still on its way. Not raster tiles,
+/// a GeoTIFF, a raster archive, or an archive that can't be read (it draws nothing).
 fn labelled_tile_layers(map: &rustgis_engine::map::Map) -> Vec<String> {
-    use rustgis_engine::map::TileKind;
-    map.tiles.iter().filter(|t| t.draws() && !matches!(t.kind, TileKind::Raster | TileKind::Cog)).map(|t| t.name.clone()).collect()
+    map.tiles
+        .iter()
+        .filter(|t| t.draws() && matches!(rustgis_engine::render::tile_draws_pictures(t), Ok(Some(false) | None)))
+        .map(|t| t.name.clone())
+        .collect()
 }
 
 /// The labelled layers of `drawn`, drawn at `camera`'s scale from the rows read for the view, whose
@@ -9737,7 +9752,7 @@ mod tests {
             }
             h.step();
             land(&mut h);
-            cache::wait(std::time::Duration::from_secs(5));
+            cache::wait(std::time::Duration::from_secs(5)); // test-wait: the tile fetches under way land (a completion wait, bounded)
         }
         assert!(tileville(&h), "the tile layer's labels show");
         let mark = h.state().session.notice_mark();
@@ -9748,13 +9763,48 @@ mod tests {
         let lock = h.state().session.map().label_lock.clone().expect("the lock the worker took is in the live map");
         assert!(rustgis_engine::render::locked_tile_labels(&lock) > 0, "the lock took the tile layer's labels: {lock:?}");
         let said = said_with(h.state(), mark, LossCode::DroppedLockedTileLabel);
-        assert!(said.len() == 1 && said[0].contains("Places"), "{said:?}");
+        assert!(said.len() == 1 && said[0].contains("Places") && said[0].contains("on screen now"), "{said:?}");
         assert_eq!(said_with(h.state(), mark, LossCode::DroppedLockedLabel), Vec::<String>::new(), "nothing was loading");
         // The next frame, drawn with the lock, draws them no more.
         h.state_mut().run("map.zoomOut", json!({})).expect("zoom out");
         h.step();
         land(&mut h);
         assert!(!tileville(&h), "the tile labels are hidden while Lock holds");
+    }
+
+    /// #4607: Lock taken where a vector tile layer shows no label (open sea, its labels still on their
+    /// way): the lock holds none of its labels, but frames drawn with it draw none of those that come,
+    /// so the notice is given all the same.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_lock_taken_where_tiles_show_no_label_still_says_it_hides_them() {
+        use rustgis_engine::render::rustgis_tiles::{cache, mvt};
+        let _turn = crate::fetching::turn();
+        let empty =
+            mvt::encode(&mvt::Tile { layers: vec![mvt::Layer { name: "place_labels".into(), extent: 4096, features: Vec::new() }] });
+        cache::set_fetcher(move |_, done| done(Ok(empty.clone())));
+        let mut app = RustGisApp::with_sample();
+        app.run("map.projection", json!({"type": "mercator"})).expect("mercator");
+        app.run("map.addTiles", json!({"url": "https://lock-vector-empty.test/{z}/{x}/{y}.pbf", "kind": "vector", "name": "Sea"}))
+            .expect("vector tiles");
+        let mut h = app_harness(app);
+        for _ in 0..50 {
+            h.step();
+            land(&mut h);
+            cache::wait(std::time::Duration::from_secs(5)); // test-wait: the tile fetches under way land (a completion wait, bounded)
+            if cache::in_flight() == 0 && !h.state().map.key.is_some_and(|k| k.draft) {
+                break;
+            }
+        }
+        let mark = h.state().session.notice_mark();
+        h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
+        h.step();
+        assert_eq!(h.state().map.tilt_settle.key().map(|k| k.rev), Some(h.state().session.revision), "Lock's frame is drawn on the worker");
+        land(&mut h);
+        let lock = h.state().session.map().label_lock.clone().expect("the lock the worker took is in the live map");
+        assert_eq!(rustgis_engine::render::locked_tile_labels(&lock), 0, "no tile label was placed");
+        let said = said_with(h.state(), mark, LossCode::DroppedLockedTileLabel);
+        assert!(said.len() == 1 && said[0].contains("Sea") && !said[0].contains("on screen now"), "{said:?}");
     }
 
     /// #4607: a frame stopped part-way brings no lock. A Cancel while its labels were pushed apart
@@ -9830,7 +9880,7 @@ mod tests {
     /// Takes in the reads of the map's view that have landed, as a frame does before the worker's copy.
     fn take_in_reads(app: &mut RustGisApp) {
         let view = View { width: 300.0, height: 200.0, pixels_per_point: 1.0, camera: app.session.map().camera, sky: true };
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30); // test-wait: a bound on the read's completion, not a timer
         while rustgis_engine::render::sync_view(app.session.map_mut(), &view) {
             assert!(std::time::Instant::now() < end, "the read never landed");
             std::thread::yield_now();
