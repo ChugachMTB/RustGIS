@@ -9662,7 +9662,11 @@ mod tests {
             land(&mut h);
             h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
             h.step();
-            assert_eq!(h.state().map.tilt_settle.key().map(|k| k.rev), Some(h.state().session.revision), "Lock's frame is drawn on the worker");
+            assert_eq!(
+                h.state().map.tilt_settle.key().map(|k| k.rev),
+                Some(h.state().session.revision),
+                "Lock's frame is drawn on the worker"
+            );
             assert!(h.state().session.map().label_lock.is_none(), "not drawn on the live map");
             land(&mut h);
             assert!(h.state().session.map().label_lock.is_some(), "the lock the worker took is in the live map");
@@ -9691,7 +9695,11 @@ mod tests {
         camera.pitch = 0.0;
         camera.bearing = 25.0;
         h.step();
-        assert_eq!(h.state().map.tilt_settle.key().map(|k| k.rev), Some(h.state().session.revision), "the turned frame is drawn on the worker");
+        assert_eq!(
+            h.state().map.tilt_settle.key().map(|k| k.rev),
+            Some(h.state().session.revision),
+            "the turned frame is drawn on the worker"
+        );
         h.state_mut().map.tilt_settle.wait_for_result().expect("the turned frame");
         h.step();
         assert!(h.state().session.map().label_lock.is_some(), "the lock the worker took is in the live map");
