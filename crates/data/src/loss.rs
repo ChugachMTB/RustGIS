@@ -374,7 +374,7 @@ loss_codes! {
     DroppedLockedTileLabel => (
         "dropped.locked-tile-label",
         Dropped,
-        "A tile layer's own labels, such as a vector basemap's place and road names, are hidden while labels are locked on a flat map: a frame drawn with a lock draws none of them.",
+        "A tile layer's own labels, such as a vector basemap's place and road names, are hidden while labels are locked on a flat Web Mercator map: a frame drawn with a lock draws none of them. On the globe and in other projections, tile layers draw no labels of their own, so nothing is hidden there.",
         "Turn Lock off to see them again.",
     ),
     DroppedHiddenFill => (
