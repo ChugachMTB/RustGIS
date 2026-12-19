@@ -9443,6 +9443,151 @@ mod tests {
         assert!(!h.state().map.tilt_settle.busy());
     }
 
+    /// A harness over `app` that runs the app's logic and draws its window, as the app does.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn app_harness(app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp> {
+        egui_kittest::Harness::builder().with_size(vec2(900.0, 550.0)).with_step_dt(0.000_05).with_max_steps(10_000).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        )
+    }
+
+    /// Lets the frame the worker draws land: waits for it and steps, while one is being drawn
+    /// (a landing refused or shown can start the next at once), at most five times.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn land(h: &mut egui_kittest::Harness<'_, RustGisApp>) {
+        for _ in 0..5 {
+            if h.state().map.tilt_settle.busy() {
+                h.state_mut().map.tilt_settle.wait_for_result().expect("the worker's frame");
+            }
+            h.step();
+            if !h.state().map.tilt_settle.busy() {
+                return;
+            }
+        }
+    }
+
+    /// #4607: Labeling > Lock on a flat, north-up map without tile layers: its first frame is
+    /// drawn on a worker's copy of the map (#1750), which took the lock and was dropped, so the
+    /// live map never held it and every pan placed the labels again. The landing takes it back,
+    /// at each of the four places a worker's frame lands, and not from a copy drawn before a
+    /// later change.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_lock_taken_on_the_worker_holds_in_the_live_map() {
+        let app = RustGisApp::with_sample();
+        assert!(app.session.map().tiles.is_empty());
+        let mut h = app_harness(app);
+        h.step();
+        h.state().map.key.expect("initial frame");
+        assert!(!h.state().map.tilt_settle.busy());
+        h.state_mut().run("labels.enable", json!({"layer": "Cities", "on": true})).expect("labels");
+        h.step();
+        land(&mut h);
+        assert!(!h.state().map.tilt_settle.busy(), "the labels' frame landed");
+        let lock_of = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().label_lock.clone();
+
+        // Lock's frame is drawn on the worker, and its lock is the live map's once it lands.
+        h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
+        h.step();
+        assert_eq!(h.state().map.tilt_settle.key().map(|k| k.rev), Some(h.state().session.revision), "Lock's frame is drawn on the worker");
+        land(&mut h);
+        let locked = lock_of(&h);
+        assert!(locked.is_some(), "the lock the worker took is in the live map");
+        let placed: Vec<String> = h.state().map.labels.iter().map(|l| l.text.clone()).collect();
+        assert!(!placed.is_empty(), "labels were placed");
+
+        // A later change keeps the lock, and only its labels are drawn.
+        let home = h.state().session.map().camera;
+        h.state_mut().run("map.zoomOut", json!({})).expect("zoom out");
+        h.step();
+        land(&mut h);
+        assert_eq!(lock_of(&h), locked, "the lock holds after a later frame");
+        let now: Vec<String> = h.state().map.labels.iter().map(|l| l.text.clone()).collect();
+        assert!(now.len() <= placed.len() && now.iter().all(|t| placed.contains(t)), "only locked labels are drawn: {now:?}");
+
+        // Lock off empties it at once; on again, at rest.
+        let relock = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
+            h.state_mut().session.map_mut().camera = home;
+            h.state_mut().run("labels.lock", json!({"on": false})).expect("unlock");
+            assert!(h.state().session.map().label_lock.is_none(), "Lock off empties the lock");
+            h.step();
+            land(h);
+            if h.state().map.motion_frame.busy() {
+                h.state_mut().map.motion_frame.wait_for_result().expect("the motion frame");
+            }
+            h.step();
+            land(h);
+            assert!(!h.state().map.motion_frame.busy() && !h.state().map.motion_dropped);
+            h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
+        };
+
+        // A: the settle drained when a gesture starts (the first `adopt` site).
+        relock(&mut h);
+        h.step();
+        assert_eq!(h.state().map.tilt_settle.key().map(|k| k.rev), Some(h.state().session.revision));
+        h.state_mut().map.tilt_settle.wait_for_result().expect("Lock's frame");
+        h.state_mut().map.last_interaction = f64::MAX;
+        h.state_mut().session.map_mut().camera.res *= 2.0;
+        h.step();
+        assert!(!h.state().map.tilt_settle.busy(), "the settle was drained as the gesture started");
+        assert!(lock_of(&h).is_some(), "the lock of the settle drained mid-gesture is the live map's");
+        h.state_mut().map.last_interaction = -10.0;
+
+        // B: a motion frame landing while the map moves.
+        relock(&mut h);
+        h.state_mut().map.last_interaction = f64::MAX;
+        h.state_mut().session.map_mut().camera.res *= 2.0;
+        h.step();
+        assert_eq!(h.state().map.motion_frame.key().map(|k| k.rev), Some(h.state().session.revision), "a motion frame is drawn");
+        h.state_mut().map.motion_frame.wait_for_result().expect("the motion frame");
+        let moving = h.state().map.motion_frame.key();
+        h.step();
+        assert_eq!(h.state().map.key, moving, "the motion frame landed while the map moves");
+        assert!(lock_of(&h).is_some(), "the lock of a motion frame landing mid-motion is the live map's");
+        h.state_mut().map.last_interaction = -10.0;
+
+        // C: a motion frame drained once the map rests, while that pass's settle job draws: that
+        // job, copied without the lock, is the frame shown next, so the lock is its own.
+        relock(&mut h);
+        h.state_mut().map.last_interaction = f64::MAX;
+        h.state_mut().session.map_mut().camera.res *= 2.0;
+        h.step();
+        assert_eq!(h.state().map.motion_frame.key().map(|k| k.rev), Some(h.state().session.revision), "a motion frame is drawn");
+        h.state_mut().map.motion_frame.wait_for_result().expect("the motion frame");
+        h.state_mut().map.last_interaction = -10.0;
+        h.step();
+        assert!(!h.state().map.motion_frame.busy() && h.state().map.tilt_settle.busy(), "drained at rest, the settle drawing");
+        assert!(lock_of(&h).is_none(), "the drained motion frame's lock was taken while a settle job draws");
+        land(&mut h);
+        let lock = lock_of(&h).expect("the settled frame's lock is the live map's");
+        assert!(!h.state().map.labels.is_empty(), "labels are shown");
+        assert_eq!(h.state().map.labels.len(), lock.len(), "the frame shown was drawn with this lock");
+
+        // A frame drawn before a later change brings no lock: the next frame takes it.
+        h.state_mut().session.map_mut().camera = home;
+        h.state_mut().run("labels.lock", json!({"on": false})).expect("unlock");
+        assert!(lock_of(&h).is_none(), "Lock off empties the lock");
+        h.step();
+        land(&mut h);
+        h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
+        h.step();
+        let job = h.state().map.tilt_settle.key().expect("Lock's frame is drawn on the worker");
+        assert_eq!(job.rev, h.state().session.revision);
+        h.state_mut().run("labels.placement", json!({"layer": "Cities", "position": "right"})).expect("placement");
+        h.state_mut().map.tilt_settle.wait_for_result().expect("Lock's frame");
+        h.step();
+        assert_eq!(h.state().map.key, Some(job), "Lock's frame landed and is shown");
+        assert!(lock_of(&h).is_none(), "a frame drawn before a later change brought its lock");
+        assert_eq!(h.state().map.tilt_settle.key().map(|k| k.rev), Some(h.state().session.revision), "the change's frame is drawn");
+        land(&mut h);
+        assert!(lock_of(&h).is_some(), "the change's frame took the lock");
+    }
+
     /// A change to what is drawn (a selection, a definition query, a layer hidden or moved) or to the
     /// view's size is drawn off the UI thread: no frame draws the map meanwhile, the frame on screen
     /// stands in, and the frame that lands is the one the UI thread draws for the change.
