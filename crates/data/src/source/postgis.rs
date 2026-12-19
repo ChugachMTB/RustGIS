@@ -1160,6 +1160,8 @@ pub struct Editable {
     pub versions: Vec<(u64, i64)>,
     /// The rows the condition keeps, of which `features` holds the first.
     pub matched: u64,
+    /// Rows skipped because their key, version or WKB geometry couldn't be read.
+    pub skipped: u64,
     /// Whether this connection's user may insert, update and delete the table's rows.
     pub writable: bool,
     /// Values in date fields that weren't dates RustGIS holds (`infinity`, a year BC or past
@@ -1167,6 +1169,34 @@ pub struct Editable {
     pub unread_dates: Vec<usize>,
     /// Rows whose geometry kept only some of its parts ([`super::part_kept_note`]).
     pub part_kept: usize,
+}
+
+impl Editable {
+    /// Records one decoded row from [`PostgisSource::read_editable`], counting it in `skipped`
+    /// when its key, version or geometry could not be read.
+    fn push_decoded(&mut self, decoded: Option<(Feature, bool)>, version: Option<i64>, unread: &[usize]) {
+        let (Some((f, part)), Some(v)) = (decoded, version) else {
+            self.skipped += 1;
+            return;
+        };
+        super::add_unread_dates(&mut self.unread_dates, unread);
+        self.part_kept += usize::from(part);
+        self.versions.push((f.id, v));
+        self.features.push(f);
+    }
+}
+
+/// Coded loss notice for rows skipped while loading a PostGIS table for editing or discarding
+/// edits; `None` when every row read cleanly.
+pub fn skipped_editable_note(skipped: u64) -> Option<crate::loss::Note> {
+    (skipped > 0).then(|| {
+        let text = if skipped == 1 {
+            "1 row with a missing key, version or unreadable geometry wasn't loaded; saving leaves it as it is".to_string()
+        } else {
+            format!("{skipped} rows with a missing key, version or unreadable geometry weren't loaded; saving leaves them as they are")
+        };
+        crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text)
+    })
 }
 
 /// One geometry column of a table (one family of it, for a column of mixed types), read live.
@@ -1459,6 +1489,7 @@ impl PostgisSource {
             features: Vec::with_capacity(rows.len()),
             versions: Vec::with_capacity(rows.len()),
             matched,
+            skipped: 0,
             writable,
             unread_dates: Vec::new(),
             part_kept: 0,
@@ -1466,13 +1497,9 @@ impl PostgisSource {
         for r in &rows {
             // Dates that aren't ones are counted in the rows kept.
             let mut unread = Vec::new();
-            let (Some((f, part)), Some(v)) = (self.feature(r, &mut unread), r.try_get::<_, Option<i64>>(version).ok().flatten()) else {
-                continue;
-            };
-            super::add_unread_dates(&mut out.unread_dates, &unread);
-            out.part_kept += usize::from(part);
-            out.versions.push((f.id, v));
-            out.features.push(f);
+            let decoded = self.feature(r, &mut unread);
+            let row_version = r.try_get::<_, Option<i64>>(version).ok().flatten();
+            out.push_decoded(decoded, row_version, &unread);
         }
         Ok(out)
     }
@@ -1483,7 +1510,7 @@ impl PostgisSource {
     /// RustGIS holds is null, counted in `unread` ([`Batch::unread_dates`]).
     fn feature(&self, r: &postgres::Row, unread: &mut Vec<usize>) -> Option<(Feature, bool)> {
         let id = r.try_get::<_, Option<i64>>(0).ok().flatten()?;
-        let (geometry, part) = r.try_get::<_, Option<Vec<u8>>>(1).ok().flatten().and_then(|b| wkb::decode_parts(&b))?;
+        let (geometry, part) = wkb::decode_parts(row_wkb(r)?)?;
         let attrs = self
             .info
             .fields
@@ -1643,9 +1670,9 @@ impl PostgisSource {
 
     /// The feature row `r` gives, when it is within `req`: `None` for one outside it, and for one
     /// whose shape can't be read or placed, which is counted in `out.skipped`. Its dates that
-    /// aren't ones are counted in `out` when it is kept, and in `part_kept` whether its shape kept
-    /// only some of its parts.
-    fn kept(&self, r: &postgres::Row, req: &Request, out: &mut Batch, part_kept: &mut usize) -> Option<Feature> {
+    /// aren't ones are counted in `out` when it is kept. Returns whether its shape kept only some
+    /// of its parts.
+    fn kept(&self, r: &postgres::Row, req: &Request, out: &mut Batch) -> Option<(Feature, bool)> {
         let mut unread = Vec::new();
         let Some((mut feature, part)) = self.feature(r, &mut unread) else {
             out.skipped += 1;
@@ -1671,8 +1698,7 @@ impl PostgisSource {
             return None;
         }
         super::add_unread_dates(&mut out.unread_dates, &unread);
-        *part_kept += usize::from(part);
-        Some(feature)
+        Some((feature, part))
     }
 
     /// A longitude/latitude extent in the table's coordinates; a refused box is an error,
@@ -2270,6 +2296,11 @@ impl PostgisSource {
     }
 }
 
+/// The server's bytea storage is already owned by the row.
+fn row_wkb(row: &postgres::Row) -> Option<&[u8]> {
+    row.try_get::<_, Option<&[u8]>>(1).ok().flatten()
+}
+
 impl FeatureSource for PostgisSource {
     fn info(&self) -> &SourceInfo {
         &self.info
@@ -2359,7 +2390,8 @@ impl FeatureSource for PostgisSource {
         out.matched = matched;
         let mut part_kept = 0usize;
         for r in &rows {
-            if let Some(feature) = self.kept(r, req, &mut out, &mut part_kept) {
+            if let Some((feature, part)) = self.kept(r, req, &mut out) {
+                part_kept += usize::from(part);
                 out.features.push(feature);
             }
         }
@@ -2378,8 +2410,34 @@ impl FeatureSource for PostgisSource {
         false
     }
 
+    fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+        let chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
+        self.walk_rows(extent, super::chunk_memory::ReadRows::Chunks(chunks))
+    }
+
+    fn splits_kinds(&self) -> bool {
+        true
+    }
+
+    fn splits_in_one_read(&self) -> bool {
+        true
+    }
+
+    fn visit_every_kind(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        _: &dyn Fn() -> usize,
+        mixed: &std::cell::Cell<usize>,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        Some(self.walk_rows(None, super::chunk_memory::ReadRows::Whole { check_workspace, visit, mixed: Some(mixed) }))
+    }
+}
+
+impl PostgisSource {
     /// Every row a complete read gives (in `extent`, when given), streamed in one statement and so
-    /// one snapshot, a row at a time, and handed on as chunks fill: it holds one row and one chunk.
+    /// one snapshot, a row at a time, and handed to `sink`: in chunks as they fill, holding one row
+    /// and one chunk, or row by row, each type of a collection as a row, for a whole read.
     /// A table without a key is numbered in that statement, as a complete read numbers it. Counts
     /// the rows read.
     ///
@@ -2402,7 +2460,7 @@ impl FeatureSource for PostgisSource {
     /// no deadline): the walk's end waits for the watcher sending on it.
     /// While the visitor works on the last chunk, after the last row, the transaction is idle, so
     /// a server's `idle_in_transaction_session_timeout` shorter than that visit fails the walk.
-    fn visit_chunks(&self, extent: Option<Extent>, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+    fn walk_rows(&self, extent: Option<Extent>, mut sink: super::chunk_memory::ReadRows<'_>) -> Result<Batch> {
         use postgres::fallible_iterator::FallibleIterator;
         use std::sync::atomic::AtomicU64;
         use std::sync::mpsc::RecvTimeoutError;
@@ -2413,7 +2471,6 @@ impl FeatureSource for PostgisSource {
             /// The walk read to its end: stop watching, and answer once no request can be sent.
             Done(std::sync::mpsc::Sender<()>),
         }
-        let mut chunks = super::chunk_memory::Chunker::new(bytes, visit)?;
         let req = Request { extent, limit: usize::MAX, own: None };
         let native = extent.map(|e| self.lonlat_to_native(&e)).transpose()?;
         let (filter, params) = self.condition(native);
@@ -2515,8 +2572,10 @@ impl FeatureSource for PostgisSource {
                     while let Some(r) = rows.next().map_err(pg)? {
                         waiting.store(0, Ordering::Release);
                         out.matched += 1;
-                        if let Some(feature) = self.kept(&r, &req, &mut out, &mut part_kept) {
-                            chunks.push(feature)?;
+                        let body = row_wkb(&r);
+                        let held = super::split::check_server_wkb(&sink, body)?;
+                        if let Some((feature, part)) = self.kept(&r, &req, &mut out) {
+                            part_kept += usize::from(super::split::push(&mut sink, feature, part, body, held)?);
                         }
                         crate::progress::step(1)?;
                         waiting.store(since(), Ordering::Release);
@@ -2542,7 +2601,7 @@ impl FeatureSource for PostgisSource {
                 if unanswered || sends.lock().unwrap_or_else(|e| e.into_inner()).0 {
                     return Err(DataError::Cancelled);
                 }
-                chunks.flush()
+                sink.finish()
             });
             drop(say);
             walked
@@ -2555,7 +2614,7 @@ impl FeatureSource for PostgisSource {
         };
         match walked {
             Ok(()) => {
-                out.notes.extend(super::part_kept_note(part_kept));
+                out.notes.extend(super::split::lost_note(&sink, part_kept));
                 Ok(out)
             }
             Err(_) if idle.load(Ordering::Relaxed) => Err(DataError::Format(format!(
@@ -3529,8 +3588,9 @@ mod tests {
         assert_eq!(stored("flat", 1), "POINT(5 6)");
     }
 
-    /// A collection of a point and a line loads with the parts of its first type: every read says
-    /// so, and a save refuses its edited shape, which would replace the line, but not its attributes.
+    /// A collection of a point and a line loads with the parts of its first type, which every read
+    /// says, but a whole read gives each type a layer. A save refuses its edited shape, which would
+    /// replace the line, but not its attributes.
     #[test]
     #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
     fn postgis_live_collection_parts_are_said_and_never_overwritten() {
@@ -3556,6 +3616,16 @@ mod tests {
         let said = |notes: &crate::loss::Notes| notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedGeometry)).count();
         assert_eq!(said(&src.read(&Request::all()).unwrap().notes), 1);
         assert_eq!(said(&src.visit_chunks(None, 1 << 20, &mut |_| Ok(())).unwrap().notes), 1);
+        // Loaded whole, each type has a layer, the row's id and attributes in both, and none is lost.
+        let (kept, report) = super::super::split::materialize(&src).unwrap();
+        assert_eq!(said(&report.messages), 0);
+        let layers: Vec<_> = std::iter::once(&kept).chain(&report.split).collect();
+        let mut kinds: Vec<_> = layers.iter().map(|ds| format!("{:?}", ds.geometry_type)).collect();
+        kinds.sort();
+        assert_eq!(kinds, ["Point", "Polyline"]);
+        for ds in layers {
+            assert_eq!(ds.features.rows().map(|r| r.id()).collect::<Vec<_>>(), [1]);
+        }
         let edits = || {
             let read = src.read_editable(None, 10).unwrap();
             assert_eq!(read.part_kept, 1);
@@ -3717,5 +3787,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn editable_counts_skipped_rows_and_builds_dropped_feature_notice() {
+        let mut out = Editable::default();
+        let good = Feature::new(1, Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), vec![Value::Text("ok".into())]);
+        out.push_decoded(Some((good.clone(), false)), Some(42), &[]);
+        assert_eq!((out.features.len(), out.versions.len(), out.skipped), (1, 1, 0));
+        assert!(skipped_editable_note(out.skipped).is_none());
+
+        // Undecodable feature (missing key or WKB geometry) increments `skipped`.
+        out.push_decoded(None, Some(43), &[1]);
+        assert_eq!((out.features.len(), out.versions.len(), out.skipped), (1, 1, 1));
+        assert!(out.unread_dates.is_empty(), "unread dates on skipped rows are not counted");
+        let one = skipped_editable_note(out.skipped).unwrap();
+        assert_eq!(one.loss, Some(crate::loss::LossCode::DroppedFeature));
+        assert!(one.text.contains("1 row") && one.text.contains("wasn't loaded"), "{}", one.text);
+
+        // Missing xmin version also increments `skipped`.
+        out.push_decoded(Some((good, true)), None, &[1]);
+        assert_eq!((out.features.len(), out.versions.len(), out.skipped, out.part_kept), (1, 1, 2, 0));
+        let two = skipped_editable_note(out.skipped).unwrap();
+        assert_eq!(two.loss, Some(crate::loss::LossCode::DroppedFeature));
+        assert!(two.text.contains("2 rows") && two.text.contains("weren't loaded"), "{}", two.text);
     }
 }
