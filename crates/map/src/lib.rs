@@ -5673,6 +5673,12 @@ impl Map {
         let ground_of = |c: &Camera| (old.inverse(c.center).unwrap_or(Coord::new(0.0, 0.0)), c.res * per_unit(was, &old, c.center));
         let camera = ground_of(&self.camera);
         let marks: Vec<_> = self.bookmarks.iter().map(|b| ground_of(&b.camera)).collect();
+        // A label lock taken in another projection is let go (#4607): the next frame takes one
+        // afresh, and says what it hides (only a flat Web Mercator map draws tile layers' labels).
+        if self.projection != p {
+            self.label_lock = None;
+            self.label_lock_line_anchors.clear();
+        }
         self.projection = p;
         let flat = self.flat().unnoted();
         let is = self.projection == Projection::Engineering;

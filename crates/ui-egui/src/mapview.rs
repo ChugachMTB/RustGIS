@@ -9861,6 +9861,47 @@ mod tests {
         }
     }
 
+    /// #4607: a lock taken on the globe, where tile layers draw no labels of their own, is let go
+    /// when the map turns flat Web Mercator (by its projection or Planar Navigation): the next
+    /// frame takes one afresh and says it hides the tile layer's labels.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_lock_taken_on_the_globe_is_let_go_on_a_switch_to_a_flat_map() {
+        use rustgis_engine::render::rustgis_tiles::{cache, mvt};
+        let _turn = crate::fetching::turn();
+        let empty =
+            mvt::encode(&mvt::Tile { layers: vec![mvt::Layer { name: "place_labels".into(), extent: 4096, features: Vec::new() }] });
+        cache::set_fetcher(move |_, done| done(Ok(empty.clone())));
+        for (id, params) in [("map.projection", json!({"type": "mercator"})), ("map.navigation", json!({"mode": "planar"}))] {
+            let mut app = RustGisApp::with_sample();
+            app.run("labels.enable", json!({"layer": "Cities", "on": true})).expect("labels");
+            app.run("map.projection", json!({"type": "globe"})).expect("globe");
+            app.run("map.addTiles", json!({"url": "https://lock-vector-switch.test/{z}/{x}/{y}.pbf", "kind": "vector", "name": "Sea"}))
+                .expect("vector tiles");
+            let mut h = app_harness(app);
+            h.step();
+            land(&mut h);
+            h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
+            h.step();
+            land(&mut h);
+            assert!(h.state().session.map().label_lock.is_some(), "the globe's lock is in the live map ({id})");
+            let mark = h.state().session.notice_mark();
+            h.state_mut().run(id, params).expect("to a flat map");
+            assert!(!h.state().session.map().projection.is_globe(), "{id} turned the map flat");
+            assert!(h.state().session.map().label_lock.is_none(), "the globe's lock is let go ({id})");
+            h.step();
+            assert_eq!(
+                h.state().map.tilt_settle.key().map(|k| k.rev),
+                Some(h.state().session.revision),
+                "the flat map's frame is drawn on the worker ({id})"
+            );
+            land(&mut h);
+            assert!(h.state().session.map().label_lock.is_some(), "the flat map's lock is in the live map ({id})");
+            let said = said_with(h.state(), mark, LossCode::DroppedLockedTileLabel);
+            assert!(said.len() == 1 && said[0].contains("Sea") && said[0].contains("flat Web Mercator"), "{id}: {said:?}");
+        }
+    }
+
     /// #4607: a frame stopped part-way brings no lock. A Cancel while its labels were pushed apart
     /// (`repel`) still leaves the lock it took, of places placed one at a time, and the frame comes
     /// back without a picture; the same frame finished brings its lock.
