@@ -209,6 +209,26 @@ pub fn draws_pictures(t: &TileLayer) -> Result<Option<bool>, String> {
     }
 }
 
+/// Whether a tile layer can draw labels of its own (#4607): vector tiles, an archive holding vector
+/// tiles or whose header is still on its way, and a style with a shown symbol layer, or still
+/// loading. Not raster tiles, a GeoTIFF, a raster archive, a style of pictures alone (a satellite
+/// basemap's), or one that can't be read (it draws nothing). A style is asked for, which starts
+/// loading it.
+pub fn draws_labels(t: &TileLayer) -> bool {
+    match t.kind {
+        TileKind::Raster | TileKind::Cog => false,
+        TileKind::Vector => true,
+        TileKind::Style => match rustgis_tiles::source::resolve(&spec(t)) {
+            rustgis_tiles::source::Resolve::Ready(r) => {
+                r.style.layers.iter().any(|l| l.visible && l.kind == rustgis_tiles::style::LayerKind::Symbol)
+            }
+            rustgis_tiles::source::Resolve::Pending => true,
+            rustgis_tiles::source::Resolve::Failed(_) => false,
+        },
+        TileKind::PmTiles | TileKind::MbTiles => matches!(draws_pictures(t), Ok(Some(false) | None)),
+    }
+}
+
 /// Where a MapLibre style layer's root properties place the map; `Ok(None)` while the style is
 /// still loading (asking starts loading it). Other tile layers have no view of their own.
 pub fn style_view(t: &TileLayer) -> Result<Option<rustgis_tiles::style::StyleView>, String> {
@@ -2297,5 +2317,56 @@ pub(crate) mod tests {
             Some("every tile in view failed: http status: 400 (1 tile)"),
             "margin-only Ready tile must not hide all-failed on-screen tiles"
         );
+    }
+
+    /// #4607: a style draws labels of its own only when it has a shown symbol layer: one of
+    /// pictures alone (a satellite basemap's) draws none, nor does one that can't be read. Vector
+    /// tiles do, raster tiles don't.
+    #[test]
+    fn a_style_of_pictures_alone_draws_no_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let style = |name: &str, layers: serde_json::Value| {
+            let path = dir.path().join(name);
+            let doc = serde_json::json!({
+                "version": 8,
+                "sources": {
+                    "photo": {"type": "raster", "tiles": ["https://photo.test/{z}/{x}/{y}.jpg"], "tileSize": 256},
+                    "streets": {"type": "vector", "tiles": ["https://streets.test/{z}/{x}/{y}.pbf"]}
+                },
+                "layers": layers,
+            });
+            std::fs::write(&path, doc.to_string()).unwrap();
+            TileLayer::new(name, TileKind::Style, path.to_string_lossy())
+        };
+        let resolved = |t: &TileLayer| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30); // test-wait: a bound on the style file's read, not a timer
+            while matches!(super::style_view(t), Ok(None)) {
+                assert!(std::time::Instant::now() < end, "the style was never read");
+                std::thread::yield_now();
+            }
+            super::draws_labels(t)
+        };
+        let photo = style("photo.json", serde_json::json!([{"id": "photo", "type": "raster", "source": "photo"}]));
+        assert!(!resolved(&photo), "a style of pictures alone");
+        let names = style(
+            "names.json",
+            serde_json::json!([
+                {"id": "photo", "type": "raster", "source": "photo"},
+                {"id": "names", "type": "symbol", "source": "streets", "source-layer": "place", "layout": {"text-field": "{name}"}}
+            ]),
+        );
+        assert!(resolved(&names), "a style with a symbol layer");
+        let hidden = style(
+            "hidden.json",
+            serde_json::json!([
+                {"id": "names", "type": "symbol", "source": "streets", "source-layer": "place", "layout": {"text-field": "{name}", "visibility": "none"}}
+            ]),
+        );
+        assert!(!resolved(&hidden), "a style whose symbol layer is hidden");
+        let broken = dir.path().join("broken.json");
+        std::fs::write(&broken, "not a style").unwrap();
+        assert!(!resolved(&TileLayer::new("Broken", TileKind::Style, broken.to_string_lossy())), "a style that can't be read");
+        assert!(super::draws_labels(&TileLayer::new("Places", TileKind::Vector, "https://tiles.test/{z}/{x}/{y}.pbf")));
+        assert!(!super::draws_labels(&TileLayer::new("Photo", TileKind::Raster, "https://tiles.test/{z}/{x}/{y}.png")));
     }
 }
