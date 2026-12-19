@@ -691,6 +691,14 @@ pub static TOOLS: &[ToolSpec] = &[
                 default: "25",
                 help: "How far a vertex may move, on the ground, or flat for a layer in a projected system.",
             },
+            P {
+                name: "preserveTopology",
+                label: "Preserve Topology",
+                kind: K::Bool,
+                required: false,
+                default: "false",
+                help: "Polygons: put back a vertex where a simplified edge would cross another ring of the feature or of a neighbouring feature, or come to cover one of their vertices, and keep a vertex at the same place as one of another ring.",
+            },
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
         ],
         run: simplify,
@@ -1266,7 +1274,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Number,
                 required: false,
                 default: "",
-                help: "Micro-scale variance/measurement error at zero distance (default 0).",
+                help: "Micro-scale variance/measurement error at zero distance: held as given, else fitted (0 with Fit Variogram off).",
             },
             P {
                 name: "sill",
@@ -1274,7 +1282,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Number,
                 required: false,
                 default: "",
-                help: "Total asymptotic variance (defaults to sample variance).",
+                help: "Total asymptotic variance: held as given, else fitted (the sample variance with Fit Variogram off).",
             },
             P {
                 name: "range",
@@ -1282,7 +1290,39 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Number,
                 required: false,
                 default: "",
-                help: "Spatial correlation distance in the units of the system the raster is made in (see Coordinate System; defaults to 1/3 extent diagonal).",
+                help: "Spatial correlation distance in the units of the system the raster is made in (see Coordinate System): held as given, else fitted (a third of the extent's diagonal with Fit Variogram off).",
+            },
+            P {
+                name: "fit",
+                label: "Fit Variogram",
+                kind: K::Bool,
+                required: false,
+                default: "true",
+                help: "Fit the nugget, sill and range left empty to the points' empirical semivariogram, by weighted least squares with Cressie's weights. Off: nugget 0, the sample variance and a third of the extent's diagonal.",
+            },
+            P {
+                name: "lagSize",
+                label: "Lag Size",
+                kind: K::Number,
+                required: false,
+                default: "",
+                help: "Width of each lag of the empirical semivariogram, in the range's units (default: the mean distance to the nearest point were the points spread evenly, at most what has 12 lags reach half the extent's diagonal).",
+            },
+            P {
+                name: "lags",
+                label: "Number of Lags",
+                kind: K::Number,
+                required: false,
+                default: "12",
+                help: "Whole number of lags of the empirical semivariogram, 3 to 100.",
+            },
+            P {
+                name: "crossValidation",
+                label: "Cross-Validation",
+                kind: K::Bool,
+                required: false,
+                default: "false",
+                help: "Predict each point from the others with the same model and neighbours (leave-one-out): adds the table <output>_cv, a row for each point as kriging takes it (points at one place as one) with its x and y in the raster's system, and says the mean error, RMS, mean and RMS standardized error and average standard error.",
             },
             P {
                 name: "extent",
@@ -6724,7 +6764,7 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
             Ok(largest_geometry_bytes(ds, &input_rows)?.saturating_mul(8))
         }
     })?;
-    let simplified = crate::parallel::try_map_on(
+    let mut simplified = crate::parallel::try_map_on(
         &input_rows,
         threads,
         || (),
@@ -6737,6 +6777,8 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
             Ok::<_, String>(made)
         },
     )?;
+    let preserve = p.get("preserveTopology").and_then(Json::as_bool).unwrap_or(false);
+    let apart = if preserve { keep_features_apart(ds, &input_rows, &mut simplified)? } else { Apart::default() };
     for (r, made) in input_rows.into_iter().zip(simplified) {
         let Some(f) = ds.features.row(r) else { continue };
         // A feature without geometry has nothing to simplify: left out, and counted.
@@ -6765,6 +6807,21 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
             messages.push(note.text);
         }
     }
+    if apart.put_back > 0 {
+        messages.push(format!(
+            "Simplify: {} vertex(es) kept where an edge would cross or cover another ring, or at a place two rings share ({} feature(s))",
+            apart.put_back, apart.features
+        ));
+    }
+    if apart.unmatched > 0 {
+        messages.push(format!(
+            "Simplify: {} polygon feature(s) left as they were: Preserve Topology couldn't match their simplified rings to their own vertices",
+            apart.unmatched
+        ));
+    }
+    if preserve && ds.geometry_type != GeometryType::Polygon {
+        messages.push("Simplify: Preserve Topology applies to polygons; this layer's features are simplified as without it".to_string());
+    }
     if without > 0 {
         losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedFeature,
@@ -6772,6 +6829,194 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
         });
     }
     Ok(ToolResult { losses, output: Output::Layer(out), messages })
+}
+
+/// What Preserve Topology did ([`keep_features_apart`]).
+#[derive(Default)]
+struct Apart {
+    /// Vertices put back, shared ones included.
+    put_back: usize,
+    /// Features that got some back.
+    features: usize,
+    /// Features left as they were: their simplified rings not matched to their own vertices.
+    unmatched: usize,
+}
+
+/// The work units (vertices and boxes looked at) Preserve Topology takes in a run that can't be
+/// stopped ([`crate::control::uncapped`]): a second or two.
+const APART_WORK: usize = 1 << 28;
+
+/// Simplify's Preserve Topology (#4522): each polygon feature's vertices are kept where they are at
+/// the same place as another ring's, and put back where a simplified edge would cross another of
+/// its rings or of a feature whose box touches its own, or sweep over one of their vertices
+/// ([`crate::apart`]). Run after Douglas–Peucker on the calling thread, feature by feature until
+/// none changes: a vertex put back in one can call for one in a neighbour. Each polygon feature's
+/// output is then its own input vertices that are kept, so a border two features share has the
+/// same coordinates on both. Holds each polygon feature's vertices in the analysis plane (about 25
+/// bytes a vertex), one entry per distinct place while shared ones are found (about 40 bytes), and
+/// two indices (16 bytes) for each two features whose boxes touch. A run that can't be stopped is
+/// refused past [`APART_WORK`].
+fn keep_features_apart(ds: &Dataset, rows: &[usize], made: &mut [Option<(usize, (Geometry, SimplifyNotes))>]) -> Result<Apart, String> {
+    use crate::apart::{Budget, Halt, Shape, keep_apart, keep_shared, touch};
+    let cap = crate::parallel::work_cap(APART_WORK, 1);
+    let mut budget = Budget::new(cap);
+    let halted = |h: Halt| -> String {
+        match h {
+            Halt::Work => format!(
+                "Simplify: keeping parts and features apart is more work than a run that can't be cancelled takes ({cap} steps); turn Preserve Topology off, or simplify fewer features at a time{}",
+                crate::parallel::UNCAPPED_HINT
+            ),
+            Halt::Cancelled => crate::control::Cancelled.into(),
+            Halt::Memory => {
+                "Simplify: not enough memory to keep parts and features apart; turn Preserve Topology off, or simplify fewer features at a time"
+                    .to_string()
+            }
+        }
+    };
+    let mut apart = Apart::default();
+    let mut shapes: Vec<Option<Shape>> = Vec::new();
+    shapes.try_reserve_exact(rows.len()).map_err(|_| halted(Halt::Memory))?;
+    let mut unmatched = vec![false; rows.len()];
+    for (n, (&r, m)) in rows.iter().zip(made.iter()).enumerate() {
+        if n % 1024 == 0 {
+            crate::control::check()?;
+        }
+        let shape = match (ds.features.geometry(r), m) {
+            (Some(g @ Geometry::Polygon(_)), Some((_, (s @ Geometry::Polygon(_), said)))) => {
+                let Some(before) = to_multipolygon(g) else {
+                    shapes.push(None);
+                    continue;
+                };
+                // Left exactly as it was (a coordinate the plane can't hold): all its vertices kept.
+                let matched = if said.broken > 0 {
+                    Some(Shape::whole(&before).map_err(halted)?)
+                } else {
+                    match to_multipolygon(s) {
+                        Some(a) => Shape::new(&before, &a).map_err(halted)?,
+                        None => None,
+                    }
+                };
+                // Not matched to its own vertices: left as it was, and in the way of its neighbours.
+                unmatched[n] = matched.is_none();
+                let shape = match matched {
+                    Some(shape) => shape,
+                    None => Shape::whole(&before).map_err(halted)?,
+                };
+                budget.spend(shape.vertices()).map_err(halted)?;
+                Some(shape)
+            }
+            _ => None,
+        };
+        shapes.push(shape);
+    }
+    // The features whose boxes touch, found along x.
+    let mut order: Vec<usize> = (0..shapes.len()).filter(|&i| shapes[i].is_some()).collect();
+    let bbox = |i: usize| shapes[i].as_ref().map_or([0.0; 4], |s| s.bbox);
+    order.sort_unstable_by(|&a, &b| bbox(a)[0].total_cmp(&bbox(b)[0]));
+    let mut near: Vec<Vec<usize>> = vec![Vec::new(); shapes.len()];
+    for (x, &i) in order.iter().enumerate() {
+        for &j in &order[x + 1..] {
+            budget.spend(1).map_err(halted)?;
+            if bbox(j)[0] > bbox(i)[2] {
+                break;
+            }
+            if touch(bbox(i), bbox(j)) {
+                for (a, b) in [(i, j), (j, i)] {
+                    near[a].try_reserve(1).map_err(|_| halted(Halt::Memory))?;
+                    near[a].push(b);
+                }
+            }
+        }
+    }
+    let mut added = keep_shared(&mut shapes, &mut budget).map_err(halted)?;
+    // Each feature is looked at again only once a neighbour got a vertex back.
+    let mut dirty = vec![true; shapes.len()];
+    // Its progress: the features looked at in the first pass, which looks at them all.
+    crate::control::begin(shapes.len());
+    let mut first = true;
+    loop {
+        let mut changed = false;
+        for i in 0..shapes.len() {
+            if first {
+                crate::control::reached(i);
+            }
+            if !std::mem::replace(&mut dirty[i], false) {
+                continue;
+            }
+            let Some(mut shape) = shapes[i].take() else { continue };
+            let others: Vec<&Shape> = near[i].iter().filter_map(|&j| shapes[j].as_ref()).collect();
+            let put = keep_apart(&mut shape, &others, &mut budget);
+            shapes[i] = Some(shape);
+            let put = put.map_err(halted)?;
+            if put > 0 {
+                added[i] += put;
+                changed = true;
+                near[i].iter().for_each(|&j| dirty[j] = true);
+            }
+        }
+        if first {
+            crate::control::finish();
+            first = false;
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (n, (&r, m)) in rows.iter().zip(made.iter_mut()).enumerate() {
+        if n % 1024 == 0 {
+            crate::control::check()?;
+        }
+        let (Some(g), Some((_, (geometry, said)))) = (ds.features.geometry(r), m.as_mut()) else { continue };
+        let Some(shape) = shapes[n].as_ref() else { continue };
+        // A latitude past a pole was taken as the pole: the vertices kept as simplified, through the
+        // plane, not the input's own.
+        let kept = if unmatched[n] {
+            None
+        } else if said.past_pole > 0 {
+            if added[n] == 0 {
+                continue;
+            }
+            from_multipolygon(&shape.kept_plane())
+        } else {
+            kept_vertices(g, shape)
+        };
+        let Some(kept) = kept else {
+            apart.unmatched += 1;
+            *geometry = g.clone();
+            said.recount_invalid(g, geometry);
+            continue;
+        };
+        *geometry = kept;
+        if added[n] > 0 {
+            apart.put_back += added[n];
+            apart.features += 1;
+            said.recount_invalid(g, geometry);
+        }
+    }
+    Ok(apart)
+}
+
+/// `g`'s own vertices that `shape` keeps ([`crate::apart::Shape::masks`]); `None` when its rings
+/// aren't `shape`'s.
+fn kept_vertices(g: &Geometry, shape: &crate::apart::Shape) -> Option<Geometry> {
+    let Geometry::Polygon(parts) = g else { return None };
+    let mut masks = shape.masks();
+    let mut out = Vec::with_capacity(parts.len());
+    // A part with no ring isn't in the plane's polygon ([`to_multipolygon`]).
+    for part in parts.iter().filter(|p| !p.is_empty()) {
+        let mut rings = Vec::with_capacity(part.len());
+        for ring in part {
+            let mask = masks.next()?;
+            // A ring left open (or opening on a missing coordinate) is closed in the plane: its
+            // closing vertex is the plane's own.
+            if mask.len() != ring.len() && mask.len() != ring.len() + 1 {
+                return None;
+            }
+            rings.push(ring.iter().zip(mask).filter(|(_, k)| **k).map(|(c, _)| *c).collect());
+        }
+        out.push(rings);
+    }
+    masks.next().is_none().then_some(Geometry::Polygon(out))
 }
 
 /// A Select by Location selector: its shape and extent in the analysis plane, and the poles it
@@ -7350,26 +7595,141 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         "" => crate::kriging::VariogramModel::Spherical,
         m => m.parse::<crate::kriging::VariogramModel>().map_err(|_| format!("unknown variogram model '{m}'"))?,
     };
-    let mut params = crate::kriging::auto_variogram(&pts, &extent, model);
+    // What the user gave is held; the rest is fitted to the points (#4523), or with `fit` off taken
+    // by the fixed rules it always was.
+    let mut held = crate::kriging::Held::default();
     match num(p, "nugget") {
-        Some(v) if v >= 0.0 => params.nugget = v,
+        Some(v) if v >= 0.0 => held.nugget = Some(v),
         Some(_) => return Err("nugget must be a non-negative number".into()),
         None if given("nugget") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("nugget must be a number")),
         None => {}
     }
     match num(p, "sill") {
-        Some(v) if v > 0.0 => params.sill = v,
+        Some(v) if v > 0.0 => held.sill = Some(v),
         Some(_) => return Err("sill must be a positive number".into()),
         None if given("sill") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("sill must be a number")),
         None => {}
     }
     match num(p, "range") {
-        Some(v) if v > 0.0 => params.range = v,
+        Some(v) if v > 0.0 => held.range = Some(v),
         Some(_) => return Err("range must be a positive number".into()),
         None if given("range") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("range must be a number")),
         None => {}
     }
+    // A sill below the nugget would leave no spatial part at all: each cell the mean of its points.
+    if let (Some(nugget), Some(sill)) = (held.nugget, held.sill)
+        && sill < nugget
+    {
+        return Err(rustgis_data::error::ErrorCode::InvalidParameter
+            .message(format!("the sill ({sill}) is the total variance, so it must be at least the nugget ({nugget})")));
+    }
+    let max_lags = crate::kriging::MAX_LAGS;
+    let lags = if given("lags") {
+        let asked = p.get("lags").and_then(whole_u64).filter(|n| (3..=max_lags as u64).contains(n)).ok_or_else(|| {
+            rustgis_data::error::ErrorCode::InvalidParameter.message(format!("lags must be a whole number from 3 to {max_lags}"))
+        })?;
+        asked as usize
+    } else {
+        crate::kriging::DEFAULT_LAGS
+    };
+    let lag_size = match num(p, "lagSize") {
+        Some(v) if v > 0.0 => Some(v),
+        _ if given("lagSize") => {
+            return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("the lag size must be a number more than zero"));
+        }
+        _ => None,
+    };
+    let geographic = crs.is_geographic();
+    let unit = if geographic {
+        "°"
+    } else if (crs.metres_per_unit() - 1.0).abs() < 1e-12 {
+        " m"
+    } else {
+        " map units"
+    };
+    let rule = crate::kriging::auto_variogram(&pts, &extent, model);
+    let by_rule = crate::kriging::VariogramParams {
+        model,
+        nugget: held.nugget.unwrap_or(rule.nugget),
+        sill: held.sill.unwrap_or(rule.sill),
+        range: held.range.unwrap_or(rule.range),
+    };
+    let as_given: Vec<&str> = [("nugget", held.nugget), ("sill", held.sill), ("range", held.range)]
+        .into_iter()
+        .filter(|(_, v)| v.is_some())
+        .map(|(k, _)| k)
+        .collect();
+    let fit_on = p.get("fit").and_then(Json::as_bool).unwrap_or(true);
+    // The lags shape only a fitted variogram: given with none fitted, they are said to be ignored
+    // (the number of lags is always there, its default filled in: said when it isn't the default).
+    let lags_given: Vec<&str> = [("lagSize", given("lagSize")), ("lags", lags != crate::kriging::DEFAULT_LAGS)]
+        .into_iter()
+        .filter(|(_, g)| *g)
+        .map(|(k, _)| k)
+        .collect();
+    let lags_note = (!lags_given.is_empty() && (as_given.len() == 3 || !fit_on)).then(|| {
+        let reason = if as_given.len() == 3 { "the nugget, sill and range are all given" } else { "fit is off" };
+        format!("Ordinary Kriging: {} ignored: the lags shape only a fitted variogram, and {reason}", lags_given.join(" and "))
+    });
+    let (params, how) = if as_given.len() == 3 {
+        (by_rule, "as given".to_string())
+    } else if !fit_on {
+        (by_rule, "by the fixed rules: fit is off".to_string())
+    } else {
+        let kx = if geographic { extent.center().y.to_radians().cos().abs().max(1e-6) } else { 1.0 };
+        let lag = lag_size.unwrap_or_else(|| crate::kriging::default_lag_size(&extent, pts.len(), kx, lags));
+        let found = crate::kriging::empirical_semivariogram(&pts, lag, lags, geographic)?;
+        let most = 3.0 * lag * lags as f64;
+        match crate::kriging::fit_variogram(&found.lags, model, held, most) {
+            Some(fitted) => {
+                let sample = if found.every > 1 {
+                    format!(
+                        ", from 1 point in {} ({} of {})",
+                        found.every,
+                        figure(pts.len().div_ceil(found.every) as f64),
+                        figure(pts.len() as f64)
+                    )
+                } else {
+                    String::new()
+                };
+                // A range at the longest searched is no sill reached: the values keep growing apart.
+                let limit = if held.range.is_none() && fitted.range >= 0.999 * most {
+                    "; the range is the longest searched, three times the lags' reach: the values may hold a trend kriging doesn't model"
+                } else {
+                    ""
+                };
+                (fitted, format!("fitted to {} lags of {}{unit}{sample}{limit}", found.lags.len(), figure(lag)))
+            }
+            None => (
+                by_rule,
+                "by the fixed rules: too few lags hold point pairs, the values don't vary, or no model fits the values given".to_string(),
+            ),
+        }
+    };
+    // The fixed rules' sill (the values' variance) under a nugget given above it: every lag would
+    // be the nugget, a flat surface. Refused, as a sill given below the nugget given is.
+    if params.sill < params.nugget {
+        return Err(rustgis_data::error::ErrorCode::InvalidParameter.message(format!(
+            "the nugget given ({}) is above the sill the fixed rules take, the values' variance ({}): every lag would be the nugget, a flat surface; give a sill at least the nugget, or a smaller nugget",
+            figure(params.nugget),
+            figure(params.sill)
+        )));
+    }
+    let how = if as_given.is_empty() || as_given.len() == 3 { how } else { format!("{how}; {} as given", as_given.join(" and ")) };
+    let model_message = format!(
+        "Ordinary Kriging: {}, nugget {}, sill {}, range {}{unit} ({how})",
+        model.as_str(),
+        figure(params.nugget),
+        figure(params.sill),
+        figure(params.range)
+    );
 
+    // A cross-validation with too much work is refused before the rasters are made; one whose rows
+    // don't fit the scratch allowed, when it starts (`kriging::cross_validate`).
+    let validate = p.get("crossValidation").and_then(Json::as_bool).unwrap_or(false);
+    if validate {
+        crate::kriging::cross_validation_fits(pts.len(), neighbours)?;
+    }
     let name = out_name(p, format!("{}_{field}_kriging", ds.name));
     let r = crate::kriging::kriging(&pts, &extent, cell, &params, neighbours, &name, crs)
         .map_err(|e| with_note(with_note(e, beyond_note.as_deref()), crs_note.as_ref().map(Note::as_str)))?;
@@ -7377,6 +7737,54 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
     let var_bytes = rustgis_data::raster::geotiff::write(&r, 1).map_err(|e| e.to_string())?;
     let var_name = format!("{name}_variance");
     let msg = format!("Ordinary Kriging ({}): {} × {} cells from {} points", model.as_str(), r.width, r.height, pts.len());
+    let mut layers = vec![
+        OutputLayer::Raster { file_name: format!("{name}.tif"), name: name.clone(), bytes: pred_bytes },
+        OutputLayer::Raster { file_name: format!("{var_name}.tif"), name: var_name, bytes: var_bytes },
+    ];
+    // Each point predicted from the others (#4523): a row each, and ArcGIS's summary.
+    let cross = if validate {
+        let rows = crate::kriging::cross_validate(&pts, &params, neighbours, geographic)?;
+        let summary = crate::kriging::summarize(&rows);
+        // With no point predicted with a variance, there is no standardized error to give.
+        let standardized = |v: f64| if summary.standardized == 0 { "n/a".to_string() } else { figure(v) };
+        let fields = ["point", "x", "y", "measured", "predicted", "error", "standard_error", "standardized_error"]
+            .map(|f| Field::new(f, if f == "point" { FieldType::Integer } else { FieldType::Double }))
+            .to_vec();
+        let mut table = Dataset::new(format!("{name}_cv"), GeometryType::None, fields);
+        for (i, v) in rows.iter().enumerate() {
+            let error = v.predicted - v.measured;
+            let standard_error = v.variance.max(0.0).sqrt();
+            table.push(
+                None,
+                vec![
+                    Value::Int(i64::try_from(i + 1).unwrap_or(i64::MAX)),
+                    Value::Float(v.at.x),
+                    Value::Float(v.at.y),
+                    Value::Float(v.measured),
+                    Value::Float(v.predicted),
+                    Value::Float(error),
+                    Value::Float(standard_error),
+                    if v.variance > 0.0 { Value::Float(error / standard_error) } else { Value::Null },
+                ],
+            );
+        }
+        layers.push(OutputLayer::Table(table));
+        let unstandardized = match rows.len() - summary.standardized {
+            0 => String::new(),
+            n => format!(" ({n} point(s) predicted with no variance left out of the standardized errors)"),
+        };
+        Some(format!(
+            "Ordinary Kriging cross-validation, {} points: mean error {}, RMS {}, mean standardized {}, RMS standardized {}, average standard error {}{unstandardized}",
+            rows.len(),
+            figure(summary.mean),
+            figure(summary.rms),
+            standardized(summary.mean_standardized),
+            standardized(summary.rms_standardized),
+            figure(summary.average_standard_error)
+        ))
+    } else {
+        None
+    };
     Ok(ToolResult {
         losses: left_out
             .losses("Ordinary Kriging", total, field, "a coordinate (or, for a line or polygon, its centre) is not a finite number")
@@ -7386,12 +7794,43 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
             .chain(raster_losses(&r))
             .chain(cut_loss(extent_note))
             .collect(),
-        output: Output::Layers(vec![
-            OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes: pred_bytes },
-            OutputLayer::Raster { file_name: format!("{var_name}.tif"), name: var_name, bytes: var_bytes },
-        ]),
-        messages: std::iter::once(msg).chain(neighbours_note).chain(note_message(crs_note)).collect(),
+        output: Output::Layers(layers),
+        messages: [msg, model_message]
+            .into_iter()
+            .chain(lags_note)
+            .chain(cross)
+            .chain(neighbours_note)
+            .chain(note_message(crs_note))
+            .collect(),
     })
+}
+
+/// A variogram or cross-validation number as a run says it: whole and grouped by thousands from
+/// 1,000 up, else to three significant figures.
+fn figure(v: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
+    if v.abs() >= 1000.0 {
+        let digits = format!("{:.0}", v.abs());
+        let mut text = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+        if v < 0.0 {
+            text.push('-');
+        }
+        for (i, digit) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                text.push(',');
+            }
+            text.push(digit);
+        }
+        return text;
+    }
+    if v == 0.0 {
+        return "0".into();
+    }
+    let decimals = (2 - v.abs().log10().floor() as i32).max(0) as usize;
+    let text = format!("{v:.decimals$}");
+    if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text }
 }
 
 /// A point can be one member of a multipoint feature that still contributes other points.
@@ -7915,6 +8354,10 @@ impl ToGrid {
         let unproject = if same || from == Crs::LonLat { None } else { Some(from.transformer()?) };
         let direct = if unproject.is_some() { Some(from.to(crs)?) } else { None };
         Ok(Self { crs, same, from: unproject, to: crs.transformer()?, direct })
+    }
+
+    pub(crate) fn geographic_longitude_turn(&self) -> Option<(bool, f64)> {
+        self.to.geographic_longitude_turn()
     }
 
     pub(crate) fn place(&self, c: Coord) -> Option<Coord> {
@@ -13247,6 +13690,74 @@ mod tests {
         assert!(res.messages.iter().all(|m| !m.contains("beyond 85.05°")), "{:?}", res.messages);
     }
 
+    /// #4522: with Preserve Topology, a square's notch vertex stays where taking it away would have
+    /// the square cover the triangle in the notch, as two features and as one MultiPolygon; a
+    /// border two features share keeps its vertices; features far apart, and a line layer, are
+    /// simplified as without it.
+    #[test]
+    fn simplify_preserving_topology_keeps_parts_and_features_apart() {
+        let m = |pts: &[(f64, f64)]| pts.iter().map(|&(x, y)| Coord::new(-45.0 + x / 111_320.0, y / 111_320.0)).collect::<Vec<_>>();
+        let square = m(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (5.0, 6.0), (0.0, 10.0), (0.0, 0.0)]);
+        let triangle = m(&[(4.0, 7.5), (6.0, 7.5), (5.0, 9.5), (4.0, 7.5)]);
+        let run = |geometries: Vec<Geometry>, preserve: bool| {
+            let mut ds = Dataset::new("n", GeometryType::Polygon, vec![]);
+            geometries.into_iter().for_each(|g| ds.push(Some(g), vec![]));
+            let map = Map(HashMap::from([("n".to_string(), ds)]));
+            let r =
+                crate::run("simplify", &map, &serde_json::json!({"input": "n", "tolerance": 0.005, "preserveTopology": preserve})).unwrap();
+            let Output::Layer(out) = r.output else { panic!("expected a layer") };
+            ((0..out.features.len()).filter_map(|i| out.features.geometry(i).cloned()).collect::<Vec<_>>(), r.messages, r.losses)
+        };
+        let two = vec![Geometry::Polygon(vec![vec![square.clone()]]), Geometry::Polygon(vec![vec![triangle.clone()]])];
+        let (plain, said, _) = run(two.clone(), false);
+        assert_eq!(said, ["Simplify: 10 → 9 vertices"]);
+        assert_eq!(plain[0].coord_count(), 5);
+        let (kept, said, _) = run(two, true);
+        let kept_one =
+            "Simplify: 1 vertex(es) kept where an edge would cross or cover another ring, or at a place two rings share (1 feature(s))";
+        assert_eq!(said, ["Simplify: 10 → 10 vertices", kept_one]);
+        // The input's own vertices, to the bit.
+        assert_eq!(kept[0], Geometry::Polygon(vec![vec![square.clone()]]));
+        // One MultiPolygon: no part covers another, and nothing is said to be invalid.
+        let one = vec![Geometry::Polygon(vec![vec![square.clone()], vec![triangle.clone()]])];
+        let (_, _, losses) = run(one.clone(), false);
+        assert!(losses.iter().any(|l| l.code == rustgis_data::loss::LossCode::ChangedInvalidGeometry), "{losses:?}");
+        let (kept, said, losses) = run(one, true);
+        assert!(losses.is_empty(), "{losses:?}");
+        assert!(crate::validity::check(kept.first(), crate::validity::MAX_WORK).problems.is_empty(), "{kept:?}");
+        assert_eq!(said, ["Simplify: 10 → 10 vertices", kept_one]);
+        // A border two features share, bent by less than the tolerance: kept on both sides.
+        let left = m(&[(0.0, 0.0), (10.0, 0.0), (10.5, 5.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]);
+        let right = m(&[(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (10.0, 10.0), (10.5, 5.0), (10.0, 0.0)]);
+        let (kept, said, _) = run(vec![Geometry::Polygon(vec![vec![left]]), Geometry::Polygon(vec![vec![right]])], true);
+        assert_eq!(kept.iter().map(Geometry::coord_count).collect::<Vec<_>>(), [6, 6]);
+        assert_eq!(
+            said,
+            [
+                "Simplify: 12 → 12 vertices",
+                "Simplify: 2 vertex(es) kept where an edge would cross or cover another ring, or at a place two rings share (2 feature(s))"
+            ]
+        );
+        // Apart, nothing to keep: as without it.
+        let far = vec![
+            Geometry::Polygon(vec![vec![square.clone()]]),
+            Geometry::Polygon(vec![vec![m(&[(40.0, 0.0), (42.0, 0.0), (41.0, 2.0), (40.0, 0.0)])]]),
+        ];
+        let (with, said, _) = run(far.clone(), true);
+        assert_eq!(said, ["Simplify: 10 → 9 vertices"]);
+        let counts = |g: &[Geometry]| g.iter().map(Geometry::coord_count).collect::<Vec<_>>();
+        assert_eq!(counts(&with), counts(&run(far, false).0));
+        // A line layer: said, and simplified as without it.
+        let mut lines = Dataset::new("l", GeometryType::Polyline, vec![]);
+        lines.push(Some(Geometry::Line(vec![square.clone()])), vec![]);
+        let map = Map(HashMap::from([("l".to_string(), lines)]));
+        let r = crate::run("simplify", &map, &serde_json::json!({"input": "l", "tolerance": 0.005, "preserveTopology": true})).unwrap();
+        assert_eq!(
+            r.messages.last().map(String::as_str),
+            Some("Simplify: Preserve Topology applies to polygons; this layer's features are simplified as without it")
+        );
+    }
+
     /// [`simplify_geometry`] gives what Simplify says with the geometry, for callers outside the
     /// tool (#1811): a line reaching 95° (bad data) with a part of one vertex is counted as reaching
     /// beyond 85.05°, its vertex past the pole and its short part; a clean line has nothing to say.
@@ -16966,6 +17477,8 @@ mod tests {
             let p = serde_json::json!({"input": "pts", "field": "v", "extent": "-180,-80,180,80", "pixelSize": 10, "crs": "EPSG:4326"});
             let (g, said, cut) = run(&m, tool, &p);
             assert_eq!((g.width, g.height), (36, 16), "{tool}");
+            // Kriging says its variogram too (#4523).
+            let said: Vec<_> = said.iter().filter(|m| !m.starts_with("Ordinary Kriging:")).collect();
             assert_eq!((said.len(), cut.len()), (1, 0), "{tool}: {said:?} {cut:?}");
             // A cell far too small for its count to fit is refused, not a panic (the row count
             // overflowed past what `usize` holds).
@@ -17312,7 +17825,7 @@ mod tests {
             pts.push(Some(Geometry::Point(Coord::new(0.0, f64::from(i) * 0.002))), vec![Value::Float(1.0)]);
         }
         let m = Map(HashMap::from([("pts".to_string(), pts)]));
-        let params = serde_json::json!({"input": "pts", "field": "v", "extent": "0,0,1,1", "pixelSize": 1});
+        let params = serde_json::json!({"input": "pts", "field": "v", "extent": "0,0,1,1", "pixelSize": 1, "fit": false});
         // Never cancelled: counts the looks.
         let counting = crate::control::Control::cancelled_at_look(u64::MAX);
         let _ = crate::run_with("kriging", &m, &params, &counting);
@@ -17328,6 +17841,16 @@ mod tests {
         let e = crate::run_with("kriging", &m, &params, &cancelled).unwrap_err();
         assert!(e.contains("cancelled"), "{e}");
         assert_eq!(cancelled.looked(), 25);
+        // Fitting the variogram (#4523) looks at Cancel as it files the point pairs, every 4,096
+        // points: ten more, and cancelled at the fit's fifth, it stops there.
+        let fit = serde_json::json!({"input": "pts", "field": "v", "extent": "0,0,1,1", "pixelSize": 1});
+        let fitting = crate::control::Control::cancelled_at_look(u64::MAX);
+        let _ = crate::run_with("kriging", &m, &fit, &fitting);
+        assert_eq!(fitting.looked(), counting.looked() + 10);
+        let cancelled = crate::control::Control::cancelled_at_look(35);
+        let e = crate::run_with("kriging", &m, &fit, &cancelled).unwrap_err();
+        assert!(e.contains("cancelled"), "{e}");
+        assert_eq!(cancelled.looked(), 35);
     }
 
     /// Kriging's preparation in a projected system looks at Cancel while it projects the points
@@ -17339,7 +17862,7 @@ mod tests {
             pts.push(Some(Geometry::Point(Coord::new(0.0, f64::from(i) * 0.001))), vec![Value::Float(1.0)]);
         }
         let m = Map(HashMap::from([("pts".to_string(), pts)]));
-        let params = serde_json::json!({"input": "pts", "field": "v", "crs": "EPSG:3857", "extent": "0,0,1000,1000", "pixelSize": 1000});
+        let params = serde_json::json!({"input": "pts", "field": "v", "crs": "EPSG:3857", "extent": "0,0,1000,1000", "pixelSize": 1000, "fit": false});
         let counting = crate::control::Control::cancelled_at_look(u64::MAX);
         let _ = crate::run_with("kriging", &m, &params, &counting);
         // Ten looks each reading, projecting and merging, then the grid's few: the count is what
@@ -17351,6 +17874,88 @@ mod tests {
         let e = crate::run_with("kriging", &m, &params, &cancelled).unwrap_err();
         assert!(e.contains("cancelled"), "{e}");
         assert_eq!(cancelled.looked(), 15);
+    }
+
+    /// #4523: every run says the variogram it used and how it was found; `crossValidation` adds a
+    /// table of each point predicted from the others, and its summary.
+    #[test]
+    fn kriging_says_its_variogram_and_cross_validates() {
+        let run = |extra: serde_json::Value| {
+            let mut params = serde_json::json!({"input": "pts", "field": "v", "extent": "0,0,2,2", "pixelSize": 0.5});
+            params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            crate::run("kriging", &inputs(), &params).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let given = run(serde_json::json!({"nugget": 0, "sill": 2, "range": 1, "crossValidation": true}));
+        assert_eq!(given.messages[1], "Ordinary Kriging: Spherical, nugget 0, sill 2, range 1° (as given)");
+        assert!(given.messages[2].starts_with("Ordinary Kriging cross-validation, 3 points: mean error "), "{:?}", given.messages);
+        let Output::Layers(out) = &given.output else { panic!("expected layers") };
+        let [_, _, OutputLayer::Table(cv)] = out.as_slice() else { panic!("expected two rasters and a table: {out:?}") };
+        assert_eq!(cv.name, "pts_v_kriging_cv");
+        assert_eq!(cv.features.len(), 3);
+        // The fixed rules, with fit off or nothing to fit (the three points' pairs are in one lag).
+        let rules = "Ordinary Kriging: Spherical, nugget 0, sill 1, range 0.943°";
+        assert_eq!(run(serde_json::json!({"fit": false})).messages[1], format!("{rules} (by the fixed rules: fit is off)"));
+        // Lags given with no variogram fitted are said to be ignored; fitted, nothing is said of them.
+        let ignored = |p: serde_json::Value| run(p).messages.into_iter().filter(|m| m.contains("ignored")).collect::<Vec<_>>();
+        assert_eq!(
+            ignored(serde_json::json!({"fit": false, "lags": 6, "lagSize": 0.1})),
+            ["Ordinary Kriging: lagSize and lags ignored: the lags shape only a fitted variogram, and fit is off"]
+        );
+        assert_eq!(
+            ignored(serde_json::json!({"nugget": 0, "sill": 1, "range": 1, "lags": 6})),
+            ["Ordinary Kriging: lags ignored: the lags shape only a fitted variogram, and the nugget, sill and range are all given"]
+        );
+        assert!(ignored(serde_json::json!({"fit": false})).is_empty());
+        assert!(ignored(serde_json::json!({"lags": 6, "lagSize": 0.1})).is_empty());
+        assert_eq!(
+            run(serde_json::json!({})).messages[1],
+            format!(
+                "{rules} (by the fixed rules: too few lags hold point pairs, the values don't vary, or no model fits the values given)"
+            )
+        );
+        assert_eq!(
+            run(serde_json::json!({"fit": false, "nugget": 0.5})).messages[1],
+            "Ordinary Kriging: Spherical, nugget 0.5, sill 1, range 0.943° (by the fixed rules: fit is off; nugget as given)"
+        );
+        let plain = run(serde_json::json!({}));
+        assert!(matches!(&plain.output, Output::Layers(out) if out.len() == 2));
+        assert_eq!(plain.messages.len(), 2, "{:?}", plain.messages);
+        for (key, value, error) in [
+            ("lags", serde_json::json!(2), "lags must be a whole number from 3 to 100"),
+            ("lags", serde_json::json!(2.5), "lags must be a whole number from 3 to 100"),
+            ("lagSize", serde_json::json!(0), "the lag size must be a number more than zero"),
+        ] {
+            let mut params = serde_json::json!({"input": "pts", "field": "v", "extent": "0,0,2,2", "pixelSize": 0.5});
+            params[key] = value;
+            let e = crate::run("kriging", &inputs(), &params).map(|_| ()).unwrap_err();
+            assert!(e.contains(error), "{key}: {e}");
+        }
+        let e = crate::run("kriging", &inputs(), &serde_json::json!({"input": "pts", "field": "v", "nugget": 3, "sill": 2}))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(e.contains("the sill (2) is the total variance, so it must be at least the nugget (3)"), "{e}");
+        // A nugget given above the fixed rules' sill (the values' variance, 1 here), with fit off or
+        // nothing to fit, would make a flat surface: refused (claude-review on #4977).
+        for fit in [false, true] {
+            let p = serde_json::json!({"input": "pts", "field": "v", "nugget": 3, "fit": fit});
+            let e = crate::run("kriging", &inputs(), &p).map(|_| ()).unwrap_err();
+            assert!(e.contains("the nugget given (3) is above the sill the fixed rules take, the values' variance (1): every lag would be the nugget, a flat surface"), "{fit}: {e}");
+        }
+        // Points enough for the lags: the variogram is fitted, and the run says to how many.
+        let mut grid = Dataset::new("grid", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+        for i in 0..100 {
+            let (x, y) = (f64::from(i % 10) * 0.1, f64::from(i / 10) * 0.1);
+            grid.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Float((x * 4.0).sin() + (y * 3.0).cos())]);
+        }
+        let m = Map(HashMap::from([("grid".to_string(), grid)]));
+        let fitted = crate::run("kriging", &m, &serde_json::json!({"input": "grid", "field": "v", "pixelSize": 0.1})).unwrap();
+        assert!(
+            fitted.messages[1].starts_with("Ordinary Kriging: Spherical, nugget ")
+                && fitted.messages[1].contains("° (fitted to ")
+                && fitted.messages[1].contains(" lags of 0.045°"),
+            "{:?}",
+            fitted.messages
+        );
     }
 
     #[test]

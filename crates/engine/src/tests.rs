@@ -4430,6 +4430,52 @@ fn raster_tone_curve_is_set_saved_and_read_back() {
     }
 }
 
+/// A Shaded Relief's lights given outside their range are brought into it and said, once each, with
+/// the layer and both values, as a repaired value (#4564); in range, nothing is said.
+#[test]
+fn shaded_relief_says_the_lights_it_brings_into_range() {
+    let mut s = with_raster();
+    let relief = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { z_factor, altitude, .. }) => (*z_factor, *altitude),
+        other => panic!("{other:?}"),
+    };
+    let layer = s.map().layers.iter().find(|l| l.raster.is_some()).unwrap().name.clone();
+    let mark = s.notice_mark();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zFactor": 1000, "altitude": 90})).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "in range: {:?}", s.notices_since(mark));
+    for (given, kept) in [(5000.0, 1000.0), (0.0001, 0.001)] {
+        let mark = s.notice_mark();
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "zFactor": given})).unwrap();
+        assert_eq!(relief(&s).0, kept);
+        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+        let text = format!("{layer}: the Shaded Relief's zFactor {given} is outside 0.001 to 1000, so it is set to {kept}");
+        assert_eq!(said, [(text, Some(rustgis_data::loss::LossCode::ChangedRepaired))]);
+    }
+    // One notice per light, when a request repeats every key, as #4564's step 1b does.
+    let mark = s.notice_mark();
+    let p = json!({"type": "shadedRelief", "azimuth": 300, "altitude": 120, "zFactor": 5000, "shadow": 0, "sky": 0, "fill": 0});
+    s.run("raster.symbology", &p).unwrap();
+    assert_eq!(relief(&s), (1000.0, 90.0));
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said.iter().any(|t| t.contains("altitude 120 is outside 0 to 90, so it is set to 90")), "{said:?}");
+    // A huge value is shown in exponent form.
+    let mark = s.notice_mark();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zFactor": 1e20})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("zFactor 1e20 is outside")), "{:?}", s.notices_since(mark));
+    let mark = s.notice_mark();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "zFactor": 1e-7})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("zFactor 1e-7 is outside")), "{:?}", s.notices_since(mark));
+    // A refused run says only its error.
+    let mark = s.notice_mark();
+    assert!(s.run("raster.symbology", &json!({"type": "shadedRelief", "zFactor": 5000, "texture": 2})).is_err());
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("Shaded Relief's")), "{:?}", s.notices_since(mark));
+    // Another renderer takes no light: nothing said.
+    let mark = s.notice_mark();
+    s.run("raster.symbology", &json!({"type": "stretch", "zFactor": 5000})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("Shaded Relief's")), "{:?}", s.notices_since(mark));
+}
+
 /// Shaded Relief's Z factor adjusted to the scale (#4000) is set (with ArcGIS Pro's defaults),
 /// kept when left out, changed by `zPower` and `zPixelFactor`, refused by name for another text,
 /// a value outside its range or a power or factor without `"adjusted"`, saved only when set (with
@@ -6952,6 +6998,60 @@ fn geolibre_runs_can_finish_asynchronously() {
     let run = external_start(&mut s, "geolibre:slope", &json!({"input": "scene"})).unwrap();
     s.run("project.new", &Value::Null).unwrap();
     assert!(external_complete(&mut s, run.id, Ok((vec![], vec![]))).unwrap_err().contains("project was closed"));
+}
+
+/// A GeoLibre tool is given map layers all held in one projected system as they are held, and they
+/// are staged in it, coordinates as held (#4645), where they were given in longitude/latitude and
+/// staged in degrees or a UTM zone. Needs the runner, for the tool's parameters.
+#[cfg(feature = "geolibre")]
+#[test]
+fn geolibre_is_given_layers_held_in_one_projected_system_as_held() {
+    use crate::cmd::gp::external_start;
+    use rustgis_data::raster::Crs;
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    use rustgis_geom::Coord;
+    let mut s = with_raster();
+    if s.run("gp.geolibre", &Value::Null).unwrap()["available"] != true {
+        eprintln!("skipped: no GeoLibre runner (set RUSTGIS_GEOLIBRE)");
+        return;
+    }
+    let points = |ds: &Dataset| -> Vec<Coord> {
+        (0..ds.features.len())
+            .filter_map(|i| match ds.features.geometry(i) {
+                Some(Geometry::Point(c)) => Some(*c),
+                _ => None,
+            })
+            .collect()
+    };
+    // Across the United States, wider than 40°: in degrees before.
+    let mut held = Dataset::new("conus", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+    for (i, (x, y)) in [(-120.0, 35.0), (-75.0, 40.0)].into_iter().enumerate() {
+        held.push(Some(Geometry::Point(Coord::new(x, y))), vec![V::Int(i as i64)]);
+    }
+    held.hold_in(Crs::Epsg(5070)).unwrap();
+    let kept = points(&held);
+    crate::cmd::layer::add_dataset(&mut s, held);
+    let run = external_start(&mut s, "geolibre:centroid_vector", &json!({"input": "conus"})).unwrap();
+    let (_, bytes) = run.files.iter().find(|(name, _)| name.ends_with(".geojson")).expect("the layer is staged as GeoJSON");
+    assert!(
+        bytes.starts_with(br#"{"crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::5070"}}"#),
+        "{}",
+        String::from_utf8_lossy(bytes)
+    );
+    let (back, _) = rustgis_data::io::read_geojson(std::str::from_utf8(bytes).unwrap(), "back").unwrap();
+    assert_eq!(points(&back), kept, "staged as held");
+    // Its output is asked for as GeoParquet, which holds its numbers in that system; GeoJSON would
+    // come back through longitude/latitude.
+    assert!(run.argv.iter().any(|a| a.ends_with(".parquet")), "{:?}", run.argv);
+    // Reproject Vector to longitude/latitude writes GeoJSON in it: its output is kept as read, not
+    // taken for the layers' system (CodeRabbit on #4995: it came back near 96°W, 23°N, EPSG:5070's
+    // origin). Run by the runner.
+    s.run("gp.run", &json!({"tool": "geolibre:reproject_vector", "params": {"input": "conus", "epsg": 4326, "output": "conus_ll"}}))
+        .unwrap();
+    let out = &s.map().layer_by_name("conus_ll").expect("the output is added").dataset;
+    assert_eq!(out.coord_crs(), Crs::LonLat);
+    let at = out.lonlat_extent();
+    assert!((at.min_x + 120.0).abs() < 1e-6 && (at.min_y - 35.0).abs() < 1e-6 && (at.max_x + 75.0).abs() < 1e-6, "{at:?}");
 }
 
 /// How much of its line a fitted label is spread over (#2265): `stretch` on the text symbol,

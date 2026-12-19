@@ -197,6 +197,17 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("stac.download", json!({"items": [{"url": format!("{stac}/a.json")}, {"url": format!("{stac}/b.json")}], "folder": out("stac")})),
         ("project.save", json!({"path": out("saved.rgis")})),
         ("project.saveAs", json!({"path": out("saved-as.rgis")})),
+        ("share.webMap", json!({"path": out("webmap.html")})),
+        ("share.webLayer", json!({"layer": "Cities", "path": out("weblayer.zip")})),
+        ("share.locator", json!({"layer": "Cities", "path": out("cities.rgisloc")})),
+        ("share.geodataService", json!({"path": out("geodata.zip")})),
+        ("share.webScene", json!({"path": out("scene.gltf")})),
+        ("share.linkChart", json!({"path": out("links.html")})),
+        ("share.saveWebMap", json!({})),
+        ("share.replaceWebLayer", json!({})),
+        ("share.saveWebScene", json!({})),
+        ("share.saveWebLinkChart", json!({})),
+        ("share.upload", json!({"path": out("upload-src.txt")})),
     ];
     // Background exports that aren't run here, and why.
     let exempt = [
@@ -237,6 +248,36 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     let mut animated = session(&s);
     animated.run("animation.add", &Value::Null).unwrap();
     animated.run("animation.add", &json!({"seconds": 1})).unwrap();
+    // Small fixture for Share As, Manage re-share, and Upload background exports (#2922).
+    let mut shared = Session::new(Project::default());
+    {
+        use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+        let mut cities = Dataset::new("Cities", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        cities.push(Some(Geometry::Point(Coord::new(10.0, 45.0))), vec![Cell::Text("Alpha".into())]);
+        cities.push(Some(Geometry::Point(Coord::new(11.0, 46.0))), vec![Cell::Text("Beta".into())]);
+        let mut zones = Dataset::new("Zones", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+        let ring = |x: f64, y: f64| {
+            vec![vec![Coord::new(x, y), Coord::new(x + 0.5, y), Coord::new(x + 0.5, y + 0.5), Coord::new(x, y + 0.5), Coord::new(x, y)]]
+        };
+        zones.push(Some(Geometry::Polygon(vec![ring(10.0, 45.0)])), vec![Cell::Text("Alpha".into())]);
+        zones.push(Some(Geometry::Polygon(vec![ring(11.0, 46.0)])), vec![Cell::Text("Beta".into())]);
+        shared.map_mut().add_dataset(cities);
+        shared.map_mut().add_dataset(zones);
+        shared
+            .run(
+                "data.relate",
+                &json!({"name": "CityZones", "origin": "Cities", "destination": "Zones", "originKey": "name", "destinationKey": "name"}),
+            )
+            .unwrap();
+        let store_dir = dir.0.join("share-store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(out("upload-src.txt"), b"hello upload").unwrap();
+        shared.run("share.dataStore", &json!({"name": "Local", "path": store_dir})).unwrap();
+        shared.run("share.webMap", &json!({"path": out("seed-webmap.html")})).unwrap();
+        shared.run("share.webLayer", &json!({"layer": "Cities", "path": out("seed-weblayer.zip")})).unwrap();
+        shared.run("share.webScene", &json!({"path": out("seed-scene.gltf")})).unwrap();
+        shared.run("share.linkChart", &json!({"path": out("seed-links.html")})).unwrap();
+    }
     for (command, p) in &exports {
         // A block's model needs a block on the DEM, which the other exports don't draw.
         let block = *command == "map.exportBlock";
@@ -249,6 +290,21 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
             &bands
         } else if *command == "animation.export" {
             &animated
+        } else if matches!(
+            *command,
+            "share.webMap"
+                | "share.webLayer"
+                | "share.locator"
+                | "share.geodataService"
+                | "share.webScene"
+                | "share.linkChart"
+                | "share.saveWebMap"
+                | "share.replaceWebLayer"
+                | "share.saveWebScene"
+                | "share.saveWebLinkChart"
+                | "share.upload"
+        ) {
+            &shared
         } else {
             &s
         };
@@ -497,6 +553,35 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         zoom.run("layout.new", &json!({"width": 50, "height": 50, "template": "map"})).unwrap();
         read(&zoom, "layout.frameZoom", &json!({"to": "layer", "layer": id}));
     }
+    // Applying or pasting a symbology that reads `$area` on a pole-reaching layer whose counts
+    // aren't cached yet scans its rings off the window thread with progress and Cancel (#4381).
+    {
+        let mut polar = Session::new(s.project.clone());
+        let ring = [(-180.0, 90.0), (180.0, 90.0), (-90.0, -90.0), (90.0, -80.0), (-180.0, 90.0)];
+        let mut ds = rustgis_data::Dataset::new("Polar", rustgis_data::GeometryType::Polygon, vec![]);
+        ds.push(
+            Some(rustgis_data::Geometry::Polygon(vec![vec![ring.iter().map(|&(x, y)| rustgis_geom::Coord::new(x, y)).collect()]])),
+            vec![],
+        );
+        let polar_id = polar.map_mut().add_dataset(ds);
+        polar.run("style.new", &json!({"layer": "Countries", "name": "by area"})).unwrap();
+        polar.project.styles[0].labels.default.by.text = Some("$area".into());
+        read(&polar, "style.apply", &json!({"layer": polar_id, "name": "by area"}));
+        let mut src = rustgis_data::Dataset::new("AreaSource", rustgis_data::GeometryType::Polygon, vec![]);
+        src.push(
+            Some(rustgis_data::Geometry::Polygon(vec![vec![vec![
+                rustgis_geom::Coord::new(0.0, 0.0),
+                rustgis_geom::Coord::new(1.0, 0.0),
+                rustgis_geom::Coord::new(1.0, 1.0),
+                rustgis_geom::Coord::new(0.0, 0.0),
+            ]]])),
+            vec![],
+        );
+        let src_id = polar.map_mut().add_dataset(src);
+        polar.map_mut().layer_mut(src_id).unwrap().labels.default.by.text = Some("$area".into());
+        polar.run("layer.copySymbology", &json!({"layer": src_id})).unwrap();
+        read(&polar, "layer.pasteSymbology", &json!({"layer": polar_id}));
+    }
     read(&s, "info.chart", &json!({"layer": "Cities", "form": "scatter", "x": "pop_max", "y": "pop_max", "scope": "view"}));
     // Scoped to the view, so it marks its rows (with progress) before it tallies them.
     read(&s, "info.chart", &json!({"layer": "Cities", "group": "adm0name", "statistic": "sum", "field": "pop_max", "scope": "view"}));
@@ -662,6 +747,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("update", json!({"input": "Countries", "update": "Lakes"})),
         ("split", json!({"input": "Rivers", "split": "Countries"})),
         ("simplify", json!({"input": "Countries", "tolerance": 1})),
+        ("simplify", json!({"input": "Countries", "tolerance": 1, "preserveTopology": true})),
         ("countPoints", json!({"polygons": "Countries", "points": "Cities"})),
         // Case fields alone: no statistic, so only the group loop looks at Cancel.
         ("summaryStatistics", json!({"input": "Cities", "case": "featurecla"})),
@@ -847,6 +933,12 @@ pub(super) fn contents(project: &Project) -> Contents {
         record["at"] = json!(0);
         record["millis"] = json!(0);
     }
+    if let Some(shared) = saved["shared"].as_array_mut() {
+        for item in shared {
+            item["created"] = json!(0);
+            item["updated"] = json!(0);
+        }
+    }
     Contents { project: saved, pixels, windows }
 }
 
@@ -903,6 +995,7 @@ fn session(fixture: &Session) -> Session {
         }
     }
     s.active_layout = fixture.active_layout;
+    s.symbology_clipboard = fixture.symbology_clipboard.clone();
     s.set_packages_folder(fixture.packages_folder.clone());
     s.active_layer = fixture.active_layer;
     for name in ["Cities before", "Cities", "Cities redo"] {
@@ -1219,5 +1312,133 @@ fn synchronous_add_field_mid_loop_cancel_restores_rows_fields_and_history() {
         let after = if table { &s.project.table(id).unwrap().dataset } else { &s.map().layer(id).unwrap().dataset };
         assert_eq!(after.fields.len(), 2);
         assert!(after.features.rows().all(|row| row.values().len() == 2 && row.value(1).is_null()));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn trace_memory_preflight_keeps_project_and_history_in_direct_and_background_runs() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType, error::ErrorCode};
+    if isolate_process_test_with(
+        "tests::cancellation::trace_memory_preflight_keeps_project_and_history_in_direct_and_background_runs",
+        &[(rustgis_data::memory::OVERRIDE, std::path::Path::new("16777216"))],
+    ) {
+        return;
+    }
+    assert_eq!(rustgis_data::memory::source(), "override");
+    assert_eq!(rustgis_data::memory::planned(4096, 20_000_000, 1024), 4096);
+    assert_eq!(rustgis_data::memory::planned(4096, 20_000_000, 256), 16_384);
+    for background in [false, true] {
+        let mut s = Session::new(Project::default());
+        let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        lines.push(Some(Geometry::Line(vec![vec![Coord::new(0., 0.), Coord::new(0.01, 0.)]])), vec![]);
+        let network = s.map_mut().add_dataset(lines);
+        let mut starts = Dataset::new("starts", GeometryType::Point, vec![]);
+        for _ in 0..4097 {
+            starts.push(Some(Geometry::Point(Coord::new(0., 0.))), vec![]);
+        }
+        let starts = s.map_mut().add_dataset(starts);
+        s.run("layer.rename", &json!({"layer":network,"name":"renamed"})).unwrap();
+        s.run("layer.rename", &json!({"layer":network,"name":"temporary"})).unwrap();
+        assert!(s.undo());
+        assert!(!s.undo.is_empty() && !s.redo.is_empty());
+        // Tools take layers by name; a number there is a standalone table's id.
+        let name = |id: u32| s.map().layer(id).map(|l| l.name.clone()).unwrap();
+        let params = json!({"network":name(network),"starts":name(starts),"snapDistance":0});
+        let p = json!({"tool":"traceNetwork","params":params});
+        let run = |s: &mut Session, control: &std::sync::Arc<Control>| {
+            if background { Kind::Tool.run(s, "traceNetwork", &params, control) } else { s.run("gp.run", &p) }
+        };
+        for (selected, detail) in [
+            (None, "Trace Network: too many points. Select fewer points"),
+            (Some(4096), "Trace Network: too many segments or points. Select a smaller network or fewer points"),
+        ] {
+            if let Some(n) = selected {
+                s.run("select.rows", &json!({"layer":starts,"rows":(0..n).collect::<Vec<_>>()})).unwrap();
+            }
+            let before = contents(&s.project);
+            let undo = history(&s);
+            let error = run(&mut s, &Control::stoppable()).unwrap_err();
+            assert_eq!(error, ErrorCode::MemoryBudgetExceeded.message(detail));
+            // Whether a refused run is kept in GP history differs by path; no project data,
+            // selection or Undo/Redo changes on either.
+            let mut after = contents(&s.project);
+            after.project["gp_history"] = before.project["gp_history"].clone();
+            assert!(after == before);
+            assert!(history(&s) == undo);
+        }
+        s.run("select.rows", &json!({"layer":starts,"rows":[0]})).unwrap();
+        if background {
+            let before = contents(&s.project);
+            let undo = history(&s);
+            let control = Control::new();
+            control.cancel();
+            let error = run(&mut s, &control).unwrap_err();
+            assert!(error.contains("cancelled"), "{error}");
+            assert_eq!(ErrorCode::from_message(&error), Some(ErrorCode::OperationCancelled));
+            let mut after = contents(&s.project);
+            after.project["gp_history"] = before.project["gp_history"].clone();
+            assert!(after == before);
+            assert!(history(&s) == undo);
+        }
+        run(&mut s, &Control::stoppable()).unwrap();
+        assert_eq!(s.map().layers.len(), 3, "selected valid point retries successfully");
+        assert!(s.project.gp_history.last().unwrap().ok);
+        assert!(s.undo());
+        assert_eq!(s.map().layers.len(), 2);
+        assert!(s.redo());
+        assert_eq!(s.map().layers.len(), 3);
+
+        // Runtime planned-memory refusals during walk output: max_parts and projected vertex index.
+        let mut chain = Dataset::new("chain", GeometryType::Polyline, vec![]);
+        chain.push(Some(Geometry::Line(vec![(0..=500).map(|i| Coord::new(i as f64 * 0.0001, 0.)).collect()])), vec![]);
+        let _ = s.map_mut().add_dataset(chain);
+        s.run("select.rows", &json!({"layer":starts,"rows":(0..35).collect::<Vec<_>>()})).unwrap();
+        let parts_params = json!({"network":"chain","starts":"starts","perStart":true,"snapDistance":0});
+        let run_with = |s: &mut Session, params: &serde_json::Value| {
+            if background {
+                Kind::Tool.run(s, "traceNetwork", params, &Control::stoppable())
+            } else {
+                s.run("gp.run", &json!({"tool":"traceNetwork","params":params}))
+            }
+        };
+        let before = contents(&s.project);
+        let undo = history(&s);
+        let err = run_with(&mut s, &parts_params).unwrap_err();
+        assert_eq!(err, ErrorCode::MemoryBudgetExceeded.message("Trace Network: too many parts. Reduce the limit or combine starts"));
+        let mut after = contents(&s.project);
+        after.project["gp_history"] = before.project["gp_history"].clone();
+        assert!(after == before);
+        assert!(history(&s) == undo);
+
+        let mut projected = Dataset::new("projected", GeometryType::Polyline, vec![]);
+        projected.held_in = rustgis_data::raster::Crs::Epsg(32618);
+        projected.crs = Some(projected.held_in);
+        for r in 0..5 {
+            let mut parts =
+                vec![vec![Coord::new(500_000. + r as f64 * 1000., 4_500_000.), Coord::new(500_000. + (r + 1) as f64 * 1000., 4_500_000.)]];
+            parts.extend((0..2000).map(|i| vec![Coord::new(500_000. + r as f64 * 10_000. + i as f64 + 1., 4_501_000.)]));
+            projected.push(Some(Geometry::Line(parts)), vec![]);
+        }
+        let _ = s.map_mut().add_dataset(projected);
+        let mut proj_starts = Dataset::new("proj_starts", GeometryType::Point, vec![]);
+        proj_starts.held_in = rustgis_data::raster::Crs::Epsg(32618);
+        proj_starts.crs = Some(proj_starts.held_in);
+        for _ in 0..2 {
+            proj_starts.push(Some(Geometry::Point(Coord::new(500_000., 4_500_000.))), vec![]);
+        }
+        let _ = s.map_mut().add_dataset(proj_starts);
+        let proj_params = json!({"network":"projected","starts":"proj_starts","perStart":true,"snapDistance":0});
+        let before = contents(&s.project);
+        let undo = history(&s);
+        let err = run_with(&mut s, &proj_params).unwrap_err();
+        assert_eq!(
+            err,
+            ErrorCode::MemoryBudgetExceeded.message("Trace Network: too many projected vertices. Combine starts or use selection")
+        );
+        let mut after = contents(&s.project);
+        after.project["gp_history"] = before.project["gp_history"].clone();
+        assert!(after == before);
+        assert!(history(&s) == undo);
     }
 }

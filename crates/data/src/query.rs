@@ -1586,7 +1586,14 @@ impl Parser<'_> {
     fn call(&mut self, name: &str) -> Result<Expr, ParseFailure> {
         let spec = functions().find(|s| s.name.eq_ignore_ascii_case(name));
         if spec.is_none() && !self.probing() {
-            return Err(format!("unknown function '{name}'").into());
+            // The closest functions, the first written as it is called: `round(x[, places])`.
+            let mut ids = crate::suggest::closest(name, functions().map(|s| (s.name, s.description)), crate::suggest::MAX);
+            if let Some(first) = ids.first_mut()
+                && let Some(spec) = functions().find(|s| s.name == *first)
+            {
+                *first = spec.signature;
+            }
+            return Err(format!("unknown function '{name}'{}", crate::suggest::did_you_mean(&ids, "")).into());
         }
         self.calls.push((spec.map(|s| s.func), 0, self.pos));
         self.pos += 1; // '('
@@ -2229,10 +2236,10 @@ impl<'a> Eval<'a> {
         Eval { ds, feature: None, row, row_offset: env.row_offset, env, like_steps: Cell::new(MAX_ROW_LIKE_STEPS), fault: Cell::new(None) }
     }
 
-    fn field_value(&self, i: usize) -> &'a Value {
+    fn field_value(&self, i: usize) -> Cow<'a, Value> {
         match self.feature {
-            Some(feature) => feature.attrs.get(i).unwrap_or(&Value::Null),
-            None => self.ds.features.row(self.row).and_then(|r| r.stored_value(i)).unwrap_or(&Value::Null),
+            Some(feature) => Cow::Borrowed(feature.attrs.get(i).unwrap_or(&Value::Null)),
+            None => self.ds.features.row(self.row).and_then(|r| r.stored_value(i)).unwrap_or(Cow::Borrowed(&Value::Null)),
         }
     }
 
@@ -2327,7 +2334,7 @@ impl<'a> Eval<'a> {
                     return None;
                 }
                 let owned;
-                let text = match v {
+                let text = match &*v {
                     Value::Text(s) => s.as_str(),
                     other => {
                         owned = other.to_string();
@@ -2338,9 +2345,9 @@ impl<'a> Eval<'a> {
             }
             Expr::In { field, values, negate } => {
                 let v = self.field_value(*field);
-                (!v.is_null()).then(|| values.iter().any(|x| !x.is_null() && eq(v, x)) != *negate)
+                (!v.is_null()).then(|| values.iter().any(|x| !x.is_null() && eq(&v, x)) != *negate)
             }
-            Expr::Cmp { field, op, lit } => compare(self.field_value(*field), *op, lit),
+            Expr::Cmp { field, op, lit } => compare(&self.field_value(*field), *op, lit),
             Expr::Compare(op, l, r) => {
                 let (a, b) = (self.value(l), self.value(r));
                 compare(&a, *op, &b)
@@ -2415,7 +2422,7 @@ impl<'a> Eval<'a> {
     fn value_of(&self, e: &'a Expr) -> Cow<'a, Value> {
         match e {
             Expr::Lit(v) => Cow::Borrowed(v),
-            Expr::Field(i) => Cow::Borrowed(self.field_value(*i)),
+            Expr::Field(i) => self.field_value(*i),
             Expr::Var(v) => Cow::Owned(match v {
                 Var::MapScale => self.env.map_scale.map(real).unwrap_or(Value::Null),
                 Var::PageFeatureId => {

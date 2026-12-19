@@ -14,6 +14,7 @@
 //! [`tool`] and run by [`run`] like the rest.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub(crate) mod apart;
 pub mod attribute_join;
 pub mod control;
 pub mod convert;
@@ -605,6 +606,15 @@ pub fn published_external_tools_of(key: &str) -> &'static [ToolSpec] {
 pub fn published_tools() -> impl Iterator<Item = &'static ToolSpec> {
     let external: Vec<_> = SOURCES.read().map(|v| v.iter().flat_map(|s| s.tools.unwrap_or(&[]).iter()).collect()).unwrap_or_default();
     TOOLS.iter().chain(external)
+}
+
+/// The "; did you mean …?" ending for a tool name that no published tool has: up to three
+/// published tools closest to it by id and name, or nothing when none is close. Text only:
+/// nothing runs in place of the tool asked for.
+pub fn tool_suggestions(name: &str) -> String {
+    let tools: Vec<&ToolSpec> = published_tools().collect();
+    let ids = rustgis_data::suggest::closest(name, tools.iter().map(|t| (t.id, t.name)), rustgis_data::suggest::MAX);
+    rustgis_data::suggest::did_you_mean(&ids, "")
 }
 
 /// Resolves only published schemas and captures the same publication's runner and generation.

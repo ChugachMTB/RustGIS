@@ -59,6 +59,7 @@ mod tests;
 mod undo_memory;
 
 pub use project::Project;
+pub use project::capabilities::{commands_capabilities, unknown_capabilities};
 pub use rustgis_analysis as analysis;
 pub use rustgis_data as data;
 pub use rustgis_geom as geom;
@@ -159,6 +160,14 @@ pub struct CommandSpec {
     pub run: policy::Handler,
     /// Reviewed reach, independently consumed by the engine policy.
     pub effects: policy::Effects,
+    /// Optional parameter-dependent effects declared by the command itself (#1316, #2642).
+    pub(crate) param_effects: Option<fn(&Value) -> policy::Effects>,
+    /// Whether an explicit `"path": null` means no output file (stay in memory) rather than a
+    /// place key reaching files (#1316, #2642).
+    pub(crate) null_path_in_memory: bool,
+    /// Optional predicate declaring when a `Files`-marked command stays inside the in-memory
+    /// project (e.g. `raster.mosaic` over in-memory layers with no output `path`) (#1316, #2642).
+    pub(crate) stays_in_project: Option<fn(&Session, &Value) -> bool>,
     /// Reviewed builtin durable-output roles. Extension parameters remain opaque.
     pub(crate) roles: Option<&'static [ParamRole]>,
     /// Pure executor-owned resolution for commands whose inputs exceed the common layer selector.
@@ -205,6 +214,9 @@ impl CommandSpec {
             enabled: always,
             run: policy::Handler::new(run),
             effects: policy::Effects::UNREVIEWED,
+            param_effects: None,
+            null_path_in_memory: false,
+            stays_in_project: None,
             roles: None,
             inputs: None,
             transition: None,
@@ -277,6 +289,21 @@ impl CommandSpec {
     /// Declares the effects reviewed for this command; omitted declarations fail closed.
     pub const fn effects(mut self, effects: policy::Effects) -> Self {
         self.effects = effects;
+        self
+    }
+    /// Declares parameter-dependent additive effects for this command (#1316, #2642).
+    pub(crate) const fn param_effects(mut self, f: fn(&Value) -> policy::Effects) -> Self {
+        self.param_effects = Some(f);
+        self
+    }
+    /// Declares that an explicit `"path": null` means no output file (stay in memory) (#1316, #2642).
+    pub(crate) const fn null_path_in_memory(mut self) -> Self {
+        self.null_path_in_memory = true;
+        self
+    }
+    /// Declares when a command that may reach files stays inside the in-memory project (#1316, #2642).
+    pub(crate) const fn stays_in_project(mut self, f: fn(&Session, &Value) -> bool) -> Self {
+        self.stays_in_project = Some(f);
         self
     }
     /// Declares builtin durable-output roles; an empty list uses reviewed common parameter rules.
@@ -513,6 +540,22 @@ pub(crate) fn ignored_keys(name: &str, unknown: Vec<&str>, known: &[&str]) -> Op
     }
     let reads = if known.is_empty() { "no parameters".to_string() } else { known.join(", ") };
     Some(format!("{name} ignores {} (it reads {reads})", rustgis_analysis::quoted_keys(unknown)))
+}
+
+/// The keys of `params` that command `spec` doesn't read, with the keys it declares, or None
+/// when `params` isn't an object or `spec`'s parameters are free-form.
+fn unread_command_keys<'a>(spec: &CommandSpec, params: &'a Value) -> Option<(Vec<&'a str>, Vec<&'static str>)> {
+    let (Value::Object(given), Some(known)) = (params, spec.param_keys()) else { return None };
+    let unknown = given.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
+    Some((unknown, known))
+}
+
+/// The refusal of a model's call with keys `unknown` that `name` doesn't read: those keys and the
+/// parameters it reads (`reads`), so the model can correct itself in one call (decision D1 of the
+/// agent plan: run without them, a call could make part of a change that then needs Undo).
+pub(crate) fn unread_refusal_text(name: &str, unknown: Vec<&str>, reads: &str) -> String {
+    rustgis_data::error::ErrorCode::InvalidParameter
+        .message(format!("{name} doesn't read {}, so nothing was run; its parameters: {reads}", rustgis_analysis::quoted_keys(unknown)))
 }
 
 /// `s` cut to `n` characters, with `…` when cut.
@@ -2662,22 +2705,16 @@ impl Session {
             return self.invoke(op, policy::Txn::Own);
         }
         let Some(&spec) = self.registry.get(id) else {
-            return Err(
-                rustgis_data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{}'", project_log::log_identifier(id)))
-            );
+            return Err(self.unknown_command(id));
         };
         // A command of an extension that is off says so before anything else about it (before
         // its parameters are read or a layer is made active for its conditions).
         if let Some(why) = self.extensions.blocks(id) {
             return Err(why);
         }
-        // Keys the command does not read: said, so a script or an agent can correct itself.
-        if let (Value::Object(given), Some(known)) = (params, spec.param_keys()) {
-            let unknown = given.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
-            if let Some(said) = ignored_keys(id, unknown, &known) {
-                self.warn(said);
-            }
-        }
+        // Keys the command does not read: refused for a model, said to anyone else. A command a
+        // command runs gets the keys its code wrote, so they are said, whoever runs the first.
+        self.unread_keys(&spec, params, self.depth == 0)?;
         let active = self.active_layer;
         // History a cancelled background edit set aside comes back before Undo is judged.
         self.reclaim_rooms();
@@ -2724,6 +2761,66 @@ impl Session {
             self.note_source(src);
         }
         res
+    }
+
+    /// What command `spec` does with keys of `params` it doesn't read (#194). A call a model wrote
+    /// (the Assistant's or an MCP agent's, [`Session::policy_model_written`]) is refused, with the
+    /// command's parameters, when `asked` says the call is the one the caller made (not one a
+    /// command's own code makes); anyone else's runs without them, with a notice. A command whose
+    /// parameters are free-form reads any key.
+    pub(crate) fn unread_keys(&mut self, spec: &CommandSpec, params: &Value, asked: bool) -> Result<(), String> {
+        if asked && self.policy_model_written() {
+            return self.unread_refusal(spec.id, params).map_or(Ok(()), Err);
+        }
+        if let Some((unknown, known)) = unread_command_keys(spec, params)
+            && let Some(said) = ignored_keys(spec.id, unknown, &known)
+        {
+            self.warn(said);
+        }
+        Ok(())
+    }
+
+    /// Why a model's call of command `id` with `params` is refused for keys it doesn't read, or
+    /// None: `gp.run` and `gp.batch` also for the keys their tool doesn't read, and `script.run`
+    /// for its script's lines. A tool `resolve_published` can't find is unknown and fails when
+    /// `authorize_tool` or `gp.batch` resolves it, rather than running with a warning.
+    pub(crate) fn unread_refusal(&self, id: &str, params: &Value) -> Option<String> {
+        let spec = self.registry.get(id)?;
+        if let Some((unknown, _)) = unread_command_keys(spec, params)
+            && !unknown.is_empty()
+        {
+            return Some(unread_refusal_text(spec.id, unknown, &self.command_help(spec)));
+        }
+        if matches!(spec.id, "gp.run" | "gp.batch")
+            && let Some(tool) = params.get("tool").and_then(Value::as_str)
+            && let Some(resolved) = rustgis_analysis::resolve_published(tool)
+        {
+            return cmd::gp::unread_tool_refusal(resolved.spec(), params.get("params").unwrap_or(&Value::Null));
+        }
+        if spec.id == "script.run"
+            && let Some(script) = params.get("script").and_then(Value::as_str)
+        {
+            return self.unread_script_refusal(script);
+        }
+        None
+    }
+
+    /// Why a model's script is refused whole for any line whose command or tool doesn't read one
+    /// of its keys, naming that line; None when every line's keys are read or the script doesn't
+    /// parse (which the script parser or planner refuses itself).
+    pub(crate) fn unread_script_refusal(&self, script: &str) -> Option<String> {
+        let lines = cmd::workflows::script_commands(script).ok()?;
+        self.unread_script_lines_refusal(&lines)
+    }
+
+    /// [`Self::unread_script_refusal`] over already-parsed script lines.
+    pub(crate) fn unread_script_lines_refusal(&self, lines: &[(usize, String, Value)]) -> Option<String> {
+        for (n, id, params) in lines {
+            if let Some(why) = self.unread_refusal(id, params) {
+                return Some(rustgis_data::error::ErrorCode::with_context(&why, format!("line {n}: {}", project_log::log_identifier(id))));
+            }
+        }
+        None
     }
 
     /// Retires only this consumed reservation, preserving unrelated pending imports in history.
@@ -4463,6 +4560,26 @@ impl Session {
         if render::rustgis_tiles::cache::take_public_only_full() {
             self.warn(
                 "web addresses: RustGIS has recorded as many addresses that may reach only the internet as it can hold, so until it restarts an address it hasn't seen before is read only from the internet, not this computer or the local network",
+            );
+        } else if render::rustgis_tiles::cache::take_public_only_spilled() {
+            self.warn(
+                "web addresses: RustGIS moved older internet-only restrictions into a compact filter to keep memory bounded; until restart, other paths on hosts with spilled templates (and rarely an unrelated local address) are held to the internet",
+            );
+        }
+        let dropped_named = render::rustgis_tiles::cache::take_named_templates_dropped();
+        if dropped_named > 0 {
+            self.notify_counted(
+                Some(rustgis_data::loss::LossCode::DroppedOverLimit),
+                "{n} older local tile template allowance(s) were dropped because the session limit was reached",
+                dropped_named,
+            );
+        }
+        let dropped_local = render::rustgis_tiles::cache::take_named_local_dropped();
+        if dropped_local > 0 {
+            self.notify_counted(
+                Some(rustgis_data::loss::LossCode::DroppedOverLimit),
+                "{n} older local web address allowance(s) were dropped because the session limit was reached",
+                dropped_local,
             );
         }
     }

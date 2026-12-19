@@ -381,7 +381,8 @@ A parameter the tool doesn't have is said, not dropped without a word, since the
 its default: `"unit": "Miles"` for `units` gives *Buffer ignores 'unit' (it reads input, distance,
 units, dissolve, output)*, and the buffers are in kilometers. `gp.run`, a model's steps and
 `gp.batch` all say so, and `model.validate` lists it under `warnings`, which don't keep the model
-from running.
+from running. A run the AI Assistant or an MCP agent asks for is refused instead, with the tool's
+parameters, so it changes nothing ([MCP](../mcp.md)).
 Buffer and Select Layer By Location accept **Kilometers**, **Meters**, **Miles** and **Feet**. Feet are international feet
 (exactly 0.3048 metres): a 500-foot notification radius is 152.4 metres on the ground.
 
@@ -618,8 +619,20 @@ gp.run={"tool":"vectorToPmtiles","params":{"input":"Roads","minZoom":0,"maxZoom"
 **Simplify** uses Douglas–Peucker with a tolerance in kilometres. Each polygon ring keeps at
 least three different, non-collinear corners (plus the closing vertex), so a tolerance larger
 than a polygon produces a small ring instead of restoring its original vertices. Holes and
-multipart rings are retained. This is not a topology-preserving simplifier: check the result
-where holes or neighboring polygons must stay aligned. A polygon feature that was valid and is
+multipart rings are retained. Without **Preserve Topology** (`preserveTopology`), this is not a
+topology-preserving simplifier: check the result where holes or neighboring polygons must stay
+aligned. With it, a polygon's vertex is put back where its simplified edge would cross another of
+its rings or of a feature whose extent touches its own, or come to cover one of their vertices (the
+vertex farthest from the edge, again until none does, as JTS's TopologyPreservingSimplifier does),
+and a vertex at exactly the same place as one of another ring, as along a border two features
+share, is kept; the run says how many vertices it kept. A shared border keeps its vertices rather
+than being simplified once for both, and the vertices kept are the input's own (but for latitudes
+past a pole, taken as the pole). Borders whose vertices are only near each other aren't shared:
+they keep vertices where they would cross. Where parts or features already cross or overlap
+before simplifying, the vertices around that are kept and they still cross. The work grows with
+the square of a ring's kept vertices: in a script, the Assistant or the web app, a layer that needs
+more than those take is refused, and the desktop app shows its progress and can cancel it. Lines
+are simplified as without it. A polygon feature that was valid and is
 invalid after simplifying (a part now covering another, say) is counted in the run's messages
 under `changed.invalid-geometry`, with the kinds of problem as Check Geometry names them; Repair
 Geometry can make it valid (its default Shells Minus Holes rule joins overlapping parts, while
@@ -874,6 +887,24 @@ are left out and said, once for each kind with its count (`dropped.feature`, `dr
 when fewer than two points are left, the error says how many were left out. The
 **Geostatistical Wizard** is a separate IDW workflow, with its coordinate system from Environments
 (below): it uses 12 nearest neighbours by default (`neighbors`), rather than every point.
+
+**Ordinary Kriging** fits its variogram to the points when `nugget`, `sill` or `range` is left
+empty (`fit`, on by default): it takes the empirical semivariogram over `lags` lags (12 by
+default) of `lagSize` (by default the mean distance to the nearest point were the points spread
+evenly over the extent, at most what has the lags reach half its diagonal), and fits the chosen
+`model` to it by weighted least squares with Cressie's weights, holding any value given (a sill
+given below the nugget given is refused). When finding the pairs would take more than 50 million
+look-ups, it takes 1 point in n, and says so; it also says when the range fitted is the longest it
+searches, which values with a trend give (not for a range given). With `fit: false`, or when too
+few lags hold pairs, the values don't vary, or no model fits the values given, a value left empty
+takes the fixed rule it always had: nugget 0, the sample variance for the sill (1 when the values
+don't vary), a third of the extent's diagonal for the range. Every run says the model and its numbers, and how they were found.
+`crossValidation: true` predicts each point from the others with the same model and neighbours,
+adds the table `<output>_cv` (the point's number, its x and y in the raster's system, the measured
+and predicted values, the error, the standard error and the standardized error), and says the
+mean error, RMS, mean and RMS standardized error and average standard error. The points are the
+ones kriging takes: points at one place are one, with their values averaged. It counts as
+kriging's work, and a run too large for it is refused before the rasters are made.
 
 IDW Interpolation and Ordinary Kriging make their raster in the projected coordinate system given
 as `crs` (such as `EPSG:32616` for UTM zone 16N, or a State Plane code), and then take the
@@ -1911,8 +1942,15 @@ Weights, takes its JSON array (`[[1, 3], [0.333, 1]]`). Follow the parameter's h
 needs different list syntax, and check the tool's own help for what a weight field left blank means.
 
 - Raster inputs are passed as their own files; vector layers (or their selection) are written in
-  the first raster input's coordinate system, or, with no raster input, the UTM zone around the
-  data. The latter uses metres; data spanning more than 40° of longitude stays in degrees. Tools
+  the first raster input's coordinate system. With no raster input, layers that are all held in
+  one projected system with an EPSG code (other than Web Mercator) whose datum has no shift from
+  WGS 84 where the data are (NAD83 and ETRS89 systems, not ED50 or NAD27 ones), such as layers read
+  from files in EPSG:5070 or made by **Reproject Vector**, are written in that system, as they are
+  held. The run's messages name it, give its unit when it isn't the metre (a tool reads the
+  distances it is given in that unit: a buffer of 100 in a system in US survey feet is 100 ft), and
+  say how far its scale strays over the data when lengths measured on the plane would be more than
+  0.5% off; such a run isn't refused. Other layers are written in the UTM zone around the data. The
+  zone uses metres; data spanning more than 40° of longitude stays in degrees. Tools
   that read longitude/latitude (Calculate UTM Zone, Calculate Grid Convergence Angle, Geodetic
   Densify, and Add Geometry Attributes measuring geodesically) get the layers in WGS 84
   longitude/latitude instead, the system they read a file in, and the rest of this item doesn't

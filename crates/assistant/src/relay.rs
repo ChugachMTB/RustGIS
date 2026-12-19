@@ -1228,6 +1228,8 @@ fn asks_for_skills(line: &str) -> bool {
     let needs_skills = |m: &Value| match m.get("method").and_then(Value::as_str) {
         Some("prompts/list" | "prompts/get" | "resources/list") => true,
         Some("resources/read") => m.pointer("/params/uri").and_then(Value::as_str).is_some_and(|uri| uri.starts_with("rustgis://skills/")),
+        // The documentation tools read and search the skills too.
+        Some("tools/call") => matches!(m.pointer("/params/name").and_then(Value::as_str), Some("read_doc" | "search_docs")),
         _ => false,
     };
     match serde_json::from_str::<Value>(line) {
@@ -1760,7 +1762,8 @@ mod archive_tests;
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
-    /// Prompt and skill resource requests load the installed skills, including in batches.
+    /// Prompt, skill resource and documentation tool requests load the installed skills, including
+    /// in batches.
     #[test]
     fn prompt_and_skill_resource_requests_load_skills() {
         assert!(super::asks_for_skills(r#"{"jsonrpc":"2.0","id":1,"method":"prompts/list"}"#));
@@ -1769,6 +1772,13 @@ mod tests {
         assert!(super::asks_for_skills(r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#));
         assert!(super::asks_for_skills(r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"rustgis://skills/mine"}}"#));
         assert!(!super::asks_for_skills(r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"rustgis://docs/cli.md"}}"#));
+        for tool in ["read_doc", "search_docs"] {
+            let call = format!(
+                r#"[{{"jsonrpc":"2.0","id":1,"method":"ping"}},{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"{tool}"}}}}]"#
+            );
+            assert!(super::asks_for_skills(&call), "{call}");
+        }
+        assert!(!super::asks_for_skills(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command"}}"#));
         for line in
             [r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#, r#"{"jsonrpc":"2.0","id":1,"method":"tools/call"}"#, "not json", "[1, 2]", "{}"]
         {
@@ -2091,7 +2101,7 @@ mod tests {
         let calls = [
             ("project.new", json!({})),
             ("project.sample", json!({})),
-            ("project.fromTemplate", json!({"template": "blank"})),
+            ("project.fromTemplate", json!({"name": "blank"})),
             ("project.openText", json!({"text": project})),
             ("project.open", json!({"path": std::env::temp_dir().join("elsewhere.rgis")})),
         ];
@@ -3134,9 +3144,10 @@ mod tests {
         };
         let scope = Scope::agent(AgentAccess::Review, true, "review-fixture", None, std::sync::Arc::new(crate::tools::Live::default()));
         let summary = |line: &str| approval_plans(&s, line, &scope, "request").map(|(text, _)| text);
-        let padded = summary(&call(json!({"a": "a".repeat(400), "path": "/home/u/.profile"}))).unwrap();
+        // `fit` sorts before `path` (an agent's call with a key the command doesn't read is refused).
+        let padded = summary(&call(json!({"fit": "a".repeat(400), "path": "/home/u/.profile"}))).unwrap();
         assert!(padded.contains("/home/u/.profile"), "{padded}");
-        let huge = call(json!({"a": "a".repeat(5000), "path": "/home/u/.profile"}));
+        let huge = call(json!({"fit": "a".repeat(5000), "path": "/home/u/.profile"}));
         assert!(summary(&huge).is_none(), "an unshowable request is refused before approval");
         let raw: Value = serde_json::from_str(&huge).unwrap();
         let engine = crate::tools::policy_call(&crate::provider::ToolCall {

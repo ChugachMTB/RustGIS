@@ -138,7 +138,7 @@ impl Session {
         }
         let CallKind::Command { id, params } = &call.kind else {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field, routing or label-report commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field, routing, label-conversion, label-report, style-apply or paste-symbology commands can prepare a scoped read".into()
             );
         };
         if !matches!(
@@ -163,9 +163,11 @@ impl Session {
                 | "analysis.route"
                 | "labels.convert"
                 | "labels.report"
+                | "style.apply"
+                | "layer.pasteSymbology"
         ) {
             return Err(
-                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field, routing or label-report commands can prepare a scoped read".into()
+                "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, size-by-field, routing, label-conversion, label-report, style-apply or paste-symbology commands can prepare a scoped read".into()
             );
         }
         let capture = |s: &mut Session| s.capture_read(id, params);
@@ -197,9 +199,10 @@ impl Session {
             return Err(crate::cmd::reads::not_in_background(command));
         }
         let original_params = params;
-        // Zooms without params (the ribbon's Full Extent and Zoom To Layer) and label commands
-        // with null params read as `{}`; other reads still need an object.
-        let null_as_empty = crate::cmd::shown::COMMANDS.contains(&command) || matches!(command, "labels.convert" | "labels.report");
+        // Zooms without params (the ribbon's Full Extent and Zoom To Layer), label commands, and
+        // Paste Symbology with null params read as `{}`; other reads still need an object.
+        let null_as_empty = crate::cmd::shown::COMMANDS.contains(&command)
+            || matches!(command, "labels.convert" | "labels.report" | "layer.pasteSymbology");
         let mut params = if null_as_empty && params.is_null() {
             Default::default()
         } else {
@@ -225,6 +228,7 @@ impl Session {
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
                 | "analysis.route"
+                | "style.apply"
                 | "style.importQgis"
         ) && !keeps_approved_selector;
         let pins_surface_target = crate::cmd::surface::reads_in_place(self, command, original_params)
@@ -235,9 +239,9 @@ impl Session {
             let id = self.layer_id(&Value::Object(params.clone()))?;
             params.insert("layer".into(), json!(id));
         }
-        // Zoom To Layer lands on the layers selected as it was asked, not those selected by then,
-        // and Zoom Frame on the layout and frame open then, not another opened meanwhile.
-        if command == "layer.zoomTo" && !keeps_approved_selector {
+        // Zoom To Layer and Paste Symbology land on the layers selected as they were asked, not
+        // those selected by then, and Zoom Frame on the layout and frame open then.
+        if matches!(command, "layer.zoomTo" | "layer.pasteSymbology") && !keeps_approved_selector {
             let ids = crate::cmd::layer::layer_ids(&*self, &Value::Object(params.clone()))?;
             params.insert("layer".into(), json!(ids));
         }
@@ -343,9 +347,7 @@ impl Session {
                         if let Some(target) = landing_layer {
                             s.reclaim_rooms();
                             let pending = s.room_pending();
-                            let spec = s.registry.get(command).ok_or_else(|| {
-                                rustgis_data::error::ErrorCode::UnknownCommand.message(format!("unknown command '{command}'"))
-                            })?;
+                            let spec = s.registry.get(command).ok_or_else(|| s.unknown_command(command))?;
                             let label = spec.label;
                             if let Some(current) = s.room_for_edit(command, true, label, target, None, &params)? {
                                 if pending && current.count > 0 {
@@ -493,6 +495,16 @@ impl Session {
     pub(crate) fn policy_agent(&self) -> bool {
         self.policy.scopes.last().is_some_and(|s| s.kind.is_agent())
     }
+    /// Whether the active scope's calls are a model's own ([`Kind::model_written`]): refused,
+    /// rather than run without them, when they give keys a command or tool doesn't read.
+    pub(crate) fn policy_model_written(&self) -> bool {
+        self.policy.scopes.last().is_some_and(|s| s.kind.model_written())
+    }
+    /// Whether the command running now is the root operation (not a step of a task, script,
+    /// notebook or plugin, and not a nested call made by another command's code).
+    pub(crate) fn policy_top_level(&self) -> bool {
+        self.policy.nodes.len() == 1 && self.depth == 1 && !self.task_running
+    }
     /// Only the native user scope may record executable-content provenance.
     pub(crate) fn policy_user(&self) -> bool {
         self.policy.scopes.last().is_none_or(|s| matches!(s.kind, Kind::User))
@@ -565,6 +577,18 @@ impl Session {
     /// Read-only planning and the one engine decision for this call.
     pub fn review(&self, scope: &Scope, call: &Call) -> Outcome {
         let result = (|| {
+            // A model's call or script with keys it doesn't read is refused before anyone is asked
+            // about it.
+            if scope.kind.model_written() {
+                let refused = match &call.kind {
+                    CallKind::Command { id, params } => self.unread_refusal(id, params),
+                    CallKind::Script(script) => self.unread_script_refusal(script),
+                    CallKind::Adapter { .. } => None,
+                };
+                if let Some(refused) = refused {
+                    return Err(refused);
+                }
+            }
             let node = self.call_node(scope, call)?;
             let context = DecisionContext::default();
             let full_access = scope.access_level() == Some(AssistantAccess::Full);
@@ -721,6 +745,12 @@ impl Session {
         match &call.kind {
             CallKind::Command { .. } => Err("a command runs by its id".into()),
             CallKind::Script(script) => {
+                // A model's script is refused whole before policy or line 1 runs, matching commands.
+                if self.policy_model_written()
+                    && let Some(why) = self.unread_script_refusal(script)
+                {
+                    return Err(why);
+                }
                 // The MCP vehicle is not the reserved script.run command; its lines use the seam.
                 let node = self.call_node(&self.scope(), call)?;
                 let decision = node.decision(self, &self.scope())?;
@@ -731,7 +761,7 @@ impl Session {
                 // Its lines run nested: what they couldn't read as true or false is said here (#1600).
                 let result = self.with_unread_bools(Some("script.run"), |s| {
                     s.with_node(node, |s| {
-                        s.guarded("Run Script", true, |s| crate::cmd::workflows::run_script(s, &json!({"script":script})))
+                        s.guarded("Run Script", true, |s| crate::cmd::workflows::run_script_as(s, &json!({"script":script}), true))
                     })
                 });
                 // Not a command, so no `command_epilogue`: its lines' declaration check is raised here.

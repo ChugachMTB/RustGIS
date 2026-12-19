@@ -1680,12 +1680,14 @@ pub(crate) fn place_shapefile(
             }
             if let Err(e) = std::fs::rename(target, &bak) {
                 let _ = std::fs::remove_file(&bak);
+                #[cfg(windows)]
+                let e = classify_windows_directory_replace_error(e, target);
                 result = Err(e);
                 break;
             }
             backups.push((bak, target.clone()));
         }
-        if let Err(e) = std::fs::rename(tmp, target) {
+        if let Err(e) = rename_file(tmp, target) {
             result = Err(e);
             break;
         }
@@ -2301,13 +2303,31 @@ impl StagedWrite {
             {
                 std::fs::set_permissions(tmp, mode)?;
             }
-            std::fs::rename(tmp, &self.path)?;
+            rename_file(tmp, &self.path)?;
             self.tmp = None;
             (self.reserved, self.folder) = (None, None);
             sync_folder(&self.path);
         }
         Ok(())
     }
+}
+
+/// Installs a staged regular file at `to`. On Windows, renaming a file over an existing directory
+/// fails with `ERROR_ACCESS_DENIED` (`PermissionDenied`); reclassify that case as
+/// [`std::io::ErrorKind::IsADirectory`] so callers do not report it as a permission refusal.
+pub(crate) fn rename_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let result = std::fs::rename(from, to);
+    #[cfg(windows)]
+    let result = result.map_err(|error| classify_windows_directory_replace_error(error, to));
+    result
+}
+
+#[cfg(any(windows, test))]
+fn classify_windows_directory_replace_error(error: std::io::Error, path: &Path) -> std::io::Error {
+    if error.kind() == std::io::ErrorKind::PermissionDenied && std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        return std::io::Error::new(std::io::ErrorKind::IsADirectory, format!("destination is a directory ({error})"));
+    }
+    error
 }
 
 impl Drop for StagedWrite {
@@ -4878,7 +4898,7 @@ const LAT_WORLD: &[&str] = &[
 const X_NAMES: &[&str] = &["easting", "point_x", "xcoord", "x_coord"];
 const Y_NAMES: &[&str] = &["northing", "point_y", "ycoord", "y_coord"];
 /// Columns that may hold WKT geometry.
-const WKT_NAMES: &[&str] = &["wkt", "geometry", "geom", "the_geom", "wkb_geometry", "shape", "ewkt"];
+const WKT_NAMES: &[&str] = &["wkt", "wkt_geom", "geometry", "geom", "the_geom", "wkb_geometry", "shape", "ewkt"];
 
 /// How to read a delimited text file; everything left out is found from the file.
 #[derive(Clone, Debug, Default)]
@@ -4949,6 +4969,44 @@ fn found_non_geographic_xy(headers: &[String]) -> Option<(usize, usize)> {
 /// header order. With no planar pair, retain the ordinary named-pair fallback.
 fn found_projected_xy(headers: &[String]) -> Option<(usize, usize)> {
     found_planar_xy(headers).or_else(|| found_geographic_xy(headers))
+}
+
+/// Finds all distinct complete coordinate pairs in `headers` other than `picked` so the import
+/// notice names every candidate pair that was not chosen (#2643).
+fn inferred_other_xy_pairs(headers: &[String], picked: (usize, usize)) -> Vec<(usize, usize)> {
+    let find = |name: &str| headers.iter().position(|h| h.trim().eq_ignore_ascii_case(name));
+    let alias = |names: &[&str]| headers.iter().position(|h| names.iter().any(|name| h.trim().eq_ignore_ascii_case(name)));
+    let exact_xy = find("x").zip(find("y"));
+    let mut others = Vec::new();
+    let mut push_pair = |pair: (usize, usize)| {
+        if pair != picked && !others.contains(&pair) {
+            others.push(pair);
+        }
+    };
+    if let Some(geo) = found_geographic_xy(headers) {
+        push_pair(geo);
+    }
+    if let Some(xy) = exact_xy {
+        push_pair(xy);
+    }
+    let mut any_alias = false;
+    for (&xn, &yn) in X_NAMES.iter().zip(Y_NAMES.iter()) {
+        if let Some(pair) = find(xn).zip(find(yn)) {
+            any_alias = true;
+            push_pair(pair);
+        }
+    }
+    if !any_alias && let Some(pair) = alias(X_NAMES).zip(alias(Y_NAMES)) {
+        any_alias = true;
+        push_pair(pair);
+    }
+    if exact_xy.is_none()
+        && !any_alias
+        && let Some(pair) = found_planar_xy(headers)
+    {
+        push_pair(pair);
+    }
+    others
 }
 
 /// Finds both axes among planar aliases and generic X/Y names.
@@ -5802,12 +5860,16 @@ where
     if wkt_given.is_some() && (x.is_some() || y.is_some()) {
         return Err(DataError::Format("give x and y columns, or a WKT column, not both".into()));
     }
-    let (x, y) = match (x, y) {
-        (Some(x), Some(y)) => (Some(x), Some(y)),
+    let (x, y, inferred_other_pairs) = match (x, y) {
+        (Some(x), Some(y)) => (Some(x), Some(y), Vec::new()),
         (None, None) if wkt_given.is_none() => {
-            if opts.crs.is_none_or(Crs::is_geographic) { found_xy_in_rows(headers, rows)? } else { found_projected_xy(headers) }.unzip()
+            let picked =
+                if opts.crs.is_none_or(Crs::is_geographic) { found_xy_in_rows(headers, rows)? } else { found_projected_xy(headers) };
+            let others = picked.map_or_else(Vec::new, |p| inferred_other_xy_pairs(headers, p));
+            let (px, py) = picked.unzip();
+            (px, py, others)
         }
-        (None, None) => (None, None),
+        (None, None) => (None, None, Vec::new()),
         _ => return Err(DataError::Format("give both the x and the y column".into())),
     };
     let xy = x.zip(y);
@@ -5820,7 +5882,29 @@ where
     let coordinate_note_len = coordinate_names.as_ref().map_or(0, |(bytes, _)| {
         bytes.saturating_add(UNMATCHED_COORDINATES_PREFIX.len()).saturating_add(UNMATCHED_COORDINATES_SUFFIX.len())
     });
-    let coordinate_note_bytes = allocation_block(coordinate_note_len);
+    let ambiguity_note = match xy {
+        Some((px, py)) if !inferred_other_pairs.is_empty() => {
+            let others: Vec<String> = inferred_other_pairs
+                .iter()
+                .filter_map(|&(ox, oy)| {
+                    let (ox_name, oy_name) = (headers.get(ox)?, headers.get(oy)?);
+                    Some(format!("'{}' and '{}'", quoted_value(ox_name.trim()), quoted_value(oy_name.trim())))
+                })
+                .collect();
+            match (headers.get(px), headers.get(py)) {
+                (Some(px_name), Some(py_name)) if !others.is_empty() => Some(format!(
+                    "used '{}' and '{}' for point coordinates (the file also has {})",
+                    quoted_value(px_name.trim()),
+                    quoted_value(py_name.trim()),
+                    others.join("; "),
+                )),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let coordinate_note_bytes = allocation_block(coordinate_note_len)
+        .saturating_add(ambiguity_note.as_ref().map_or(0, |n| allocation_block(n.len()).saturating_add(size_of::<crate::loss::Note>())));
     let mut counts: [Vec<usize>; CSV_LOSS_COUNTS] = std::array::from_fn(|_| Vec::new());
     let mut csv_fixed = if let Some(budget) = &csv_budget {
         let first_row = rows.first().map(TextRow::heap_bytes);
@@ -5905,6 +5989,9 @@ where
     if let Some((_, names)) = coordinate_names {
         let note = try_header_list(UNMATCHED_COORDINATES_PREFIX, names, UNMATCHED_COORDINATES_SUFFIX, coordinate_note_len)?;
         report.messages.push(note);
+    }
+    if let Some(note) = ambiguity_note {
+        report.messages.push(crate::loss::Note::plain(note));
     }
     if malformed > 0 {
         report
@@ -7884,21 +7971,14 @@ fn charge_retained_with<'a>(layers: impl IntoIterator<Item = &'a Dataset>, extra
     Ok(())
 }
 
-/// What a layer read whole keeps, for [`charge_retained`].
+/// What a layer read whole keeps, for [`charge_retained`]: each value as it is kept, so a number
+/// kept typed counts its 8 bytes.
 fn retained_cost(ds: &Dataset) -> usize {
     let fields = ds.fields.iter().fold(0usize, |sum, f| sum.saturating_add(std::mem::size_of::<Field>()).saturating_add(f.name.capacity()));
     ds.features.rows().fold(fields.saturating_mul(2), |sum, f| {
         let coords = f.geometry().map_or(0, |g| g.coord_count().saturating_mul(std::mem::size_of::<crate::Coord>()));
-        let width = f.values().len();
-        let row = (0..width).filter_map(|i| f.stored_value(i)).fold(
-            std::mem::size_of::<crate::Feature>().saturating_add(coords).saturating_add(width.saturating_mul(std::mem::size_of::<Value>())),
-            |row, value| {
-                row.saturating_add(match value {
-                    Value::Text(s) => s.capacity(),
-                    _ => 0,
-                })
-            },
-        );
+        let row = (0..f.values().len())
+            .fold(std::mem::size_of::<crate::Feature>().saturating_add(coords), |row, i| row.saturating_add(f.kept_bytes(i)));
         sum.saturating_add(row.saturating_mul(2))
     })
 }
@@ -8051,7 +8131,7 @@ fn read_dbf(
     ds.features = builder.finish();
     report.messages.extend(deleted_records_note(name, left_out, false));
     dbf_notices(&ds, &mut report, &counts);
-    integral_numeric_to_integer(&mut ds, &decimals);
+    integral_numeric_to_integer(&mut ds, &decimals, Some(*budget));
     match report.skipped {
         0 => {}
         1 => report.messages.push(crate::loss::Note::loss(
@@ -8505,7 +8585,7 @@ pub(crate) fn read_shapefile_parts_with_encoding(
     if ds.geometry_type == GeometryType::None {
         ds.geometry_type = if not_numbers > 0 && source_kind != GeometryType::None { source_kind } else { header_kind };
     }
-    integral_numeric_to_integer(&mut ds, &decimals);
+    integral_numeric_to_integer(&mut ds, &decimals, None);
     // Held in its own system when it has one RustGIS converts; only coordinates read as
     // longitude/latitude are checked for being so.
     if let Some(c) = ds.crs.filter(|_| to_lonlat.is_some()) {
@@ -8584,8 +8664,9 @@ pub(crate) fn shapefile_crs(prj: Option<&str>, report: &mut ReadReport) -> Resul
 
 /// A dBASE Numeric column with no decimals declared whose values are all whole numbers
 /// within ±9.0e15 is read as Integer. A column with decimals declared (decimals > 0)
-/// remains Double.
-fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8]) {
+/// remains Double. The values changed are typed again within `scratch` bytes (if given): what the
+/// read has left.
+fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8], scratch: Option<usize>) {
     const LIMIT: f64 = 9.0e15;
     for fi in 0..ds.fields.len() {
         if ds.fields.get(fi).map(|f| f.ty) != Some(FieldType::Double) {
@@ -8607,7 +8688,7 @@ fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8]) {
             f.ty = FieldType::Integer;
         }
         ds.features
-            .try_each_value_mut(fi, |_, v| {
+            .try_each_value_mut_within(fi, scratch, |_, v| {
                 if let Value::Float(x) = *v {
                     *v = Value::Int(x as i64);
                 }
@@ -11236,10 +11317,10 @@ mod tests {
             ds
         };
         let mut missing = layer();
-        integral_numeric_to_integer(&mut missing, &[]);
+        integral_numeric_to_integer(&mut missing, &[], None);
         assert_eq!(missing.fields[0].ty, FieldType::Double);
         let mut none_declared = layer();
-        integral_numeric_to_integer(&mut none_declared, &[0]);
+        integral_numeric_to_integer(&mut none_declared, &[0], None);
         assert_eq!(none_declared.fields[0].ty, FieldType::Integer);
     }
 
@@ -11825,9 +11906,48 @@ mod tests {
         std::fs::create_dir(&destination)?;
         let marker = destination.join("keep.txt");
         std::fs::write(&marker, b"keep destination contents")?;
-        assert!(write_atomic(&destination, b"must not replace directory").is_err());
+        let error = write_atomic(&destination, b"must not replace directory").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::IsADirectory, "{error}");
+        assert_eq!(crate::error::ErrorCode::of_io(&error), None, "{error}");
         assert_eq!(std::fs::read(marker)?, b"keep destination contents");
         assert_eq!(std::fs::read_dir(&root)?.count(), 1, "failed install left a staging file");
+        std::fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn windows_directory_replace_permission_denied_is_reclassified_as_is_a_directory() -> std::io::Result<()> {
+        use crate::error::ErrorCode;
+        use std::io::{Error, ErrorKind};
+
+        let root = temp_beside(&std::env::temp_dir().join("rustgis-win-dir-replace"))?;
+        std::fs::create_dir(&root)?;
+        let directory = root.join("folder.tif");
+        std::fs::create_dir(&directory)?;
+        let file = root.join("file.tif");
+        std::fs::write(&file, b"kept")?;
+        let missing = root.join("missing.tif");
+
+        let denied = || Error::new(ErrorKind::PermissionDenied, "Access is denied. (os error 5)");
+
+        let dir_err = classify_windows_directory_replace_error(denied(), &directory);
+        assert_eq!(dir_err.kind(), ErrorKind::IsADirectory, "{dir_err}");
+        assert_eq!(ErrorCode::of_io(&dir_err), None, "{dir_err}");
+        assert!(dir_err.to_string().contains("directory"), "{dir_err}");
+        assert!(dir_err.to_string().contains("Access is denied"), "{dir_err}");
+
+        let file_err = classify_windows_directory_replace_error(denied(), &file);
+        assert_eq!(file_err.kind(), ErrorKind::PermissionDenied, "{file_err}");
+        assert_eq!(ErrorCode::of_io(&file_err), Some(ErrorCode::PermissionDenied), "{file_err}");
+
+        let missing_err = classify_windows_directory_replace_error(denied(), &missing);
+        assert_eq!(missing_err.kind(), ErrorKind::PermissionDenied, "{missing_err}");
+        assert_eq!(ErrorCode::of_io(&missing_err), Some(ErrorCode::PermissionDenied), "{missing_err}");
+
+        let full = Error::new(ErrorKind::StorageFull, "disk full");
+        let full_err = classify_windows_directory_replace_error(full, &directory);
+        assert_eq!(full_err.kind(), ErrorKind::StorageFull, "{full_err}");
+        assert_eq!(ErrorCode::of_io(&full_err), Some(ErrorCode::StorageFull), "{full_err}");
+
         std::fs::remove_dir_all(root)
     }
 
@@ -12550,6 +12670,29 @@ mod tests {
         assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["v"]);
     }
 
+    /// `wkt_geom` is the WKT column's name in features copied as text from QGIS, and in files made from them (#5012).
+    #[test]
+    fn a_wkt_geom_column_places_the_features() {
+        use crate::raster::Crs;
+        // As data.gov.tw publishes it (dataset 73231): a byte-order mark, CRLF and TWD97 / TM2 metres.
+        let text = "\u{feff}wkt_geom,MARKID\r\nPoint (305701.83600000012665987 2773003.04199999943375587),A0000011326\r\n";
+        let crs = Crs::parse("EPSG:3826").unwrap();
+        assert_eq!(csv_columns(text, None, Some(crs)).unwrap().wkt.as_deref(), Some("wkt_geom"));
+        let (ds, rep) = read_csv_with(text, "t", &CsvOptions { crs: Some(crs), ..CsvOptions::default() }).unwrap();
+        assert!(rep.messages.is_empty(), "{:?}", rep.messages);
+        assert_eq!(ds.geometry_type, GeometryType::Point);
+        assert_eq!(ds.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["MARKID"]);
+        let ds = ds.in_lonlat().unwrap().into_owned();
+        let Some(Geometry::Point(c)) = &ds.features[0].geometry else { panic!() };
+        assert!((c.x - 121.552113).abs() < 1e-6 && (c.y - 25.064208).abs() < 1e-6, "{c:?}");
+        // Tab-separated, as the clipboard holds it.
+        let (ds, _) = read_csv("wkt_geom\tid\nPoint (5 6)\t9\n", "t").unwrap();
+        assert_eq!(ds.geometry_type, GeometryType::Point);
+        // The name alone isn't enough: other text stays a field of a table.
+        let (ds, _) = read_csv("wkt_geom,id\nsee the map,9\n", "t").unwrap();
+        assert_eq!((ds.geometry_type, ds.fields.len()), (GeometryType::None, 2));
+    }
+
     /// Counts affected input values once, even when loss happens at several nesting levels.
     #[test]
     fn wkt_collection_losses_are_said_without_changing_retained_data() {
@@ -13065,7 +13208,12 @@ mod tests {
             let text = format!("X,Y,{lon},{lat}\n500000,3800000,-89.9,35.1\n");
             let (ds, report) = read_csv(&text, "mixed").unwrap();
             assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-89.9, 35.1))), "{lon}/{lat}");
-            assert!(report.messages.is_empty(), "{:?}", report.messages);
+            assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+            assert!(
+                report.messages[0].loss.is_none() && report.messages[0].contains("the file also has 'X' and 'Y'"),
+                "{:?}",
+                report.messages
+            );
             let c = csv_columns(&text, None, None).unwrap();
             assert_eq!((c.x.as_deref(), c.y.as_deref()), (Some(lon), Some(lat)));
         }
@@ -13074,7 +13222,12 @@ mod tests {
         let (ds, report) = read_csv_with(text, "projected", &opts).unwrap();
         let Some(Geometry::Point(p)) = ds.in_lonlat().unwrap().features[0].geometry else { panic!("point") };
         assert!((p.x - 0.00898315).abs() < 1e-7 && (p.y - 0.0179663).abs() < 1e-7);
-        assert!(report.messages.is_empty());
+        assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+        assert!(
+            report.messages[0].loss.is_none() && report.messages[0].contains("the file also has 'Longitude' and 'Latitude'"),
+            "{:?}",
+            report.messages
+        );
         for crs in [Crs::WebMercator, Crs::parse("EPSG:2263").unwrap(), Crs::parse("+proj=merc +datum=WGS84 +units=m").unwrap()] {
             let c = csv_columns(text, None, Some(crs)).unwrap();
             assert_eq!((c.x.as_deref(), c.y.as_deref()), (Some("X"), Some("Y")));
@@ -13087,7 +13240,12 @@ mod tests {
             let Some(Geometry::Point(p)) = ds.features[0].geometry else { panic!("point") };
             assert!((p.x + 89.9).abs() < 1e-10 && (p.y - 35.1).abs() < 1e-10);
             assert_eq!(report.skipped, 0);
-            assert!(report.messages.is_empty(), "{:?}", report.messages);
+            assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+            assert!(
+                report.messages[0].loss.is_none() && report.messages[0].contains("the file also has 'X' and 'Y'"),
+                "{:?}",
+                report.messages
+            );
         }
         let opts = CsvOptions { x: Some("X".into()), y: Some("Y".into()), ..Default::default() };
         assert_eq!(
@@ -13125,12 +13283,18 @@ mod tests {
             assert_eq!((columns.x, columns.y), (None, None));
         }
 
-        for text in
-            ["id,PROPX,PROPY,Latitude,Longtitude\n1,570000,160000,44.95,-93.10\n", "X,Latitude,Longtitude,Y\n570000,44.95,-93.10,160000\n"]
-        {
+        for (text, has_both) in [
+            ("id,PROPX,PROPY,Latitude,Longtitude\n1,570000,160000,44.95,-93.10\n", false),
+            ("X,Latitude,Longtitude,Y\n570000,44.95,-93.10,160000\n", true),
+        ] {
             let (dataset, report) = read_csv(text, "permits").unwrap();
             assert_eq!(dataset.features[0].geometry, Some(Geometry::Point(Coord::new(-93.10, 44.95))));
-            assert!(report.messages.is_empty(), "{:?}", report.messages);
+            if has_both {
+                assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+                assert!(report.messages[0].loss.is_none() && report.messages[0].contains("the file also has 'X' and 'Y'"));
+            } else {
+                assert!(report.messages.is_empty(), "{:?}", report.messages);
+            }
             let columns = csv_columns(text, None, None).unwrap();
             assert_eq!((columns.x.as_deref(), columns.y.as_deref()), (Some("Longtitude"), Some("Latitude")));
         }
@@ -13263,9 +13427,15 @@ mod tests {
                 let Some(Geometry::Point(point)) = dataset.in_lonlat().unwrap().features[0].geometry else { panic!("point") };
                 assert!((point.x - 1.0).abs() < 1e-10 && (point.y - 2.0).abs() < 1e-10, "{point:?}");
                 assert_eq!(report.skipped, 0);
-                assert!(report.messages.is_empty(), "{:?}", report.messages);
+                assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+                assert!(
+                    report.messages[0].loss.is_none() && report.messages[0].contains("the file also has 'Longitude' and 'Latitude'"),
+                    "{:?}",
+                    report.messages
+                );
                 let opts = CsvOptions { x: Some("Longitude".into()), y: Some("Latitude".into()), ..opts };
-                let (explicit, _) = read_csv_with(&text, "explicit", &opts).unwrap();
+                let (explicit, explicit_report) = read_csv_with(&text, "explicit", &opts).unwrap();
+                assert!(explicit_report.messages.is_empty(), "explicit picks must stay quiet: {:?}", explicit_report.messages);
                 let Some(Geometry::Point(point)) = explicit.in_lonlat().unwrap().features[0].geometry else { panic!("point") };
                 assert!(point.x.abs() < 0.001 && point.y.abs() < 0.001, "explicit selection must win: {point:?}");
             }
@@ -13326,7 +13496,12 @@ mod tests {
             let points: Vec<_> = dataset.features.into_iter().map(|feature| feature.geometry).collect();
             assert_eq!(points, [Some(Geometry::Point(Coord::new(10.0, 20.0))), Some(Geometry::Point(Coord::new(11.0, 21.0)))], "{text}");
             assert_eq!(report.skipped, 0);
-            assert!(report.messages.is_empty(), "{:?}", report.messages);
+            assert_eq!(report.messages.len(), 1, "{:?}", report.messages);
+            assert!(
+                report.messages[0].loss.is_none() && report.messages[0].contains("the file also has 'Longitude' and 'Latitude'"),
+                "{:?}",
+                report.messages
+            );
         }
     }
 
@@ -13382,15 +13557,19 @@ mod tests {
                 let bytes = if name.ends_with(".gz") { gzip_csv(text.as_bytes()) } else { text.as_bytes().to_vec() };
                 let path = dir.path().join(name);
                 std::fs::write(&path, &bytes).unwrap();
-                for (ds, report) in
-                    [read_bytes(name, &bytes).unwrap(), read_path(&path).unwrap(), read_delimited_bytes(name, &bytes, &dialog).unwrap()]
-                {
+                for (explicit, (ds, report)) in [
+                    (false, read_bytes(name, &bytes).unwrap()),
+                    (false, read_path(&path).unwrap()),
+                    (true, read_delimited_bytes(name, &bytes, &dialog).unwrap()),
+                ] {
                     assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-89.9, 35.1))), "{name}");
+                    let non_pair: Vec<_> = report.messages.iter().filter(|m| !m.contains("the file also has")).collect();
+                    assert_eq!(report.messages.len() - non_pair.len(), usize::from(!explicit), "{name}: {:?}", report.messages);
                     if ds.features.len() == 2 {
-                        assert_eq!(report.messages.len(), 1, "{name}: {:?}", report.messages);
-                        assert!(report.messages[0].contains("1 row was placed at 0,0"));
+                        assert_eq!(non_pair.len(), 1, "{name}: {:?}", report.messages);
+                        assert!(non_pair[0].contains("1 row was placed at 0,0"));
                     } else {
-                        assert!(report.messages.is_empty(), "{name}: {:?}", report.messages);
+                        assert!(non_pair.is_empty(), "{name}: {:?}", report.messages);
                     }
                 }
             }
@@ -15094,6 +15273,21 @@ mod tests {
         let allowance = retained_cost(&rows_only) + 1024;
         let e = read_zip_budget("books.zip", &zip, None, &mut { allowance }).unwrap_err().to_string();
         assert!(e.contains("a.xlsx") && e.contains("memory budget"), "{e}");
+    }
+
+    /// A layer's numbers kept typed count 8 bytes each against a zip's allowance, not a value's 24,
+    /// and a column with an empty row its bit a row.
+    #[test]
+    fn retained_cost_counts_numbers_as_they_are_kept() {
+        let n = crate::columns::PART;
+        let fields = vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Double)];
+        let mut ds = Dataset::new("n", GeometryType::None, fields.clone());
+        let a = |i: usize| if i == 0 { Value::Null } else { Value::Int(i as i64) };
+        ds.features = crate::Features::from(
+            (0..n).map(|i| crate::Feature::new(i as u64 + 1, None, vec![a(i), Value::Float(i as f64)])).collect::<Vec<_>>(),
+        );
+        let schema = fields.iter().map(|f| size_of::<Field>() + f.name.capacity()).sum::<usize>() * 2;
+        assert_eq!(retained_cost(&ds), schema + (n * (size_of::<crate::Feature>() + 2 * size_of::<i64>()) + n / 8) * 2);
     }
 
     /// A zipped workbook of several sheets names the member and says how to pick another sheet
@@ -16816,5 +17010,69 @@ mod tests {
         let corrupt_shx = five_points_with_header_words(dir.path(), "corrupt_shx", 50);
         std::fs::write(corrupt_shx.with_extension("shx"), [0u8; 10]).unwrap();
         assert!(read_shapefile_in(&corrupt_shx, "corrupt_shx", None).is_err());
+    }
+
+    #[test]
+    fn csv_dual_coord_pairs_reports_inferred_pair_and_single_pair_stays_quiet() {
+        let single = "lon,lat,name\n-83.9,35.9,Knoxville\n";
+        let (_, clean_report) = read_csv_with(single, "pts", &CsvOptions::default()).unwrap();
+        assert!(
+            clean_report.messages.iter().all(|m| !m.contains("for point coordinates")),
+            "single pair must not emit dual-pair notice: {:?}",
+            clean_report.messages
+        );
+
+        let dual = "Longitude,Latitude,X,Y\n-83.9,35.9,500000,4000000\n";
+        let (_, geo_report) = read_csv_with(dual, "dual", &CsvOptions::default()).unwrap();
+        assert!(
+            geo_report.messages.iter().any(|m| m.loss.is_none() && m.contains("used 'Longitude' and 'Latitude' for point coordinates")),
+            "geographic inference must name chosen pair: {:?}",
+            geo_report.messages
+        );
+
+        let proj_opts = CsvOptions { crs: Some(Crs::Epsg(32617)), ..Default::default() };
+        let (_, proj_report) = read_csv_with(dual, "dual", &proj_opts).unwrap();
+        assert!(
+            proj_report.messages.iter().any(|m| m.loss.is_none() && m.contains("used 'X' and 'Y' for point coordinates")),
+            "projected inference must prefer and name X/Y: {:?}",
+            proj_report.messages
+        );
+
+        let triple = "Longitude,Latitude,X,Y,Easting,Northing\n-83.9,35.9,500000,4000000,500001,4000001\n";
+        let (_, triple_geo) = read_csv_with(triple, "triple", &CsvOptions::default()).unwrap();
+        assert!(
+            triple_geo.messages.iter().any(|m| {
+                m.loss.is_none()
+                    && m.contains("used 'Longitude' and 'Latitude' for point coordinates")
+                    && m.contains("'X' and 'Y'")
+                    && m.contains("'Easting' and 'Northing'")
+            }),
+            "geographic inference must name all unpicked candidate pairs: {:?}",
+            triple_geo.messages
+        );
+        let (_, triple_proj) = read_csv_with(triple, "triple", &proj_opts).unwrap();
+        assert!(
+            triple_proj.messages.iter().any(|m| {
+                m.loss.is_none()
+                    && m.contains("used 'X' and 'Y' for point coordinates")
+                    && m.contains("'Longitude' and 'Latitude'")
+                    && m.contains("'Easting' and 'Northing'")
+            }),
+            "projected inference must name all unpicked candidate pairs: {:?}",
+            triple_proj.messages
+        );
+
+        let multi_alias = "Longitude,Latitude,Easting,Northing,point_x,point_y\n-83.9,35.9,10,20,11,21\n";
+        let (_, alias_report) = read_csv_with(multi_alias, "multi_alias", &CsvOptions::default()).unwrap();
+        assert!(
+            alias_report.messages.iter().any(|m| {
+                m.loss.is_none()
+                    && m.contains("used 'Longitude' and 'Latitude' for point coordinates")
+                    && m.contains("'Easting' and 'Northing'")
+                    && m.contains("'point_x' and 'point_y'")
+            }),
+            "geographic inference must list every complete planar alias pair: {:?}",
+            alias_report.messages
+        );
     }
 }
