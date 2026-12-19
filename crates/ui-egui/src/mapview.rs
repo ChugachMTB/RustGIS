@@ -1578,8 +1578,8 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
             app.map.stream_wait = None;
         }
         app.map.stream_waiting = false;
-        if let Some((_, done)) = app.map.tilt_settle.take() {
-            app.session.map_mut().adopt_caches(&done.map);
+        if let Some((k, done)) = app.map.tilt_settle.take() {
+            take_back(app, k, &done);
         } else if app.map.tilt_settle.busy() {
             app.map.tilt_settle.cancel();
         }
@@ -1609,7 +1609,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     if settling {
         let same_view = |a: Key, b: Key| Key { tiles: b.tiles, sources: b.sources, ..a } == b;
         if let Some((k, done)) = app.map.tilt_settle.take() {
-            app.session.map_mut().adopt_caches(&done.map);
+            take_back(app, k, &done);
             // A frame of this view that couldn't be drawn isn't tried again: nothing is to fill.
             // (One stopped part-way just wasn't wanted any more.)
             if same_view(k, key) && done.rendered.is_none() && !done.cancelled && done.archives.current([&done.map]) {
@@ -1771,7 +1771,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     let mut declined_now = false;
     if (flat_settle || turned_off) && interacting && !app.map.motion_dropped {
         if let Some((k, done)) = app.map.motion_frame.take() {
-            app.session.map_mut().adopt_caches(&done.map);
+            take_back(app, k, &done);
             if k.map == key.map
                 && k.rev == key.rev
                 && k.size == key.size
@@ -1805,8 +1805,14 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 }
             }
         }
-    } else if let Some((_, done)) = app.map.motion_frame.take() {
-        app.session.map_mut().adopt_caches(&done.map);
+    } else if let Some((k, done)) = app.map.motion_frame.take() {
+        // Not its lock while a settle job draws: that job (started this pass) was copied without
+        // one, takes its own and is the frame shown next; this one's would lock other places.
+        if app.map.tilt_settle.busy() {
+            app.session.map_mut().adopt_caches(&done.map);
+        } else {
+            take_back(app, k, &done);
+        }
         app.map.motion_dropped = false;
     } else if app.map.motion_frame.busy() {
         app.map.motion_frame.cancel();
@@ -6274,6 +6280,47 @@ fn awaits_rows(map: &rustgis_engine::map::Map) -> bool {
         .iter()
         .filter(|l| map.draws_at(l, scale))
         .any(|l| l.source.as_ref().is_some_and(|s| s.is_pending() && s.chunk_source().is_none()))
+}
+
+/// Takes back what a worker drew on its copy of the map (`done`, the frame keyed `key`): the caches
+/// it filled, and the label lock it took (#4607: the first frame drawn while labels are locked
+/// takes it). The lock only while nothing changed since the copy was made: the same revision (no
+/// command ran, so the live lock is still empty and the copy's was the worker's own), the same map
+/// and what is drawn the same (`shown_layers`: rows taken in since aren't in the copy, and would
+/// have no label). Rows still on their way, or to be read again after a failed read, aren't waited
+/// for: features they bring have no label while the lock holds, and a notice says so.
+fn take_back(app: &mut RustGisApp, key: Key, done: &crate::tilt_settle::Done) {
+    app.session.map_mut().adopt_caches(&done.map);
+    if key.rev != app.session.revision || key.map != app.session.map().instance_id() || key.shown != shown_layers(&app.session) {
+        return;
+    }
+    if !app.session.map_mut().adopt_label_lock(&done.map) {
+        return;
+    }
+    let loading = labels_still_loading(&done.map, &done.view.camera);
+    if !loading.is_empty() {
+        let text = crate::i18n::fmt(
+            "Labels were locked while these layers were still loading or couldn't be read: {layers}. Features that arrive later have no label; turn Lock off and on once they have loaded.",
+            &[("layers", &loading.join(", "))],
+        );
+        app.session.say(rustgis_engine::data::loss::Note::loss(rustgis_engine::data::loss::LossCode::DroppedLockedLabel, text));
+    }
+}
+
+/// The labelled layers of `drawn`, drawn at `camera`'s scale from the rows read for the view, whose
+/// read was still on its way or had failed: a lock taken from it has no label for the rows they
+/// bring later. Judged on the copy as it was drawn, not the live map, which may have moved on.
+/// (A label class's own range isn't judged: at worst the notice names a layer that lost none.)
+fn labels_still_loading(drawn: &rustgis_engine::map::Map, camera: &Camera) -> Vec<String> {
+    let scale = drawn.ground_res_at(camera) / rustgis_engine::geom::PIXEL_M;
+    drawn
+        .layers
+        .iter()
+        .filter(|l| drawn.draws_at(l, scale))
+        .filter(|l| l.labels.enabled && (l.labels.default.visible || l.labels.classes.iter().any(|c| c.visible)))
+        .filter(|l| l.source.as_ref().is_some_and(|s| s.chunk_source().is_none() && (s.is_pending() || s.error.is_some())))
+        .map(|l| l.name.clone())
+        .collect()
 }
 
 /// Whether the view's read of a layer drawn from its whole file failed, for its next draw to clear

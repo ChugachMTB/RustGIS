@@ -5412,6 +5412,24 @@ impl Map {
             }
         }
     }
+
+    /// Takes the label lock a copy of this map took as it was drawn (#4607): where labels are
+    /// locked and no lock is held yet, the first frame drawn takes one, and a frame drawn on a
+    /// copy (off the UI thread) takes it into the copy. The caller makes sure nothing drawn has
+    /// changed since the copy was made, so its lock covers what this map holds. Kept when this
+    /// map holds one already; not taken while labels are unlocked or paused, or when the copy's
+    /// label switches differ. Returns whether it was taken.
+    pub fn adopt_label_lock(&mut self, drawn: &Map) -> bool {
+        let wanted = self.label_display.locked && !self.label_display.paused && drawn.label_display == self.label_display;
+        if !wanted || self.label_lock.is_some() || drawn.label_lock.is_none() {
+            return false;
+        }
+        // Cloned: the copy may be drawn again (a scene the GPU declined is drawn on the CPU).
+        self.label_lock.clone_from(&drawn.label_lock);
+        self.label_lock_line_anchors.clone_from(&drawn.label_lock_line_anchors);
+        true
+    }
+
     pub fn layer_by_name(&self, name: &str) -> Option<&Layer> {
         self.layers.iter().find(|l| l.name.eq_ignore_ascii_case(name))
     }
@@ -7622,6 +7640,44 @@ mod tests {
         m.layer_mut(id).unwrap().touch_geometry();
         m.adopt_caches(&copy);
         assert!(!m.layer(id).unwrap().is_cached("mercator"));
+    }
+
+    /// #4607: the lock a copy took as it was drawn, with its line anchors, where labels are
+    /// locked and none is held yet; never over a lock held, nor while unlocked, paused, or with
+    /// the copy's switches different.
+    #[test]
+    fn a_map_takes_the_lock_its_copy_took() {
+        let key: LabelKey = (1, 2, 3, 4);
+        let mut live = Map::new("m");
+        live.label_display.locked = true;
+        let mut copy = live.clone();
+        copy.label_lock = Some(vec![(key, LockedPlace::default())]);
+        copy.label_lock_line_anchors.insert(key, Coord::new(1.0, 2.0));
+        let mut m = live.clone();
+        assert!(m.adopt_label_lock(&copy));
+        assert_eq!(m.label_lock, copy.label_lock);
+        assert_eq!(m.label_lock_line_anchors, copy.label_lock_line_anchors);
+        // A lock held already is kept.
+        let mut m = live.clone();
+        m.label_lock = Some(Vec::new());
+        assert!(!m.adopt_label_lock(&copy));
+        assert_eq!(m.label_lock, Some(Vec::new()));
+        assert!(m.label_lock_line_anchors.is_empty());
+        // Unlocked, paused, or switches that differ: none taken.
+        for change in [
+            |m: &mut Map| m.label_display.locked = false,
+            |m: &mut Map| m.label_display.paused = true,
+            |m: &mut Map| m.label_display.show_unplaced = true,
+        ] {
+            let mut m = live.clone();
+            change(&mut m);
+            assert!(!m.adopt_label_lock(&copy));
+            assert!(m.label_lock.is_none() && m.label_lock_line_anchors.is_empty());
+        }
+        // Nor from a copy that took none.
+        let mut m = live.clone();
+        assert!(!m.adopt_label_lock(&live));
+        assert!(m.label_lock.is_none());
     }
 
     /// On a map in the system a layer is held in, the geometry frames read for exact positions
