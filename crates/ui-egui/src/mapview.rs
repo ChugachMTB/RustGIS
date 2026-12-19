@@ -9730,12 +9730,14 @@ mod tests {
             .expect("vector tiles");
         let mut h = app_harness(app);
         let tileville = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().map.labels.iter().any(|l| l.text == "Tileville");
-        // test-wait: the tiles are fetched and decoded on threads of their own; bounded.
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !(tileville(&h) && !h.state().map.key.is_some_and(|k| k.draft)) && std::time::Instant::now() < end {
+        // The tiles are fetched on threads of their own: each turn waits for those under way to land.
+        for _ in 0..50 {
+            if tileville(&h) && !h.state().map.key.is_some_and(|k| k.draft) {
+                break;
+            }
             h.step();
             land(&mut h);
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            cache::wait(std::time::Duration::from_secs(5));
         }
         assert!(tileville(&h), "the tile layer's labels show");
         let mark = h.state().session.notice_mark();
