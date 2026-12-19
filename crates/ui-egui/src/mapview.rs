@@ -9635,6 +9635,235 @@ mod tests {
         assert!(lock_of(&h).is_some(), "the change's frame took the lock");
     }
 
+    /// #4607: Lock on a globe or a tiled flat map: their exact frames are drawn on a worker's copy
+    /// too (in the browser as well), and the lock that copy took is the live map's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_lock_taken_on_a_tiled_or_globe_map_holds() {
+        use rustgis_engine::render::rustgis_tiles::cache;
+        let _turn = crate::fetching::turn();
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(256, 256, image::Rgba([90, 140, 90, 255])).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let tile = bytes.into_inner();
+        cache::set_fetcher(move |_, done| done(Ok(tile.clone())));
+        for setup in [
+            |app: &mut RustGisApp| {
+                app.run("map.projection", json!({"type": "globe"})).expect("globe");
+            },
+            |app: &mut RustGisApp| {
+                app.run("map.addTiles", json!({"url": "https://lock-tiles.test/{z}/{x}/{y}.png", "name": "Tiles"})).expect("tiles");
+            },
+        ] {
+            let mut app = RustGisApp::with_sample();
+            app.run("labels.enable", json!({"layer": "Cities", "on": true})).expect("labels");
+            setup(&mut app);
+            let mut h = app_harness(app);
+            h.step();
+            land(&mut h);
+            h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
+            h.step();
+            assert_eq!(h.state().map.tilt_settle.key().map(|k| k.rev), Some(h.state().session.revision), "Lock's frame is drawn on the worker");
+            assert!(h.state().session.map().label_lock.is_none(), "not drawn on the live map");
+            land(&mut h);
+            assert!(h.state().session.map().label_lock.is_some(), "the lock the worker took is in the live map");
+        }
+    }
+
+    /// #4607: Lock turned on in a pitched view drawn without a graphics card takes no lock (a tilted
+    /// frame never does); flattened and turned by hand, its frame is drawn on a worker's copy at the
+    /// same revision, and the lock that copy took is the live map's: no later frame takes one.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_lock_taken_on_a_turned_map_holds() {
+        let mut app = RustGisApp::with_sample();
+        assert!(!app.map.gpu_enabled, "drawn without a graphics card");
+        app.run("labels.enable", json!({"layer": "Cities", "on": true})).expect("labels");
+        app.run("map.setBearing", json!({"bearing": 17})).expect("bearing");
+        app.run("map.setPitch", json!({"pitch": 30})).expect("pitch");
+        let mut h = app_harness(app);
+        h.step();
+        land(&mut h);
+        h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
+        h.step();
+        land(&mut h);
+        assert!(h.state().session.map().label_lock.is_none(), "a tilted frame takes no lock");
+        let camera = &mut h.state_mut().session.map_mut().camera;
+        camera.pitch = 0.0;
+        camera.bearing = 25.0;
+        h.step();
+        assert_eq!(h.state().map.tilt_settle.key().map(|k| k.rev), Some(h.state().session.revision), "the turned frame is drawn on the worker");
+        h.state_mut().map.tilt_settle.wait_for_result().expect("the turned frame");
+        h.step();
+        assert!(h.state().session.map().label_lock.is_some(), "the lock the worker took is in the live map");
+    }
+
+    /// The texts of the notices since `mark` that say labels were locked without some layers' rows
+    /// (`DroppedLockedLabel`).
+    fn locked_without(app: &RustGisApp, mark: u64) -> Vec<String> {
+        use rustgis_engine::data::loss::LossCode;
+        app.session.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedLockedLabel)).map(|n| n.text.clone()).collect()
+    }
+
+    /// Takes in the reads of the map's view that have landed, as a frame does before the worker's copy.
+    fn take_in_reads(app: &mut RustGisApp) {
+        let view = View { width: 300.0, height: 200.0, pixels_per_point: 1.0, camera: app.session.map().camera, sky: true };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while rustgis_engine::render::sync_view(app.session.map_mut(), &view) {
+            assert!(std::time::Instant::now() < end, "the read never landed");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A [`held_map`] with labels on "Sites", settled, its reads held, a definition query reading
+    /// the view again, and Lock on: the frame drawn without the read (after the wait for it) has
+    /// landed and isn't taken yet. `before` changes the map before it settles.
+    fn locked_while_reading(labels: bool, before: impl FnOnce(&mut RustGisApp)) -> (RustGisApp, std::sync::Arc<HeldState>, Stepper, u64) {
+        let (mut app, state) = held_map(false);
+        if labels {
+            app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        }
+        before(&mut app);
+        let mut stepper = Stepper::new();
+        stepper.settled(&mut app);
+        let mark = app.session.notice_mark();
+        state.hold(true);
+        only(&mut app, "k = 1");
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        assert_eq!(stepper.step(&mut app, 0.05), None, "drawn on the UI thread");
+        assert!(!app.map.tilt_settle.busy(), "waits a moment for the read");
+        assert_eq!(stepper.step(&mut app, STREAM_WAIT_S + 0.1), None);
+        assert!(app.map.tilt_settle.busy(), "then draws what there is");
+        assert_eq!(app.map.tilt_settle.key().map(|k| k.rev), Some(app.session.revision), "Lock's frame");
+        app.map.tilt_settle.wait_for_result().expect("the worker's frame");
+        assert!(reading(&app), "the read is still on its way");
+        (app, state, stepper, mark)
+    }
+
+    /// #4607: a lock is taken from a worker's frame only while what is drawn is what the copy held:
+    /// rows taken in since have no label in it, so the next frame takes it. Rows still on their way
+    /// (or to be read again after a failed read) aren't waited for: the lock is taken, and a notice
+    /// names the labelled layers that were loading in the frame drawn, at the scale it was drawn.
+    #[test]
+    fn a_lock_waits_for_rows_taken_in_while_the_worker_draws() {
+        let _turn = crate::fetching::turn();
+        let sites = |app: &RustGisApp| app.session.map().layer_by_name("Sites").expect("Sites").id;
+
+        // Rows taken in while the worker drew: refused, and the next frame takes it, with them.
+        let (mut app, state, mut stepper, mark) = locked_while_reading(true, |_| {});
+        let job = app.map.tilt_settle.key();
+        state.hold(false);
+        take_in_reads(&mut app);
+        assert!(stepper.step(&mut app, 0.01).is_some(), "the frame drawn without the read shows");
+        assert_eq!(app.map.key, job, "Lock's frame landed");
+        assert!(app.session.map().label_lock.is_none(), "a lock without the rows taken in since");
+        stepper.worker_frame(&mut app);
+        let lock = app.session.map().label_lock.clone().expect("the next frame's lock");
+        assert!(lock.iter().any(|((layer, ..), _)| *layer == sites(&app)), "with the layer's label: {lock:?}");
+        assert_eq!(locked_without(&app, mark), Vec::<String>::new(), "nothing was loading");
+
+        // Taken while the read is on its way: the notice names the layer.
+        let (mut app, state, mut stepper, mark) = locked_while_reading(true, |_| {});
+        stepper.step(&mut app, 0.01);
+        assert!(app.session.map().label_lock.is_some(), "the lock is taken without the rows on their way");
+        let said = locked_without(&app, mark);
+        assert!(said.len() == 1 && said[0].contains("Sites"), "{said:?}");
+        state.hold(false);
+
+        // Judged on the frame drawn: the layer was drawn and loading there, though the live map
+        // has since zoomed out past its scale range.
+        let (mut app, state, mut stepper, mark) = locked_while_reading(true, |app| {
+            let map = app.session.map_mut();
+            let scale = map.ground_res_at(&map.camera) / rustgis_engine::geom::PIXEL_M;
+            let id = map.layer_by_name("Sites").expect("Sites").id;
+            map.layer_mut(id).expect("Sites").min_scale = Some(scale * 2.5);
+        });
+        app.session.map_mut().camera.res *= 5.0;
+        stepper.step(&mut app, 0.01);
+        assert!(app.session.map().label_lock.is_some(), "the lock is taken");
+        let said = locked_without(&app, mark);
+        assert!(said.len() == 1 && said[0].contains("Sites"), "judged at the live camera: {said:?}");
+        state.hold(false);
+
+        // Taken after a failed read: its rows come when it is read again.
+        let (mut app, state) = held_map(false);
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let mut stepper = Stepper::new();
+        stepper.settled(&mut app);
+        state.fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        only(&mut app, "k = 1");
+        stepper.settled(&mut app);
+        let id = sites(&app);
+        assert!(app.session.map().layer(id).and_then(|l| l.source.as_ref()).is_some_and(|s| s.error.is_some()), "the read failed");
+        assert!(!reading(&app));
+        let mark = app.session.notice_mark();
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        stepper.worker_frame(&mut app);
+        assert!(app.session.map().label_lock.is_some(), "the lock is taken");
+        let said = locked_without(&app, mark);
+        assert!(said.len() == 1 && said[0].contains("Sites"), "{said:?}");
+
+        // A layer without labels loading loses no label: no notice.
+        let (mut app, state, mut stepper, mark) = locked_while_reading(false, |_| {});
+        stepper.step(&mut app, 0.01);
+        assert!(app.session.map().label_lock.is_some(), "the lock is taken");
+        assert_eq!(locked_without(&app, mark), Vec::<String>::new(), "a layer without labels named");
+        state.hold(false);
+
+        // A layer drawn from its whole file isn't waited for, nor named: its view's rows only select.
+        let (mut app, state) = held_map(true);
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let mut stepper = Stepper::new();
+        stepper.settled(&mut app);
+        let mark = app.session.notice_mark();
+        state.hold(true);
+        only(&mut app, "k = 1");
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        assert_eq!(stepper.step(&mut app, 0.05), None, "drawn on the UI thread");
+        assert!(app.map.tilt_settle.busy(), "drawn at once, without waiting for the view's read");
+        app.map.tilt_settle.wait_for_result().expect("the worker's frame");
+        assert!(reading(&app), "the read is still on its way");
+        stepper.step(&mut app, 0.01);
+        assert!(app.session.map().label_lock.is_some(), "the lock is taken");
+        assert_eq!(locked_without(&app, mark), Vec::<String>::new(), "a layer drawn from its whole file named");
+        state.hold(false);
+    }
+
+    /// #4607: the layers whose late rows a lock leaves unlabelled are judged at the camera given
+    /// (the frame drawn's), and only those labelled and loading or failed.
+    #[test]
+    fn the_lock_notice_uses_the_camera_it_is_given() {
+        let (mut app, _state) = held_map(false);
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let map = app.session.map_mut();
+        let drawn = map.camera;
+        let mut zoomed_out = drawn;
+        zoomed_out.res *= 5.0;
+        let scale = map.ground_res_at(&drawn) / rustgis_engine::geom::PIXEL_M;
+        let id = map.layer_by_name("Sites").expect("Sites").id;
+        let layer = map.layer_mut(id).expect("Sites");
+        layer.min_scale = Some(scale * 2.5);
+        let source = layer.source.as_mut().expect("streamed");
+        source.error = Some("the server went away".into());
+        let map = app.session.map();
+        assert_eq!(labels_still_loading(map, &drawn), ["Sites"]);
+        assert_eq!(labels_still_loading(map, &zoomed_out), Vec::<String>::new(), "not drawn at that scale");
+        // Nothing loading or failed: none.
+        let set_error = |app: &mut RustGisApp, error: Option<&str>| {
+            let layer = app.session.map_mut().layer_mut(id).expect("Sites");
+            layer.source.as_mut().expect("streamed").error = error.map(String::from);
+        };
+        set_error(&mut app, None);
+        for camera in [drawn, zoomed_out] {
+            assert_eq!(labels_still_loading(app.session.map(), &camera), Vec::<String>::new());
+        }
+        // Without labels: none.
+        set_error(&mut app, Some("the server went away"));
+        app.run("labels.enable", json!({"layer": "Sites", "on": false})).expect("labels off");
+        for camera in [drawn, zoomed_out] {
+            assert_eq!(labels_still_loading(app.session.map(), &camera), Vec::<String>::new());
+        }
+    }
+
     /// A change to what is drawn (a selection, a definition query, a layer hidden or moved) or to the
     /// view's size is drawn off the UI thread: no frame draws the map meanwhile, the frame on screen
     /// stands in, and the frame that lands is the one the UI thread draws for the change.
