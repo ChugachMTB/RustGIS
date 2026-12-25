@@ -3876,6 +3876,36 @@ pub(crate) mod tests {
         }
     }
 
+    /// Back to the choices from the connect view shows them at once, also while the startup's key read
+    /// goes on, and the read's end doesn't open the connect view again, though agents are let in.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_read_that_ends_later_leaves_the_choices() {
+        use egui_kittest::kittest::Queryable;
+        if !in_isolated_settings("assistantpane::tests::a_read_that_ends_later_leaves_the_choices") {
+            return;
+        }
+        let mut h = chat(Vec::new(), "m");
+        let app = h.state_mut();
+        app.connect.detected = Some(Vec::new());
+        app.connect.on = Some(true);
+        app.assistant.agent = Some(Agent::new(Config { key: String::new(), ..Config::from_env("chatgpt") }, &app.session));
+        app.assistant.start.unchosen = true;
+        // The read goes on until the test ends it.
+        app.assistant.sign_in_read = Some((None, Slot::default()));
+        app.assistant.settings_pending = Some("chatgpt".into());
+        crate::connectui::open_view(app);
+        h.run_steps(4);
+        h.get_by_label("Back to choices").click();
+        h.run_steps(4);
+        assert!(assistant::key_loading(h.state()));
+        assert!(h.state().assistant.start.shown, "the choices, as the button says");
+        h.state_mut().assistant.sign_in_read = None;
+        h.run_steps(6);
+        assert!(h.state().assistant.settings_pending.is_none(), "the read has ended");
+        assert!(!h.state().connect.view && h.state().assistant.start.shown);
+    }
+
     /// In each language the interface fonts cover, at the pane's default width and its narrowest:
     /// nothing on the API key and connect pages runs past the pane, and
     /// the three access choices are equally tall.

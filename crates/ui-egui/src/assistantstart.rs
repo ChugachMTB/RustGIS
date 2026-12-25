@@ -86,10 +86,11 @@ pub(crate) fn begin(app: &mut RustGisApp, cfg: &Config) {
     }
     if app.assistant.start.unchosen {
         app.assistant.settings = false;
-        app.assistant.start.shown = true;
+        let went_back = std::mem::replace(&mut app.assistant.start.shown, true);
         // Agents already let in, or that couldn't be: their page first.
-        // Not over an agent's chat, opened while the key was read.
-        app.connect.view |= !crate::agentthreads::in_pane(app) && (crate::connectui::enabled(app) || crate::connectui::failed(app));
+        // Not over an agent's chat, or the choices gone back to, while the key was read.
+        app.connect.view |=
+            !went_back && !crate::agentthreads::in_pane(app) && (crate::connectui::enabled(app) || crate::connectui::failed(app));
         app.connect.detailed = false;
     } else if missing && app.assistant.start.trying.is_none() {
         app.assistant.start.trying = Some(trying(app, cfg.clone(), false));
@@ -387,7 +388,11 @@ pub(crate) fn bar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         Way::Connect => app.connect.detailed = false,
         // From the connect view too, but where that leads to an agent's chat.
         Way::Chat if desktop(app) && !crate::agentthreads::in_pane(app) => to_conversation(app),
-        _ if app.connect.view => app.connect.view = false,
+        _ if app.connect.view => {
+            app.connect.view = false;
+            // Also before the startup's key read shows them.
+            app.assistant.start.shown |= matches!(way, Way::Choices);
+        }
         Way::SetUp | Way::Settings => app.assistant.start.page = Some(Page::Settings),
         Way::Choices if app.assistant.start.trying.is_some() => back(app, ui.ctx()),
         Way::Choices => show_choices(app),
