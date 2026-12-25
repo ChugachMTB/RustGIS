@@ -1480,7 +1480,7 @@ mod tests {
     fn a_key_read_leaves_an_agents_chat_in_view() {
         let mut h = unchosen_agent_chat();
         let app = h.state_mut();
-        app.services.load_pref = Some(Box::new(|key| (key == crate::connectui::PREF).then(|| "on".into())));
+        app.connect.on = Some(true);
         app.assistant.settings_pending = Some("anthropic".into());
         app.assistant.agent.as_mut().unwrap().config.key.clear();
         h.run_steps(3);

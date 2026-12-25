@@ -44,7 +44,7 @@ struct Test {
 #[derive(Default)]
 pub struct ConnectState {
     /// The choice, once read from the preferences.
-    on: Option<bool>,
+    pub(crate) on: Option<bool>,
     /// The relay was started for a remembered choice (once, at launch).
     resumed: bool,
     /// Why the relay couldn't start, when it couldn't.
