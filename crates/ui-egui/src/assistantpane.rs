@@ -3548,6 +3548,57 @@ pub(crate) mod tests {
         assert_eq!(opens(&mut h), "mistral");
     }
 
+    /// An AI only picked in the key page's list, or opened from the AI menus, isn't one set up before.
+    /// From the settings, the pick is the AI in use.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_ai_only_picked_in_the_list_is_not_one_set_up_before() {
+        use egui_kittest::kittest::Queryable;
+        if !in_isolated_settings("assistantpane::tests::an_ai_only_picked_in_the_list_is_not_one_set_up_before") {
+            return;
+        }
+        for way in ["list", "settings", "menu"] {
+            let from_settings = way == "settings";
+            let id = if from_settings { "openai" } else { "ollama" };
+            let model = format!("assistant_model_{id}");
+            let (mut h, prefs) = window_with_settings(&[(provider::PROVIDER_PREF, id), (&model, "m")]);
+            until_read(&mut h);
+            let saved = |key: &str| prefs.lock().unwrap().get(key).cloned().unwrap_or_default();
+            if from_settings {
+                let app = h.state_mut();
+                app.assistant.agent.as_mut().unwrap().config.key = "k".into();
+                crate::assistantstart::gear(app);
+                h.run_steps(4);
+                h.get_by_label("Change the model").click();
+            } else if way == "list" {
+                crate::assistantstart::show_choices(h.state_mut());
+                h.run_steps(4);
+                h.get_by_label("Use an API key").click();
+            }
+            h.run_steps(4);
+            if way == "menu" {
+                let ctx = h.ctx.clone();
+                crate::assistantstart::switch_provider(h.state_mut(), "mistral", &ctx);
+            } else {
+                h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Provider").click();
+                h.run_steps(4);
+                h.get_by_label("Mistral").click();
+            }
+            until_read(&mut h);
+            assert_eq!(h.state().assistant.config().unwrap().provider, "mistral");
+            assert_eq!(saved("assistant_model_mistral"), "", "{way}: nothing was entered");
+            assert_eq!(saved(provider::PROVIDER_PREF), if from_settings { "mistral" } else { "ollama" });
+            if from_settings {
+                continue;
+            }
+            h.get_by_label("Back to choices").click();
+            h.run_steps(4);
+            h.get_by_label("Use an API key").click();
+            h.run_steps(4);
+            assert_eq!(h.state().assistant.config().unwrap().provider, "anthropic", "none set up");
+        }
+    }
+
     /// The settings say where the key is, for an AI that has one.
     #[test]
     fn the_settings_name_the_key_of_an_ai_that_has_one() {
@@ -3904,6 +3955,165 @@ pub(crate) mod tests {
         h.run_steps(6);
         assert!(h.state().assistant.settings_pending.is_none(), "the read has ended");
         assert!(!h.state().connect.view && h.state().assistant.start.shown);
+    }
+
+    /// Whatever page was opened while the startup's key read went on stays as it is when the read ends,
+    /// with a key or without, an AI chosen before or none; its **Back** goes where it says.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_read_that_ends_later_leaves_every_page() {
+        use egui_kittest::kittest::Queryable;
+        if !in_isolated_settings("assistantpane::tests::a_read_that_ends_later_leaves_every_page") {
+            return;
+        }
+        for page in ["connect", "connect_detailed", "choices", "settings"] {
+            for (unchosen, found) in [(true, false), (true, true), (false, false), (false, true)] {
+                let case = format!("{page}, unchosen: {unchosen}, key found: {found}");
+                let mut h = chat(Vec::new(), "m");
+                let app = h.state_mut();
+                app.connect.detected = Some(Vec::new());
+                app.connect.on = Some(true);
+                app.assistant.agent =
+                    Some(Agent::new(Config { model: "m".into(), key: String::new(), ..Config::from_env("chatgpt") }, &app.session));
+                app.assistant.start.unchosen = unchosen;
+                // The read goes on until the test ends it.
+                app.assistant.sign_in_read = Some((None, Slot::default()));
+                app.assistant.settings_pending = Some("chatgpt".into());
+                match page {
+                    "choices" => crate::assistantstart::show_choices(app),
+                    "settings" => crate::assistantstart::gear(app),
+                    _ => crate::connectui::open_view(app),
+                }
+                h.run_steps(4);
+                h.state_mut().connect.detailed = page == "connect_detailed";
+                h.run_steps(4);
+                assert_eq!(h.state().assistant.start.drawn, page, "{case}");
+                let app = h.state_mut();
+                app.assistant.sign_in_read = None;
+                if found {
+                    app.assistant.agent.as_mut().unwrap().config.key = "k".into();
+                }
+                h.run_steps(6);
+                assert!(h.state().assistant.settings_pending.is_none(), "{case}");
+                assert_eq!(h.state().assistant.start.drawn, page, "{case}: the page stays");
+                if page == "connect_detailed" {
+                    h.get_by_label("Back to Connect my agent").click();
+                    h.run_steps(4);
+                    assert_eq!(h.state().assistant.start.drawn, "connect", "{case}");
+                }
+                if h.state().assistant.start.unchosen {
+                    // The choices are where one is chosen: there is no way on from them.
+                    if page != "choices" {
+                        h.get_by_label("Back to choices").click();
+                        h.run_steps(4);
+                    }
+                    assert_eq!(h.state().assistant.start.drawn, "choices", "{case}");
+                    assert!(h.query_by_label("Back to the conversation").is_none(), "{case}");
+                } else {
+                    h.get_by_label("Back to the conversation").click();
+                    h.run_steps(4);
+                    assert_eq!(h.state().assistant.start.drawn, "", "{case}: the conversation");
+                }
+            }
+        }
+    }
+
+    /// A finished ChatGPT sign-in is the choice of it: **Back to choices** keeps it, whatever was in
+    /// use before, and the way it was opened. One whose plan can't be used isn't.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn back_after_a_finished_sign_in_keeps_it() {
+        use egui_kittest::kittest::Queryable;
+        if !in_isolated_settings("assistantpane::tests::back_after_a_finished_sign_in_keeps_it") {
+            return;
+        }
+        let mine = [(provider::PROVIDER_PREF, "custom"), ("assistant_model_custom", "mine")];
+        for (before, way) in [(true, "choices"), (false, "choices"), (true, "menu"), (true, "connect view")] {
+            for allowed in [true, false] {
+                let case = format!("an AI before: {before}, from: {way}, plan allowed: {allowed}");
+                let (mut h, prefs) = window_with_settings(if before { &mine } else { &[] });
+                let ctx = h.ctx.clone();
+                if way == "menu" {
+                    crate::assistantstart::switch_provider(h.state_mut(), "chatgpt", &ctx);
+                } else {
+                    crate::assistantstart::show_choices(h.state_mut());
+                    h.run_steps(4);
+                    h.get_by_label("Sign in with ChatGPT").click();
+                }
+                until_read(&mut h);
+                h.get_by_label("Back to choices");
+                if way == "connect view" {
+                    // The sign-in ends in the browser while another page is over its own.
+                    crate::connectui::open_view(h.state_mut());
+                    h.run_steps(4);
+                }
+                let scopes = if allowed { vec![chatgpt::PLAN_SCOPE.into()] } else { Vec::new() };
+                let account = chatgpt::Credentials { access_token: "a".into(), refresh_token: "r".into(), scopes, ..Default::default() };
+                signed_in(h.state_mut(), &account, &ctx);
+                // Its list of models stays on its way: this account is only the test's.
+                h.state_mut().assistant.models_slot = Some(Slot::default());
+                h.run_steps(4);
+                if way == "connect view" {
+                    h.get_by_label("Back to AI setup").click();
+                    h.run_steps(4);
+                }
+                h.get_by_label("Back to choices").click();
+                h.run_steps(4);
+                let then = if allowed {
+                    "chatgpt"
+                } else if before {
+                    "custom"
+                } else {
+                    ""
+                };
+                assert_eq!(prefs.lock().unwrap().get(provider::PROVIDER_PREF).cloned().unwrap_or_default(), then, "{case}");
+                let state = h.state();
+                assert_eq!(state.assistant.start.drawn, "choices", "{case}");
+                assert_eq!(state.assistant.start.unchosen, then.is_empty(), "{case}");
+                if !then.is_empty() {
+                    assert_eq!(state.assistant.config().unwrap().provider, then, "{case}");
+                    h.get_by_label("Back to the conversation").click();
+                    h.run_steps(4);
+                    assert_eq!(h.state().assistant.start.drawn, "", "{case}: the conversation");
+                    assert_eq!(h.state().assistant.config().unwrap().missing(), None, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A sign-in found to have run out while another page is open leaves that page, and the way back
+    /// from it says where it goes.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_sign_in_that_runs_out_behind_a_page_leaves_it() {
+        use egui_kittest::kittest::Queryable;
+        if !in_isolated_settings("assistantpane::tests::a_sign_in_that_runs_out_behind_a_page_leaves_it") {
+            return;
+        }
+        for (page, back, then) in [("connect", "Back to AI setup", "provider"), ("choices", "Back to the conversation", "")] {
+            let mut h = chat(Vec::new(), "m");
+            let app = h.state_mut();
+            app.connect.detected = Some(Vec::new());
+            let account = chatgpt::Credentials { scopes: vec![chatgpt::PLAN_SCOPE.into()], ..Default::default() };
+            let mut cfg = Config { model: "m".into(), ..Config::from_env("chatgpt") };
+            cfg.sign_in(&account);
+            cfg.key = "k".into();
+            let binding = cfg.binding();
+            app.assistant.agent = Some(Agent::new(cfg, &app.session));
+            match page {
+                "choices" => crate::assistantstart::show_choices(app),
+                _ => crate::connectui::open_view(app),
+            }
+            h.run_steps(4);
+            let ended: SignInResult = (None, None);
+            h.state_mut().assistant.sign_in_read = Some((Some(binding), std::sync::Arc::new(std::sync::Mutex::new(Some(ended)))));
+            h.run_steps(6);
+            assert!(h.state().assistant.config().unwrap().key.is_empty(), "{page}: it has run out");
+            assert_eq!(h.state().assistant.start.drawn, page);
+            h.get_by_label(back).click();
+            h.run_steps(4);
+            assert_eq!(h.state().assistant.start.drawn, then, "{page}");
+        }
     }
 
     /// In each language the interface fonts cover, at the pane's default width and its narrowest:

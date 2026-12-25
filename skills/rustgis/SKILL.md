@@ -37,7 +37,7 @@ private project if the relay is unavailable. Do not combine `--attach` with
    app closes.
    The click is remembered: the relay then starts with the app.
    Stopping the relay (clicking the status bar text) also forgets that
-   choice: click it again to keep it.
+   choice: click **Let your Agents Control RustGIS** again to keep it.
 3. Register the attached server in the agent, for example:
 
    ```sh

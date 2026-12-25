@@ -68,6 +68,13 @@ fn keep(app: &mut RustGisApp) {
     app.assistant.unsaved |= another;
 }
 
+/// A finished sign-in is the choice of it: **Back** gives it, not the AI from before.
+pub(crate) fn chosen(app: &mut RustGisApp, cfg: &Config) {
+    if let Some(trying) = &mut app.assistant.start.trying {
+        *trying = Trying { before: cfg.clone(), unchosen: false, saved: Some(cfg.provider.clone()) };
+    }
+}
+
 /// Whether the start screen and its pages are used here: not on a phone, nor in the touch interface.
 pub(crate) fn desktop(app: &RustGisApp) -> bool {
     app.chrome.is_none() && app.touch.is_none() && !cfg!(any(target_os = "android", target_os = "ios"))
@@ -87,11 +94,12 @@ pub(crate) fn begin(app: &mut RustGisApp, cfg: &Config) {
     if app.assistant.start.unchosen {
         app.assistant.settings = false;
         let went_back = std::mem::replace(&mut app.assistant.start.shown, true);
+        // Detailed instructions opened while the key was read stay.
+        app.connect.detailed &= app.connect.view;
         // Agents already let in, or that couldn't be: their page first.
         // Not over an agent's chat, or the choices gone back to, while the key was read.
         app.connect.view |=
             !went_back && !crate::agentthreads::in_pane(app) && (crate::connectui::enabled(app) || crate::connectui::failed(app));
-        app.connect.detailed = false;
     } else if missing && app.assistant.start.trying.is_none() {
         app.assistant.start.trying = Some(trying(app, cfg.clone(), false));
     }
@@ -118,15 +126,19 @@ fn open_provider(app: &mut RustGisApp, id: &str, ctx: &egui::Context) {
         let (mut cfg, remember) = (before.clone(), app.assistant.remember_key());
         choose_provider(app, &mut cfg, id, ctx);
         apply_settings(app, cfg, (before, remember), ctx);
-        // Opened, nothing is entered yet: its model isn't saved as one that was set up.
-        app.assistant.unsaved = false;
-        if !only_tried(app, id) {
-            save_pref(app, provider::PROVIDER_PREF, id);
-        }
+        opened(app, id);
     }
     app.assistant.start.unchosen = false;
     app.assistant.start.shown = false;
     open(app, Page::Provider);
+}
+
+/// Its page opened, nothing is entered yet: its model isn't saved as one that was set up.
+fn opened(app: &mut RustGisApp, id: &str) {
+    app.assistant.unsaved = false;
+    if !only_tried(app, id) {
+        save_pref(app, provider::PROVIDER_PREF, id);
+    }
 }
 
 /// Puts `id` in use from the menus. One that isn't set up yet opens its page, whose **Back** gives
@@ -153,8 +165,10 @@ pub(crate) fn switch_provider(app: &mut RustGisApp, id: &str, ctx: &egui::Contex
         // Whether it is set up shows once its key or sign-in is read (`poll_keys`, then `begin`).
         app.assistant.start.trying = Some(trying);
         app.assistant.settings_pending = Some(id.to_owned());
+        opened(app, id);
     } else if app.assistant.config().is_some_and(|c| c.missing().is_some()) {
         app.assistant.start.trying = Some(trying);
+        opened(app, id);
         open(app, Page::Provider);
     }
 }
@@ -547,7 +561,11 @@ fn provider_page(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     egui::CollapsingHeader::new(tl!("Advanced")).id_salt(("assistant_advanced", preset.id)).open(inside.then_some(true)).show(ui, |ui| {
         advanced(app, ui, t, &mut cfg, preset, setting_up);
     });
+    let picked = (cfg.provider != before.0.provider).then(|| cfg.provider.clone());
     apply_settings(app, cfg, before, ui.ctx());
+    if let Some(id) = picked {
+        opened(app, &id);
+    }
     if chat {
         app.assistant.unsaved = true;
         to_conversation(app);

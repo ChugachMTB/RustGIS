@@ -244,7 +244,9 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     // Hold delegated reports only while the direct ACP session is active. The pane
     // keeps its transcript after Stop, exit or closure, but that cannot block delivery.
-    if !app.assistant.threads.pane.as_ref().is_some_and(Pane::live) {
+    // An AI only looked at doesn't get them either: they wait for the one chosen.
+    let tried = app.assistant.config().is_some_and(|c| crate::assistantstart::only_tried(app, &c.provider));
+    if !tried && !app.assistant.threads.pane.as_ref().is_some_and(Pane::live) {
         deliver(app, ctx);
     }
 }
@@ -1563,6 +1565,62 @@ mod tests {
         assert!(in_pane(&app), "closing the pane keeps its transcript");
         poll(&mut app, &ctx);
         assert!(reported(&app), "the ended session no longer holds the report");
+    }
+
+    /// A thread's report waits while another AI is only looked at, also with the pane closed, and
+    /// goes to the AI chosen in the end.
+    #[test]
+    fn a_threads_report_waits_for_the_ai_chosen() {
+        use rustgis_assistant::{Agent, Config, Entry, HttpResponse, Step, provider::Pause};
+        use serde_json::json;
+
+        for (look, end, then) in [
+            ("Use LM Studio or another OpenAI-compatible server", "Back to choices", "openai"),
+            ("Use Ollama", "Back to choices", "openai"),
+            ("Use Ollama", "Start chatting", "ollama"),
+        ] {
+            let mut app = RustGisApp::with_sample();
+            app.services.http = Some(Box::new(|_, _| {}));
+            app.assistant.agents_found = Some(Default::default());
+            let mut h = harness_with(app, "openai");
+            let app = h.state_mut();
+            let config = Config { model: "m".into(), key: "k".into(), pause: Pause::Never, ..Config::from_env("openai") };
+            let mut agent = Agent::new(config, &app.session);
+            agent.set_harnesses(vec![AgentSpec::from_id("goose").unwrap()]);
+            agent.set_agents_auto(true);
+            assert!(matches!(agent.ask("Delegate a task", &app.session), Step::Send(_)));
+            let response = |message: Value| {
+                Ok(HttpResponse { status: 200, body: json!({"choices": [{"message": message}]}).to_string().into_bytes(), headers: vec![] })
+            };
+            let call = json!({"role": "assistant", "content": null, "tool_calls": [{"id": "d", "type": "function", "function": {
+                "name": "delegate", "arguments": json!({"agent": "goose", "task": "Look"}).to_string()
+            }}]});
+            assert!(matches!(agent.receive(agent.generation(), response(call), &mut app.session), Step::Send(_)));
+            let said = response(json!({"role": "assistant", "content": "Delegated."}));
+            assert_eq!(agent.receive(agent.generation(), said, &mut app.session), Step::Done);
+            let thread = agent.take_delegations().pop().unwrap().thread;
+            app.assistant.agent = Some(agent);
+            crate::assistantstart::show_choices(app);
+            h.run_steps(4);
+            h.get_by_label(look).click();
+            h.run_steps(4);
+            // The thread finishes while the page is open.
+            h.state_mut().assistant.agent.as_mut().unwrap().thread_report(&thread, "Looked.".into(), false);
+            let reported = |h: &Harness<'_, RustGisApp>| {
+                h.state().assistant.messages().iter().any(|e| matches!(e, Entry::Note(n) if n.to_string().contains("Looked.")))
+            };
+            h.run_steps(4);
+            assert!(!reported(&h), "{look}: not to an AI only looked at");
+            for _ in 0..2 {
+                h.state_mut().run("ui.pane.assistant", Value::Null).unwrap();
+                h.run_steps(4);
+                assert!(!reported(&h), "{look}: nor with the pane closed and opened");
+            }
+            h.get_by_label(end).click();
+            h.run_steps(4);
+            assert!(reported(&h) && h.state().assistant.busy(), "{look}, {end}: reported, and to be answered");
+            assert_eq!(h.state().assistant.config().unwrap().provider, then, "{look}, {end}");
+        }
     }
 
     #[test]

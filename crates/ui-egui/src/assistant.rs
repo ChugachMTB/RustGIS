@@ -1023,6 +1023,7 @@ pub(crate) fn signed_in(app: &mut RustGisApp, c: &chatgpt::Credentials, ctx: &eg
     if c.plan_allowed() {
         // Chosen by it, also while its page is still open.
         save_pref(app, provider::PROVIDER_PREF, &cfg.provider);
+        crate::assistantstart::chosen(app, &cfg);
         list_models(app, &cfg, ctx);
     } else {
         app.assistant.models_slot = None;
