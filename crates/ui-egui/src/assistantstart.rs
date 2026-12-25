@@ -88,7 +88,8 @@ pub(crate) fn begin(app: &mut RustGisApp, cfg: &Config) {
         app.assistant.settings = false;
         app.assistant.start.shown = true;
         // Agents already let in, or that couldn't be: their page first.
-        app.connect.view |= crate::connectui::enabled(app) || crate::connectui::failed(app);
+        // Not over an agent's chat, opened while the key was read.
+        app.connect.view |= !crate::agentthreads::in_pane(app) && (crate::connectui::enabled(app) || crate::connectui::failed(app));
         app.connect.detailed = false;
     } else if missing && app.assistant.start.trying.is_none() {
         app.assistant.start.trying = Some(trying(app, cfg.clone(), false));
@@ -192,6 +193,8 @@ fn to_conversation(app: &mut RustGisApp) {
     app.assistant.start.page = None;
     app.assistant.start.shown = false;
     app.assistant.settings = false;
+    // A key still being read doesn't open the page over it once it is.
+    app.assistant.settings_pending = None;
 }
 
 /// Back from the settings to the choices, with the provider from before.
@@ -318,6 +321,8 @@ pub(crate) fn covers(app: &mut RustGisApp) -> bool {
 /// Where **Back** goes.
 enum Way {
     Connect,
+    /// The page of the AI being set up, under the connect view.
+    SetUp,
     Settings,
     Choices,
     Chat,
@@ -330,7 +335,9 @@ fn way_back(app: &RustGisApp) -> Option<Way> {
     if app.connect.view {
         return Some(match (app.connect.detailed, start.shown) {
             (true, _) => Way::Connect,
+            _ if crate::agentthreads::in_pane(app) => Way::Chat,
             (_, true) => Way::Choices,
+            _ if setting_up(app) => Way::SetUp,
             _ if app.assistant.settings => Way::Settings,
             _ => home,
         });
@@ -359,6 +366,7 @@ pub(crate) fn bar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let Some(way) = way_back(app) else { return };
     let label = match way {
         Way::Connect => tl!("Back to Connect my agent"),
+        Way::SetUp => tl!("Back to AI setup"),
         Way::Settings => tl!("Back to settings"),
         Way::Choices => tl!("Back to choices"),
         Way::Chat => tl!("Back to the conversation"),
@@ -378,7 +386,7 @@ pub(crate) fn bar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     match way {
         Way::Connect => app.connect.detailed = false,
         _ if app.connect.view => app.connect.view = false,
-        Way::Settings => app.assistant.start.page = Some(Page::Settings),
+        Way::SetUp | Way::Settings => app.assistant.start.page = Some(Page::Settings),
         Way::Choices if app.assistant.start.trying.is_some() => back(app, ui.ctx()),
         Way::Choices => show_choices(app),
         Way::Chat => to_conversation(app),
@@ -881,9 +889,9 @@ fn choices(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 }
 
 /// What **Copy setup prompt** copies: words for an AI that sets itself up with the lines the
-/// connect view already gives (`claude` and `codex`). They hold no token: the program
-/// they start reads its own file. Not translated: an AI reads them.
-pub(crate) fn setup_text(claude: &str, codex: &str) -> String {
+/// connect view already gives (`claude` and `codex`), and its `note` on them. They hold no token:
+/// the program they start reads its own file. Not translated: an AI reads them.
+pub(crate) fn setup_text(claude: &str, codex: &str, note: &str) -> String {
     format!(
         "Please connect yourself to RustGIS, the GIS app open on this computer, so you can work on the map I have open in it.
 
@@ -892,7 +900,7 @@ If it is, change nothing and tell me. If it is there but different, or fails, as
 2. Run the one line for the app you are.
    Claude Code: {claude}
    Codex: {codex}
-   If the command isn't found, stop and tell me.
+{note}   If the command isn't found, stop and tell me.
 3. Tell me to restart you.
 
 Change nothing else: no other settings, files or permissions.

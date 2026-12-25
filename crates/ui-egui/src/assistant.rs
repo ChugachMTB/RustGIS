@@ -1678,8 +1678,10 @@ fn send_from(app: &mut RustGisApp, text: String, from_box: bool, ctx: &egui::Con
     }
     #[cfg(not(target_arch = "wasm32"))]
     if !crate::assistantstart::may_send(app) {
-        if !from_box {
-            to_box(&mut app.assistant, &text);
+        if !from_box && !text.trim().is_empty() {
+            // With those commands asked for after it, in order.
+            app.assistant.asked.insert(0, text.trim().to_string());
+            app.assistant.hold();
         }
         app.session.notify(tl!("The message waits in the message box: set up an AI, then send it from there."), false);
         return;

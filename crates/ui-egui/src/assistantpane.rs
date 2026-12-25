@@ -43,6 +43,13 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     #[cfg(not(target_arch = "wasm32"))]
     if crate::assistantstart::covers(app) {
         crate::assistantstart::bar(app, ui, t);
+        if crate::agentthreads::in_pane(app) {
+            // The message box is the built-in conversation's, which isn't the one under the page.
+            app.assistant.start.boxed = false;
+            crate::agentthreads::pane_approvals(app, ui, t);
+            crate::assistantstart::page(app, ui, t);
+            return;
+        }
         // Work under way and an action waiting for approval are never out of sight.
         app.assistant.start.boxed |=
             busy || app.assistant.sending_when_ready() || assistant::pending(app).is_some() || app.assistant.threads.at_work();
@@ -3833,6 +3840,39 @@ pub(crate) mod tests {
         }
     }
 
+    /// Going back to the conversation while a key or sign-in is still being read is the user's choice:
+    /// the page to set the AI up doesn't open over it when the read ends without one.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_read_that_ends_later_leaves_the_conversation() {
+        use egui_kittest::kittest::Queryable;
+        if !in_isolated_settings("assistantpane::tests::a_read_that_ends_later_leaves_the_conversation") {
+            return;
+        }
+        let mut h = chat(Vec::new(), "m");
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.connect.detected = Some(Vec::new());
+        app.assistant.agent = Some(Agent::new(Config { model: "mine".into(), ..Config::from_env("ollama") }, &app.session));
+        crate::assistantstart::switch_provider(app, "chatgpt", &ctx);
+        // The read goes on until the test ends it.
+        app.assistant.sign_in_read = Some((None, Slot::default()));
+        h.run_steps(4);
+        h.get_by_label("Who answers").click();
+        h.run_steps(4);
+        h.get_by_label("Another AI…").click();
+        h.run_steps(4);
+        h.get_by_label("Back to the conversation").click();
+        h.run_steps(4);
+        assert!(assistant::key_loading(h.state()));
+        let app = h.state_mut();
+        app.assistant.sign_in_read = None;
+        app.assistant.agent.as_mut().unwrap().config.key.clear();
+        h.run_steps(6);
+        assert!(!h.state().assistant.settings);
+        h.get_by_label("Who answers");
+    }
+
     /// In each language the interface fonts cover, at the pane's default width and its narrowest:
     /// nothing on the API key and connect pages runs past the pane, and
     /// the three access choices are equally tall.
@@ -4295,7 +4335,7 @@ pub(crate) mod tests {
         h.get_by_label("Back to choices");
         h.state_mut().run("ui.pane.assistant", serde_json::json!({"connect": true})).unwrap();
         h.run_steps(4);
-        h.get_by_label("Back to settings").click();
+        h.get_by_label("Back to AI setup").click();
         h.run_steps(4);
         h.get_by_label("Back to choices").click();
         h.run_steps(4);
@@ -4360,6 +4400,27 @@ pub(crate) mod tests {
             assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.text == waits).count(), said, "{text:?}");
             assert_eq!(h.state().assistant.input, text);
         }
+    }
+
+    /// Several messages commands ask for before an AI is chosen wait in the order they were asked
+    /// for, one said twice twice, above what was being written, and are said once.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn messages_before_an_ai_is_chosen_keep_their_order() {
+        let mut app = plan_app();
+        app.assistant.start.unchosen = true;
+        crate::assistantstart::show_choices(&mut app);
+        let mut h = page_window(app);
+        let app = h.state_mut();
+        app.assistant.input = "My draft".into();
+        let mark = app.session.notice_mark();
+        for ask in ["First", "Second", "Second"] {
+            app.run("ui.pane.assistant", serde_json::json!({"ask": ask})).unwrap();
+        }
+        h.run_steps(3);
+        assert_eq!(h.state().assistant.input, "First\nSecond\nSecond\nMy draft");
+        let waits = "The message waits in the message box: set up an AI, then send it from there.";
+        assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.text == waits).count(), 1);
     }
 
     /// Each choice shows when it is pointed at, and when the keyboard is on it.

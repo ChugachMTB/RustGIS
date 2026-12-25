@@ -850,27 +850,10 @@ fn copied_attach_args(port: u16) -> Vec<String> {
     attach_args((port != rustgis_assistant::relay::DEFAULT_PORT).then_some(port))
 }
 
-/// Whether `cli` is a full path that is still there once RustGIS closes, not one in a folder that
-/// goes with it (`mount`).
-fn stays(cli: &Path, mount: Option<&Path>) -> bool {
-    // The two can name the folder differently, through a link.
-    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let inside = |mount: &Path| cli.starts_with(mount) || real(cli).starts_with(real(mount));
-    cli.is_absolute() && !mount.is_some_and(|mount| mount.is_absolute() && inside(mount))
-}
-
 /// The lines that add RustGIS to Claude Code and to Codex, with `cli` and its `args`.
 fn register_commands(cli: &str, args: &[String]) -> [String; 2] {
     let quoted = shell_arg(cli);
-    // Claude Code's line is for every folder, not only the one it runs in; Codex has no such choice.
-    // A name alone is looked up wherever the agent runs, so that one stays with the folder it is
-    // added in.
-    let claude = if stays(Path::new(cli), std::env::var_os("APPDIR").as_deref().map(Path::new)) {
-        "claude mcp add --scope user"
-    } else {
-        "claude mcp add"
-    };
-    [claude, "codex mcp add"].map(|add| format!("{add} rustgis-app -- {quoted} {}", args.join(" ")))
+    ["claude", "codex"].map(|agent| format!("{agent} mcp add rustgis-app -- {quoted} {}", args.join(" ")))
 }
 
 /// Where the connection looks for `rustgis-cli` on a Mac, whose app comes without it.
@@ -906,11 +889,23 @@ fn setup_prompt(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
     let copy =
         if enabled(app) { crate::widgets::primary_button(ui, label, true, size) } else { ui.add(egui::Button::new(label).min_size(size)) };
     if copy.clicked() {
-        let [claude, codex] = register_commands(&cli(), &copied_attach_args(port));
-        ui.ctx().copy_text(crate::assistantstart::setup_text(&claude, &codex));
+        ui.ctx().copy_text(prompt_text(&cli(), port));
         app.session.notify(tl!("Copied."), false);
     }
     ui.label(RichText::new(tl!("Paste it into Claude Code or Codex, not an ordinary chat.")).small().color(t.text_dim));
+    ui.label(RichText::new(tl!("Claude Code is set up for the folder it is open in.")).small().color(t.text_dim));
+}
+
+/// The setup prompt, for the RustGIS on `port`.
+fn prompt_text(cli: &str, port: u16) -> String {
+    let [claude, codex] = register_commands(cli, &copied_attach_args(port));
+    // As under Detailed instructions: without a port, the agent's environment chooses it.
+    let note = if port == rustgis_assistant::relay::DEFAULT_PORT {
+        format!("   If your environment sets RUSTGIS_MCP_PORT to another port, add {port} after --attach.\n")
+    } else {
+        String::new()
+    };
+    crate::assistantstart::setup_text(&claude, &codex, &note)
 }
 
 /// What an agent needs to connect: the lines that register the MCP server, its configuration and
@@ -1020,20 +1015,26 @@ mod tests {
         assert!(h.query_by_label(HTTP).is_none(), "the HTTP note remains while an agent is attached");
     }
 
-    /// Only a program given by its full path is added for every folder: a name alone could be
-    /// another program in one of them.
+    /// The lines add RustGIS the way each app does by itself, wherever `rustgis-cli` is.
     #[test]
-    fn only_a_found_cli_is_added_for_every_folder() {
-        let found = std::env::temp_dir().join(CLI_NAME).display().to_string();
-        assert!(register_commands(&found, &[])[0].starts_with("claude mcp add --scope user rustgis-app -- "));
-        assert!(register_commands(CLI_NAME, &[])[0].starts_with("claude mcp add rustgis-app -- "));
-        // Nor one in a folder that is gone once RustGIS closes.
-        let mount = std::env::temp_dir().join("gone-on-close");
-        assert!(!stays(&mount.join("usr/bin").join(CLI_NAME), Some(&mount)));
-        // Named another way too.
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        assert!(!stays(&src.join("lib.rs"), Some(&src.join("..").join("src"))));
-        assert!(stays(Path::new(&found), Some(&mount)) && stays(Path::new(&found), Some(Path::new(""))));
+    fn the_commands_leave_the_folders_to_each_app() {
+        for cli in [std::env::temp_dir().join(CLI_NAME).display().to_string(), CLI_NAME.to_string()] {
+            let [claude, codex] = register_commands(&cli, &[]);
+            assert!(claude.starts_with("claude mcp add rustgis-app -- "), "{claude}");
+            assert!(codex.starts_with("codex mcp add rustgis-app -- "), "{codex}");
+        }
+    }
+
+    /// The setup prompt has what **Detailed instructions** says about the port, when it leaves it out:
+    /// an agent whose environment names another would connect to another RustGIS.
+    #[test]
+    fn the_setup_prompt_says_how_to_reach_its_window() {
+        let usual = rustgis_assistant::relay::DEFAULT_PORT;
+        for port in [usual, 9000] {
+            let text = prompt_text(CLI_NAME, port);
+            assert_eq!(text.contains(&format!("RUSTGIS_MCP_PORT to another port, add {port} after --attach")), port == usual, "{text}");
+            assert_eq!(text.contains("mcp --attach 9000\n"), port == 9000, "{text}");
+        }
     }
 
     /// A missing `rustgis-cli` is said before the prompt is copied, and only then.

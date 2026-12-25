@@ -164,8 +164,8 @@ another between messages. A new session starts with the agent's own default.
 
 **Stop** ends the agent session. The next message starts a fresh session. Closing the pane,
 switching to another right-hand pane, opening the Project backstage or another project, or
-choosing another AI (including **Another AI…** and **Connect my agent** in that menu) or route
-also ends the current agent session.
+choosing another AI (including **Another AI…**) or route also ends the current agent session.
+**Connect my agent** in that menu leaves it running, and **Back to the conversation** returns to it.
 This keeps an agent from waiting for approvals in a pane you cannot see. To return to the
 built-in conversation, choose the provider you set up (such as **ChatGPT**) under **AI** if it
 isn't already selected. Then choose its provider route under **Using**, where offered, such as
