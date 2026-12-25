@@ -4498,6 +4498,16 @@ impl RustGisApp {
         RustGisApp::new(s)
     }
 
+    /// [`Self::with_sample`] without its disputed areas: tests that list the layers don't depend on
+    /// the worldview, which every test in the process shares.
+    #[cfg(test)]
+    pub(crate) fn with_four_layer_sample() -> Self {
+        let mut app = Self::with_sample();
+        let ids: Vec<u32> = app.session.map().layers.iter().filter(|l| l.name == "Disputed areas").map(|l| l.id).collect();
+        app.session.map_mut().remove_layers(&ids);
+        app
+    }
+
     /// Applies the worldview preference, downloading its countries if they aren't at hand; an
     /// untouched sample project's countries follow it.
     fn apply_worldview(&mut self) {
@@ -5292,6 +5302,7 @@ impl RustGisApp {
         self.workflow.spectral.clear_zone();
         crate::analysispane::forget_similar(&mut self.workflow);
         crate::analysispane::forget_route(&mut self.workflow);
+        crate::analysispane::forget_simulation(&mut self.workflow);
         (self.workflow.result, self.workflow.error) = (None, None);
         self.ws.task_edit = None;
         self.ws.task_step = 0;
@@ -5474,6 +5485,14 @@ impl RustGisApp {
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
             }
+            // Earth Engine computes for minutes at a time (#5550).
+            if id == "ee.add" {
+                return readjob::run(self, "ee.add", params);
+            }
+            if id == "ee.renew" {
+                let params = if params.is_null() { json!({}) } else { params };
+                return readjob::run(self, "ee.renew", params);
+            }
             // Reading a raster again in its other units reads its whole source.
             if id == "raster.scaled" {
                 return readjob::run(self, "raster.scaled", params);
@@ -5560,6 +5579,10 @@ impl RustGisApp {
             // Routing builds and searches the line network off the window thread, with progress and Cancel.
             if id == "analysis.route" {
                 return readjob::run(self, "analysis.route", params);
+            }
+            // Simulation tries random places in every polygon, so it runs there too (#5622).
+            if id == "analysis.simulate" {
+                return readjob::run(self, "analysis.simulate", params);
             }
             // Zooming to a layer read in place measures the features its definition query shows
             // (#4301): the database asked, on a thread of its own.
@@ -6072,6 +6095,9 @@ impl RustGisApp {
                     object.remove("request");
                 }
                 self.record_step(id, &replay, active);
+            } else if id == "ee.renew" && self.ws.recording.is_some() {
+                let replay = r.as_ref().map_or_else(|_| params.clone(), |answer| self.recorded_ee_renew_params(&params, answer));
+                self.record_step(id, &replay, active);
             } else {
                 self.record_step(id, &params, active);
             }
@@ -6087,6 +6113,38 @@ impl RustGisApp {
         self.save_layout_favourite();
         self.save_relief_presets();
         r
+    }
+
+    /// Parameters recorded for `ee.renew`: when none of `name`, `index` or `id` was given, names
+    /// the tile layer that was renewed (by its catalog `id` when it has one, else its `name`), so
+    /// replaying the task renews that layer rather than whichever is selected then.
+    fn recorded_ee_renew_params(&mut self, params: &Value, answer: &Value) -> Value {
+        if ["name", "index", "id"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null())) {
+            return params.clone();
+        }
+        let mut replay = if params.is_null() { json!({}) } else { params.clone() };
+        let Some(object) = replay.as_object_mut() else {
+            return replay;
+        };
+        let index = answer.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
+        let tile = index.and_then(|i| self.session.map().tiles.get(i));
+        if let Some(tile) = tile
+            && !tile.id.is_empty()
+        {
+            object.insert("id".into(), json!(tile.id));
+        } else if let Some(name) = answer.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
+            let shared = self.session.map().tiles.iter().filter(|t| t.name.eq_ignore_ascii_case(name)).count() > 1;
+            if shared && !self.ws.recording_shared_said.contains(&name.to_string()) {
+                let text = crate::i18n::fmt(
+                    "Two layers are named {name}: the step names it, so it replays on the first of them. Rename one to tell them apart.",
+                    &[("name", name)],
+                );
+                self.session.notify(text, false);
+                self.ws.recording_shared_said.push(name.to_string());
+            }
+            object.insert("name".into(), json!(name));
+        }
+        replay
     }
 
     /// The name of the active layer, when command `id` would act on it for want of a `layer`
@@ -6912,9 +6970,10 @@ impl RustGisApp {
                 self.workflow.pick = None;
                 match section.and_then(|s| analysispane::SECTIONS.iter().find(|x| x.0 == s)) {
                     Some((id, _)) => {
-                        // Opening the same Similar or Network section preserves its pending/completed
-                        // result, including when the pane was hidden while the worker finished.
-                        if (*id != "similar" && *id != "network") || self.workflow.section != *id {
+                        // Opening the same Similar, Network or Simulation section preserves its
+                        // pending/completed result, including when the pane was hidden while the
+                        // worker finished.
+                        if !matches!(*id, "similar" | "network" | "simulation") || self.workflow.section != *id {
                             analysispane::forget_similar(&mut self.workflow);
                             analysispane::forget_route(&mut self.workflow);
                             self.workflow.result = None;
@@ -8975,6 +9034,9 @@ impl RustGisApp {
                 if p.get("table").is_some_and(|t| !t.is_null()) {
                     let i = self.session.table_index(p)?;
                     let id = self.session.project.tables.get(i).map(|t| t.id).ok_or("no such table")?;
+                    if self.dialogs.asked_again(which, &self.session, Some(id), None) {
+                        return Ok(Value::Null);
+                    }
                     self.dialogs.open_on_table(which, &self.session, id)?;
                     return Ok(Value::Null);
                 }
@@ -8983,6 +9045,9 @@ impl RustGisApp {
                 // Attributes opened as a failure's fix targets the layer that failed.
                 if matches!(which, "addField" | "calculateField" | "selectByAttributes") && p.get("layer").is_some_and(|v| !v.is_null()) {
                     let id = self.session.layer_id(p)?;
+                    if self.dialogs.asked_again(which, &self.session, None, Some(id)) {
+                        return Ok(Value::Null);
+                    }
                     self.dialogs.open_on_layer(which, &self.session, id)?;
                     return Ok(Value::Null);
                 }
@@ -12577,6 +12642,41 @@ mod record_tests {
         assert_eq!(layers, [Some(&json!(dem.1)), None]);
     }
 
+    /// Recording a parameterless `ee.renew` step pins the renewed tile layer (by catalog id when
+    /// it has one, else by name), while explicit targets stay unchanged.
+    #[test]
+    fn an_ee_renew_step_names_the_tile_it_renewed() {
+        let mut app = RustGisApp::with_sample();
+        let mut first = rustgis_engine::map::TileLayer::new(
+            "SRTM",
+            rustgis_engine::map::TileKind::Raster,
+            "https://earthengine.googleapis.com/v1/projects/my-ee-project/maps/m1/tiles/{z}/{x}/{y}",
+        );
+        first.id = "cat-srtm".into();
+        let second = rustgis_engine::map::TileLayer::new(
+            "NDVI",
+            rustgis_engine::map::TileKind::Raster,
+            "https://earthengine.googleapis.com/v1/projects/my-ee-project/maps/m2/tiles/{z}/{x}/{y}",
+        );
+        let duplicate = rustgis_engine::map::TileLayer::new(
+            "NDVI",
+            rustgis_engine::map::TileKind::Raster,
+            "https://earthengine.googleapis.com/v1/projects/my-ee-project/maps/m3/tiles/{z}/{x}/{y}",
+        );
+        app.session.map_mut().tiles = vec![first, second, duplicate];
+        app.ws.recording = Some(Vec::new());
+
+        let with_id = app.recorded_ee_renew_params(&json!({}), &json!({"index": 0, "name": "SRTM"}));
+        assert_eq!(with_id, json!({"id": "cat-srtm"}));
+
+        let by_name = app.recorded_ee_renew_params(&serde_json::Value::Null, &json!({"index": 1, "name": "NDVI"}));
+        assert_eq!(by_name, json!({"name": "NDVI"}));
+        assert!(app.session.notices.iter().any(|n| n.text.contains("Two layers are named NDVI")), "{:?}", app.session.notices);
+
+        let explicit = app.recorded_ee_renew_params(&json!({"index": 1}), &json!({"index": 1, "name": "NDVI"}));
+        assert_eq!(explicit, json!({"index": 1}));
+    }
+
     /// A data cube's trend or summary records the active layer only when nothing else names its
     /// data (#4510): a step naming a catalogue's entry and a layer would be refused when it runs
     /// again, and one naming a collection, layers or a store doesn't read the layer.
@@ -14017,7 +14117,7 @@ mod record_tests {
         use rustgis_engine::data::{Dataset, Feature, Field, FieldType, GeometryType, Value as V};
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Text)]);
         for i in 0..3u64 {
-            ds.features.push_row(Feature { id: i + 1, geometry: None, attrs: vec![V::Int(i as i64), V::Text("x".into())] });
+            ds.features.push_row(Feature::new(i + 1, None, vec![V::Int(i as i64), V::Text("x".into())]));
         }
         let bytes = rustgis_engine::data::source::parquet::write(&ds).unwrap();
         let mut app = RustGisApp::with_sample();
@@ -14586,7 +14686,7 @@ mod record_tests {
         use rustgis_engine::render::rustgis_tiles::cache;
         use std::io::{Read, Write};
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Text)]);
-        ds.features.push_row(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7), Cell::Text("x".into())] });
+        ds.features.push_row(Feature::new(1, None, vec![Cell::Int(7), Cell::Text("x".into())]));
         let body = rustgis_engine::data::source::parquet::write(&ds).unwrap();
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", server.local_addr().unwrap());
@@ -14636,7 +14736,7 @@ mod record_tests {
                     char::from(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(seed >> 58) as usize])
                 })
                 .collect();
-            ds.features.push_row(Feature { id: i, geometry: None, attrs: vec![Cell::Int(i as i64), Cell::Text(b)] });
+            ds.features.push_row(Feature::new(i, None, vec![Cell::Int(i as i64), Cell::Text(b)]));
         }
         let slow = crate::fetching::slow_ranges(rustgis_engine::data::source::parquet::write(&ds).unwrap());
         let mut app = RustGisApp::with_sample();
@@ -14955,7 +15055,7 @@ mod record_tests {
         use rustgis_engine::data::{Dataset, Feature, Field, FieldType, GeometryType, Value as Cell};
         let _turn = crate::fetching::turn();
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer)]);
-        ds.features.push_row(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7)] });
+        ds.features.push_row(Feature::new(1, None, vec![Cell::Int(7)]));
         let slow = crate::fetching::slow_ranges(rustgis_engine::data::source::parquet::write(&ds).unwrap());
         // Held: nothing lands while what was started is looked at.
         slow.open.store(false, std::sync::atomic::Ordering::Relaxed);

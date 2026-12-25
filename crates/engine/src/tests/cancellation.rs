@@ -591,7 +591,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
             vec![rustgis_data::Field::new("n", rustgis_data::FieldType::Integer)],
         );
         for i in 0..64 {
-            table.features.push_row(rustgis_data::Feature { id: i + 1, geometry: None, attrs: vec![rustgis_data::Value::Int(i as i64)] });
+            table.features.push_row(rustgis_data::Feature::new(i + 1, None, vec![rustgis_data::Value::Int(i as i64)]));
         }
         let data = base64::engine::general_purpose::STANDARD.encode(rustgis_data::source::parquet::write(&table).unwrap());
         read(&s, "layer.addDataBytes", &json!({"fileName": "t.parquet", "data": data}));
@@ -664,6 +664,9 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         "analysis.route",
         &json!({"layer": "Rivers", "from": [river_ends.0.x, river_ends.0.y], "to": [river_ends.1.x, river_ends.1.y]}),
     );
+    // Simulation tries random places polygon by polygon: a fixed number, and one from a field.
+    read(&s, "analysis.simulate", &json!({"layer": "Countries", "count": 2}));
+    read(&s, "analysis.simulate", &json!({"layer": "Countries", "field": "pop_est", "rate": 0.0000001}));
     // The topology worker evaluates the primary query before its geometric check.
     {
         let id = s.map().layer_by_name("Cities").unwrap().id;
@@ -825,12 +828,17 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("countPoints", json!({"polygons": "Countries", "points": "Cities"})),
         // Case fields alone: no statistic, so only the group loop looks at Cancel.
         ("summaryStatistics", json!({"input": "Cities", "case": "featurecla"})),
+        // A point layer: the branch that measures one row after another on its own thread (#5612).
+        ("calculateGeometry", json!({"input": "Cities"})),
         ("convexHull", json!({"input": "Countries", "group": "None", "output": "Hulls_each"})),
         ("convexHull", json!({"input": "Countries", "group": "All", "output": "Hulls_all"})),
         ("kernelDensity", json!({"input": "Cities", "crs": "EPSG:3857", "pixelSize": if boundaries { 2000 } else { 1000000 }})),
         ("idwInterpolation", json!({"input": "Cities", "field": "pop_max", "pixelSize": if boundaries { 0.01 } else { 1.0 }})),
         ("kriging", json!({"input": "Cities", "field": "pop_max", "pixelSize": if boundaries { 0.01 } else { 1.0 }})),
         ("getisOrdGiStar", json!({"input": "Cities", "field": "pop_max", "neighbors": 2})),
+        // The distance band takes its own path: 1.2 km holds each of the four local points of the
+        // boundaries pass and the next one along, but not all of them.
+        ("getisOrdGiStar", json!({"input": "Cities", "field": "pop_max", "neighborhood": "Distance band", "distance": 1.2})),
         ("tabulateArea", json!({"raster": dem, "zones": "Countries"})),
         ("checkDem", json!({"input": dem})),
         ("flowpathCharacteristics", json!({"flowpath": "Rivers", "input": dem, "basins": "Countries"})),
@@ -962,7 +970,11 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ),
         (
             "ee.add",
-            "its read ahead makes up to four sequential HTTP requests (token renewal, map POST, and one 401 retry), or with bbox one getPixels request per part of the box, with Cancel checks (rustgis_data::progress::check) between them, while each blocking request itself has no check inside it and is bounded by its timeout (30 s for a map, 2 minutes for a part of a box); the sweep's cases would each need a signed-in session and a mock Earth Engine, which its shared fixtures don't hold (cmd::ee, ee_maps and ee_pixels tests cover it, including Cancel between requests)",
+            "its read ahead makes up to four sequential HTTP requests (token renewal, map POST, and one 401 retry), or with bbox one getPixels or computePixels request per part of the box, with Cancel checks (rustgis_data::progress::check) between them, while each blocking request itself has no check inside it and is bounded by its timeout (30 s for a map, 2 minutes for a part of a box, 6 for a computed one); the sweep's cases would each need a signed-in session and a mock Earth Engine, which its shared fixtures don't hold (cmd::ee, ee_maps and ee_pixels tests cover it, including Cancel between requests)",
+        ),
+        (
+            "ee.renew",
+            "its read ahead makes the map request ee.add does, with the same Cancel checks and timeout, and would need the same signed-in session and mock (cmd::ee and ee_maps tests cover it)",
         ),
         (
             "ee.signIn",

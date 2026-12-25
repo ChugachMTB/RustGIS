@@ -1390,6 +1390,7 @@ impl Agent {
                 command,
                 Some(
                     "analysis.route"
+                        | "analysis.simulate"
                         | "labels.convert"
                         | "labels.report"
                         | "edit.calculateGeometry"
@@ -1402,6 +1403,8 @@ impl Agent {
                         | "layer.sizeBy"
                         | "map.reloadTiles"
                         | "map.repairTiles"
+                        | "ee.add"
+                        | "ee.renew"
                 )
             );
         // A switch of a raster's units waits only when it reads the raster again.

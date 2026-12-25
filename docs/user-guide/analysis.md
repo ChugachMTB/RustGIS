@@ -26,7 +26,9 @@ a display filter hiding a feature keeps it out, and a click picks the feature dr
 selectable layers. **Select By Attributes** takes a SQL clause and checks it as you type and shows how many rows
 match, saying "Counting matching rows…" until the desktop app has the number (buttons
 add a field or an operator, and the **Functions** and **Variables** menus add the language's
-functions and variables); **Select By Location** picks features that touch another layer's features or lie
+functions and variables); layers that share a name are numbered under **Input Rows** from the
+top of the drawing order, as in *Roads (1 of 2)*;
+**Select By Location** picks features that touch another layer's features or lie
 within a search distance of them (or, inverted, those that don't). Selected features draw in
 cyan and are highlighted in the attribute table, and the selection is synced both ways. Switch,
 clear or zoom to the selection, or make a new layer from it (**Make Layer From Selected
@@ -74,6 +76,17 @@ table is in use the arrow keys don't pan, turn or tilt the map or nudge a layout
 scroll the map or layout and they do again. While you type in a cell or in **Filter rows…**, the
 keys are the text box's. A shortcut you give an arrow key or Enter still runs its command.
 
+While you type in a cell, **Tab** keeps the value and opens the next cell to the right, and
+**Shift+Tab** the next one to the left, with its value selected so that typing replaces it. They go
+by the columns as shown, passing over **Feature ID**, pictures and a column whose name is also
+another's. At the end of the row the editor closes and the outline stays on the cell. If the value
+can't be saved (letters in a number column, say), it says why and the editor stays where it is until
+you correct it or press Escape. A row the value moves in a sorted table is scrolled to; one the
+filter now hides ends the editing. On the desktop, a standalone table's values are saved in the
+background: one typed while the last is still being saved isn't written, it says so, and Tab leaves
+the editor on its cell with it, to press Tab or Enter again once the save has finished. A value
+refused only as it is saved (by a data rule, say) is said after the editor has moved on.
+
 **Detach**, at the end of the table's toolbar, moves the table to a window of its own, for a
 second monitor: a system window on the desktop, a window inside the app in the browser. There it
 fills the window rather than a strip under the map, with the same layer or table, sorting, filter,
@@ -105,9 +118,9 @@ Value and Delete act on its own selection.
 Right-click a column header for **Hide Column**, **Move Left**, **Move Right** and **Show All
 Columns**. A hidden column is only left out of the table: export, selection, expressions and the
 map are unchanged. The toolbar says how many columns are hidden, and clicking it shows them all.
-Hiding the column the rows are sorted by clears the sort. The order and hidden columns, like the
-text in **Filter rows…** and **Selected only**, are kept per table until another project is opened,
-and are not saved in the project.
+Hiding the column the rows are sorted by clears the sort. The order, widths and hidden columns, like
+the text in **Filter rows…** and **Selected only**, are kept per table until another project is
+opened, and are not saved in the project.
 
 **Rename Column…** in the same menu opens the column's name for typing: press Enter to show the
 column by the new name, or click elsewhere (including Close Table) to keep it. Escape cancels the
@@ -209,7 +222,8 @@ it belongs to the first of them.
 
 A standalone table opens from its right-click menu in Layers and is edited as a layer is:
 double-click a cell to change it, and use the toolbar to add a row, add a field or calculate a
-field over every row; a column's menu converts its field or deletes it (**Delete Field**).
+field over the selected rows, or every row when none is selected; a column's menu converts its
+field or deletes it (**Delete Field**).
 Cells, new rows and Calculate Field need editing on (**Edit › Edit**); adding, converting and
 deleting fields don't, as for a layer. Each edit is one undo step. On the desktop, table writes
 run in the background with progress or a busy indicator and **Cancel**. Queued edits run in
@@ -235,7 +249,10 @@ by case cannot be changed there.
 The `edit.*` commands take the table as `"table"` (its name or id) instead of `"layer"`:
 `edit.setValue`, `edit.addField`, `edit.deleteField`, `edit.convertField`, `edit.calculateField`,
 `edit.addFeature` with `"attributes"` and no geometry, which adds a row, and `edit.delete` with
-`"rows"`, which deletes them. As for a layer, a notice says when a field can't hold a value whole
+`"rows"`, which deletes them. `edit.calculateField` also accepts optional `"rows"` in that same
+number-and-run form; omitted or null `"rows"` calculates every row. The attribute-table dialog
+sends its view's selected rows explicitly, or omits `"rows"` when none are selected. As for a
+layer, a notice says when a field can't hold a value whole
 (a fraction in a whole-number field), and when an attribute names no field. A new row's
 attributes match exact field names first, then a unique match ignoring case; an ambiguous name is
 refused. When two keys reach the same field, a notice names the key left out.
@@ -1623,10 +1640,10 @@ instead.
   Overlapping** covers the area without gaps (H3, by its own rule, also keeps a cell that only
   touches the area's outline); **Center** keeps the cells whose centre is inside. A polygon part
   with no usable outline (fewer than three corners, for example, or a corner past a pole), a point
-  or line whose vertices aren't numbers or are past a pole and a cell that can't be drawn are
-  left out, and counted in a notice (`dropped.geometry`). So is a line or multipoint with only
-  some such vertices: the area is taken from its other vertices. A hole with no usable
-  outline is left out, so the area inside it is covered too, and counted in another
+  or line whose vertices aren't numbers, are past a pole or are past ±180° longitude, and a cell
+  that can't be drawn are left out, and counted in a notice (`dropped.geometry`). So is a line or
+  multipoint with only some such vertices: the area is taken from its other vertices. A hole with
+  no usable outline is left out, so the area inside it is covered too, and counted in another
   (`dropped.ring`). A feature with no geometry or an empty one has nothing to cover, and is counted
   in a plain notice.
 - **Aggregate Points to Grid** counts a point layer's points (its selection, when there is one) by
@@ -1648,29 +1665,46 @@ instead.
   projection, which the `plane` field names. In a projection local to the area (a national or UTM
   system), every cell has about the same area on the ground; in Web Mercator, cells shrink on the
   ground away from the equator, and stop at 85.05° north and south: Generate Tessellation cuts an
-  area past it there and says so in the run's message, and Aggregate Points to Grid leaves a
-  point past it out and counts it in its notice. A cell whose corners the
+  area past it there and says so in a notice (`dropped.cells`), and Aggregate Points to Grid leaves
+  a point past it out and counts it in its notice. A cell whose corners the
   projection can't take back to longitudes and latitudes is left out, and counted too.
 - **Limits:** a run makes at most 200,000 cells, and one whose area would need far more is refused
   before it's covered, with the count in the message.
 
 **Hot Spot Analysis (Getis-Ord Gi\*)** (`getisOrdGiStar`) finds where high or low values of a
 numeric field cluster among the points of a point layer. For each point it adds up the point's
-value and those of its nearest `neighbors` other points (8 by default), and compares that sum with
-the sum of that many values drawn at random from the whole layer (Ord and Getis, 1995, with equal
-weights). The output is a copy of the analyzed rows (all of them, or only the selected ones), in
+value and those of the points it is compared with, and compares that sum with the sum of that many
+values drawn at random from the whole layer (Ord and Getis, 1995, with equal weights). With
+**Neighborhood** set to *Nearest points* (the default) those are its nearest `neighbors` other
+points (8 by default); with *Distance band*, every other point within **Distance**, in **Distance
+Units** (kilometers by default), one exactly that far included. The output is a copy of the analyzed rows (all of them, or only the selected ones), in
 the same order, with four new fields: `gi_z`, the z-score (positive where high values cluster); `gi_p`, its two-sided p-value;
 `gi_bin`, from -3 (cold, 99% confidence) to 3 (hot, 99% confidence), 0 where nothing stands out;
 and `gi_neighbors`, the number of other points compared. A bin is 3, 2 or 1 for a p-value up to
 0.01, 0.05 or 0.10. With **Correct for Multiple Testing (FDR)** on (the default), the bins use
 Benjamini-Hochberg-adjusted p-values over all the points analyzed; `gi_p` is always the unadjusted
-one. A layer needs at least two more points than `neighbors`, and a field that is the same for
-every point can't be analyzed. With a selection, only the selected points are analyzed, and the output holds just those.
+one. A layer needs at least two more points than `neighbors` (three points for a distance band),
+and a field that is the same for every point can't be analyzed. With a selection, only the selected points are analyzed, and the output holds just those.
+
+With a distance band, `gi_neighbors` differs from point to point. A point with no other point in
+its band has no one to be compared with, and a point with every point in its band has a statistic
+that is 0/0: each is kept with empty `gi_z`, `gi_p` and `gi_bin` (its `gi_neighbors` says how many
+were in its band) and counted in the notice below, and the multiple-testing adjustment covers only
+the points that have a score. If no point has one, the run stops and says so: use a distance that
+reaches some points but not all. In a script, on the command line or in the browser, a band so wide
+that the lookups of all the points add up to more than the computer takes (each point reaching
+about as many points as there are) is refused with that advice; the desktop app runs it from the
+Tools pane with progress and Cancel instead. Either way, a distance near the spacing of the points
+works better than one near the extent of the layer. Nothing is kept for each point's band, so a
+wide band costs time, not memory.
 
 Of equally distant neighbors the first in the layer is taken. On a longitude/latitude layer
 neighbors are ranked by an approximate flat distance, with east-west differences scaled by the
 cosine of each point's latitude, which the run's message says; the points of a layer in a local
-projected system (a UTM zone, a national grid) are ranked in its own plane. Web Mercator and the
+projected system (a UTM zone, a national grid) are ranked in its own plane. A distance band is
+measured the same way: flat in the layer's own unit in a projected system (feet are converted),
+and on longitude/latitude from a degree of latitude of 111.195 km and the same cosine, so a point
+near the edge of a band can fall on either side of it. Web Mercator and the
 other world projections are worked on in longitude/latitude.
 
 On a longitude/latitude layer, points spanning more than 180 degrees of longitude are refused:
@@ -2228,7 +2262,7 @@ click them on the map:
 | Geostatistical Wizard | An IDW surface from feature values, using 12 nearest neighbours by default |
 | Network Analysis | The shortest (or cheapest, by a cost field) route over a line layer |
 | Neighborhood Explorer | What lies within a distance of a point, with sums of numeric fields |
-| Simulation | Random points in polygons (a fixed number, or from a field × rate), spread in the layer's own coordinates when it is held in a projected system, else in longitude/latitude (then held in the project's coordinate system when it has one, other than a geocentric one; a polygon with a place that can't be given in longitude/latitude gets no points, and a notice counts them). The same notice counts a feature that points are asked for in and that has no geometry, or is a point or line. A polygon gets at most 100,000 points, and at most 200 random tries for each point; with a fixed number, all the polygons also share 50 million tries, used in row order. So a polygon that fills little of its extent, such as a thin one or one whose parts lie far apart, can get fewer points than asked for (in the sample's Countries, Fiji, with parts on both sides of 180°, gets 46 of the default 100), and so can any polygon after the shared tries are used up. A notice counts these polygons, and those whose field asks for more than 100,000, as the loss [`dropped.over-limit`](loss-codes.md#dropped.over-limit). A fixed number above 100,000 is capped there, with a plain notice |
+| Simulation | Random points in polygons (a fixed number, or from a field × rate), spread in the layer's own coordinates when it is held in a projected system, else in longitude/latitude (then held in the project's coordinate system when it has one, other than a geocentric one; a polygon with a place that can't be given in longitude/latitude gets no points, and a notice counts them). The same notice counts a feature that points are asked for in and that has no geometry, or is a point or line. A polygon gets at most 100,000 points, and at most 200 random tries for each point; with a fixed number, all the polygons also share 50 million tries, used in row order. So a polygon that fills little of its extent, such as a thin one or one whose parts lie far apart, can get fewer points than asked for (in the sample's Countries, Fiji, with parts on both sides of 180°, gets 46 of the default 100), and so can any polygon after the shared tries are used up. A notice counts these polygons, and those whose field asks for more than 100,000, as the loss [`dropped.over-limit`](loss-codes.md#dropped.over-limit). A fixed number above 100,000 is capped there, with a plain notice. On the desktop the points are made in the background with progress and **Cancel**; when another project or map is opened, or the project's coordinate system or the layer (its name, rows, fields, selection, definition query or coordinate system) changes meanwhile, none are added and the run says to ask again, as it does when a datum grid arrives between the conversion of the polygons to longitude/latitude and that of the points back |
 | Data Engineering | Counts, nulls, distinct values, min, max and mean of every field |
 | Exploratory Analysis | Histograms and correlations of numeric fields |
 | Embeddings | The features most like the selected one, by their numeric attributes |
@@ -2280,13 +2314,17 @@ statistics; converting a mean angle would not give the mean percent. The result'
 named **Slope (degrees)** or **Slope (percent)**, which `raster.info` shows and a saved project
 or GeoTIFF export keeps; a later step in a chain names it again.
 
-Slope, aspect and hillshade keep a missing centre cell as NoData. At the raster boundary,
-they use the nearest edge cell for a neighbour outside the grid. An invalid neighbour inside
-the grid is replaced by the centre cell's elevation. A notice names the function and counts
-the valid output cells using each treatment; a cell can appear in both counts. These choices
-also apply in the Function Editor. A function run in blocks counts only kept output cells.
-For an intermediate terrain step in a tiled chain, the notice gives an upper bound that can
-include repeated margin evaluations needed by later steps; it says when this applies.
+Slope, aspect and hillshade keep a missing centre cell as NoData. By default (`"computeEdges": true`),
+at the raster boundary they use the nearest edge cell for a neighbour outside the grid, and replace
+an invalid neighbour inside the grid with the centre cell's elevation. A notice names the function
+and counts the valid output cells using each treatment; a cell can appear in both counts. The
+Function Editor keeps this default edge treatment. Pass `"computeEdges": false` in
+`raster.function` or a `raster.functionChain` step's command parameters to leave any cell whose
+3 × 3 window leaves the grid or meets NoData without a value instead (matching `gdaldem`'s
+default), with no boundary substitution notice; cells with a full valid 3 × 3 window give the same
+result bit for bit. A function run in blocks counts only kept output cells. For an intermediate
+terrain step in a tiled chain, the notice gives an upper bound that can include repeated margin
+evaluations needed by later steps; it says when this applies.
 
 Slope, aspect and hillshade need the cell size in the elevation's unit. On a projected DEM the
 cell size is taken as it is, so elevations must be in the same unit as the coordinates (feet
@@ -2487,7 +2525,7 @@ too, so a file that opened earlier in the session can be refused later.
 | `threadScratchBytes`: working memory a tool's threads take together, beyond one thread's | 256 MiB | a sixteenth of memory, on top of the quarter | 4 GiB |
 | `undoBytes`: estimated Undo and Redo step records, allocation keys, copied payloads such as embedded pictures, and the feature and raster data the steps alone retain | 256 MiB | the bytes themselves | 4 GiB |
 | `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 3 bytes for each byte of the file (about 1.3 GiB for every 16 GB) | 4 GiB |
-| `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF, GeoJSON not read in place, and the like; KML, KMZ, LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
+| `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF and the like; LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; a GeoJSON FeatureCollection, KML or KMZ past it is read from its file within the whole-read budget instead; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
 
 RustGIS keeps up to 200 Undo and Redo steps combined, within the `undoBytes` memory budget.
 To stay within these limits, RustGIS drops the oldest Undo steps first, then the farthest Redo steps.
@@ -2543,8 +2581,8 @@ project (New, Open, the sample, a template, or the same one again), from the app
 assistant or an agent, starts the pane blank: the script, its results, the count and the Details
 window go with the old project, and the find bar closes, forgetting what was in it. A script that
 opens a project itself stays, with its results, as the new project's Run #1. On the desktop, a
-script's tools, models and batches, with selections, layer renames and definition queries, the
-environment, the projection and spectral zones between them, are worked out
+script's tools, models, batches, routes and simulations, with selections, layer renames and
+definition queries, the environment, the projection and spectral zones between them, are worked out
 in the background first, so the map and the rest of the window stay in use: the status bar shows
 **Run Script** and **Cancel**, and the results say **Running…** until the run is added. From the
 first line of any other kind (an edit, Add Data, a save, an export, a style or a zoom, a plugin

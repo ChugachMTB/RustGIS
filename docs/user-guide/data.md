@@ -480,6 +480,10 @@ FROM read_parquet('s3://overturemaps-us-west-2/release/2026-09-23.1/theme=places
 WHERE bbox.xmin BETWEEN -83.95 AND -83.89 AND bbox.ymin BETWEEN 35.94 AND 35.98
 ```
 
+A KML read with `ST_Read`, including one inside a KMZ (`/vsizip/places.kmz/doc.kml`), may give only
+each placemark's name and description, without its ExtendedData fields; `layer.addSql` says so.
+**Add Data** reads those fields, up to its size limit.
+
 The first geometry column becomes the layer's geometry; other columns become its attributes (types
 RustGIS doesn't read, such as lists, as text). `DATE` columns become dates, `TIMESTAMP` columns
 date-times without a zone and `TIMESTAMPTZ` columns instants in UTC; a `TIMESTAMP_NS` is a
@@ -1962,7 +1966,7 @@ rustgis-cli run --data Reflectance.tif --cmd 'share.exportRaster={"layer":"Refle
 
 GeoTIFFs may be regular or cloud-optimised: grey, RGB(A), palette (coloured by the file's colour
 table, as land cover such as the NLCD is) or multiband, of any pixel type, tiled or striped, and
-compressed with Deflate, LZW, PackBits, JPEG, Zstandard or LERC (alone, or wrapped in Deflate or
+compressed with Deflate, LZW, PackBits, JPEG, WebP, Zstandard or LERC (alone, or wrapped in Deflate or
 Zstandard, as GDAL writes it; samples LERC marks invalid are no-data, and an alpha GDAL kept as
 LERC's mask is put back). JPEG-compressed YCbCr images are shown
 as RGB; other YCbCr and CMYK images aren't read. A rotated or skewed image is resampled (nearest pixel)

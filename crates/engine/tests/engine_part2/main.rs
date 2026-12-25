@@ -364,7 +364,11 @@ fn exporting_features_adds_or_replaces_a_table_in_an_existing_geopackage() {
     let out =
         s.run("share.exportLayer", &json!({"layer": "Countries", "path": path, "mode": "replaceTable", "tableName": "Cities"})).unwrap();
     assert_eq!(out["replaced"].as_bool(), Some(true));
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("replaced its table Cities, dropping")));
+    // The old table had nothing the new one is made without, so replacing it is no loss.
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.loss(), n.text.clone())).collect();
+    assert!(said.iter().any(|(loss, t)| loss.is_none() && t.ends_with("replaced its table Cities")), "{said:?}");
+    let detail = Some(rustgis_data::loss::LossCode::DroppedTableDetail);
+    assert!(said.iter().all(|(loss, _)| *loss != detail), "{said:?}");
     let countries = s.map().layer_by_name("Countries").map(|l| l.dataset.features.len()).unwrap();
     let count = |t: &str| rustgis_data::source::open_path(&path, Some(t)).unwrap().info().count;
     assert_eq!(count("Cities"), Some(countries as u64));
@@ -5223,7 +5227,7 @@ fn buffer_point_adds_only_the_buffer() {
 #[test]
 fn layer_groups_hold_related_layers_together() {
     use rustgis_engine::render::View;
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(&s), ["Cities", "Rivers", "Lakes", "Countries"]);
     let depth = s.undo_depth();
@@ -5338,7 +5342,7 @@ fn layer_groups_hold_related_layers_together() {
 
 #[test]
 fn hand_edited_layer_groups_open_bounded_and_unambiguous() {
-    let mut s = world();
+    let mut s = four_layer_world();
     s.run("group.add", &json!({"name": "A", "layers": ["Cities"]})).unwrap();
     let mut v: Value = serde_json::from_str(&serde_json::to_string(&s.project).unwrap()).unwrap();
     let map = &mut v["maps"][0];
@@ -5368,7 +5372,7 @@ fn hand_edited_layer_groups_open_bounded_and_unambiguous() {
 
 #[test]
 fn a_new_layer_goes_above_a_group_rather_than_into_it() {
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     // A group at the top of the drawing order: a new layer goes on top (#808), above the group.
     s.run("group.add", &json!({"name": "Base", "layers": ["Cities", "Rivers"]})).unwrap();
@@ -5381,7 +5385,7 @@ fn a_new_layer_goes_above_a_group_rather_than_into_it() {
 
 #[test]
 fn a_layer_drops_into_and_out_of_a_group_at_a_place() {
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     let g = s.run("group.add", &json!({"name": "Water", "layers": ["Rivers", "Lakes"]})).unwrap()["group"].clone();
     assert_eq!(names(&s), ["Cities", "Rivers", "Lakes", "Countries"]);
@@ -5415,7 +5419,7 @@ fn a_layer_drops_into_and_out_of_a_group_at_a_place() {
 #[test]
 fn a_layer_drops_at_the_end_with_explicit_null_before() {
     for in_group in [false, true] {
-        let mut s = world();
+        let mut s = four_layer_world();
         let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
         let g = s.run("group.add", &json!({"name": "Water", "layers": ["Rivers", "Lakes"]})).unwrap()["group"].clone();
         let group = if in_group { g } else { Value::Null };
@@ -5440,7 +5444,7 @@ fn a_layer_drops_at_the_end_with_explicit_null_before() {
 
 #[test]
 fn a_moved_group_never_lands_inside_another() {
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     s.run("group.add", &json!({"name": "A", "layers": ["Cities"]})).unwrap();
     s.run("group.add", &json!({"name": "B", "layers": ["Lakes", "Countries"]})).unwrap();
@@ -5452,7 +5456,7 @@ fn a_moved_group_never_lands_inside_another() {
 
 #[test]
 fn a_layer_leaving_a_group_never_splits_it() {
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     s.run("group.add", &json!({"name": "A", "layers": ["Rivers", "Lakes", "Countries"]})).unwrap();
     assert_eq!(names(&s), ["Cities", "Rivers", "Lakes", "Countries"]);
@@ -5546,7 +5550,7 @@ fn hostile_group_params_never_panic() {
 
 #[test]
 fn hand_edited_group_parents_open_without_loops_or_too_many_levels() {
-    let mut s = world();
+    let mut s = four_layer_world();
     s.run("group.add", &json!({"name": "A", "layers": ["Cities"]})).unwrap();
     let mut v: Value = serde_json::from_str(&serde_json::to_string(&s.project).unwrap()).unwrap();
     let id = |n: &str| s.map().layer_by_name(n).unwrap().id;
@@ -7691,7 +7695,7 @@ fn layer_selection_survives_a_failed_project_open() {
 
 #[test]
 fn several_layers_move_to_the_top_with_one_in_a_group() {
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     s.run("group.add", &json!({"layers": ["Lakes", "Countries"]})).unwrap();
     assert_eq!(names(&s), ["Cities", "Rivers", "Lakes", "Countries"]);
@@ -13785,9 +13789,9 @@ fn a_rounded_time_is_said_once() {
     }
 }
 
-/// Files read as they are added, on the UI thread in the desktop app (a GeoJSON document that
-/// isn't a FeatureCollection, a KML), stay within 256 MiB whatever the memory (#2408), saying so.
-/// The KML is a sparse file. The GeoJSON is padded with 256 MiB of spaces, which it may end in: a
+/// A GeoJSON document that isn't a FeatureCollection, read as it is added, stays within 256 MiB
+/// whatever the memory (#2408), saying so; a KML past it is read from its file. The KML is a
+/// sparse file. The GeoJSON is padded with 256 MiB of spaces, which it may end in: a
 /// sparse file's NUL tail is a parse error before the size is looked at.
 #[test]
 fn files_read_on_the_calling_thread_stay_within_the_floor() {
@@ -13809,12 +13813,105 @@ fn files_read_on_the_calling_thread_stay_within_the_floor() {
         let e = rustgis_data::io::with_max_bytes(past * 2, || {
             s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap_err()
         });
-        // At the floor, 256 MiB: a KML in the form the app translates; a GeoJSON document that
-        // isn't a FeatureCollection in its own, with the hint for a CityJSON model named .json.
+        // Past the floor, 256 MiB, a KML is read from its file, so this one is refused for never
+        // closing; a GeoJSON document that isn't a FeatureCollection is refused at the floor, with
+        // the hint for a CityJSON model named .json.
         if name.ends_with(".kml") {
-            assert_eq!(e, rustgis_data::io::file_size_error(&path.display().to_string(), rustgis_data::io::BYTES_FLOOR), "{name}");
+            assert!(e.ends_with("the document ends before its elements close"), "{name}: {e}");
         } else {
             assert!(e.contains("at most 256 MiB; it is 257 MiB") && e.contains(".city.json"), "{name}: {e}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A GeoJSON past the size read as text opens whole with `"stream": false`, read from its file a
+/// feature at a time, and says Publish to Source can't write it back; Publish refuses saying why.
+#[test]
+fn a_geojson_opened_past_the_text_limit_says_it_cant_be_published() {
+    let dir = std::env::temp_dir().join(format!("rustgis-past-text-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("sites.geojson");
+    let features: Vec<String> = (0..12_000)
+        .map(|i| format!(r#"{{"type":"Feature","properties":{{"n":{i}}},"geometry":{{"type":"Point","coordinates":[{},1]}}}}"#, i % 90))
+        .collect();
+    std::fs::write(&path, format!(r#"{{"type":"FeatureCollection","features":[{}]}}"#, features.join(","))).unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > 1 << 20);
+    let mut s = new_session(Project::default());
+    rustgis_data::io::with_max_bytes(1 << 20, || {
+        let mark = s.notice_mark();
+        s.run("layer.addData", &json!({"path": path, "stream": false})).unwrap();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|n| n.contains("past the 1 MiB Publish to Source reads on this computer")), "{said:?}");
+        let layer = s.map().layers.first().unwrap();
+        assert_eq!(layer.dataset.features.len(), 12_000);
+        let id = layer.id;
+        let e = s.run("source.publish", &json!({"layer": id})).unwrap_err();
+        assert!(e.contains("past the 1 MiB Publish to Source reads") && e.contains("Export Features"), "{e}");
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A KML or KMZ past the size every computer reads whole is read from its file a placemark at a
+/// time: Add Data adds the layers, styles and ground overlays, and says what it says, as for one
+/// read whole.
+#[test]
+fn large_kml_and_kmz_files_add_as_they_do_read_whole() {
+    let dir = std::env::temp_dir().join(format!("rustgis-large-kml-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kml = r##"<kml xmlns="http://www.opengis.net/kml/2.2"><Document><Folder><name>F</name>
+<Placemark><name>a</name><styleUrl>#s</styleUrl><LineString><coordinates>0,0 1,1</coordinates></LineString></Placemark>
+<Placemark><name>b</name><ExtendedData><Data name="n"><value>4</value></Data></ExtendedData><Point><coordinates>1,2,5</coordinates></Point></Placemark>
+</Folder><Placemark/><Style id="s"><LineStyle><color>ff0000ff</color></LineStyle></Style>
+<GroundOverlay><name>G</name><Icon><href>missing.png</href></Icon><LatLonBox><north>1</north><south>0</south><east>1</east><west>0</west></LatLonBox></GroundOverlay>
+</Document></kml>"##;
+    let kml_path = dir.join("places.kml");
+    std::fs::write(&kml_path, kml).unwrap();
+    let kmz_path = dir.join("places.kmz");
+    std::fs::write(&kmz_path, rustgis_data::zip::write(&[("doc.kml".into(), kml.as_bytes().to_vec())]).unwrap()).unwrap();
+    for path in [&kml_path, &kmz_path] {
+        let mut whole_notices = Vec::new();
+        for params in [json!({"path": path}), json!({"path": path, "layer": "points"}), json!({"path": path, "layer": "lines"})] {
+            let added = |large: bool| {
+                let mut s = new_session(Project::default());
+                let mark = s.notice_mark();
+                let run = |s: &mut Session| s.run("layer.addData", &params).unwrap();
+                if large {
+                    rustgis_data::kml::with_reads_from_file_above(0, || run(&mut s));
+                } else {
+                    run(&mut s);
+                }
+                let layers: Vec<String> = s
+                    .map()
+                    .layers
+                    .iter()
+                    .map(|l| {
+                        let (n, fields, features, source) =
+                            (l.dataset.features.len(), &l.dataset.fields, &l.dataset.features, &l.dataset.source);
+                        format!("{} {n} {fields:?} {features:?} {source:?}", l.name)
+                    })
+                    .collect();
+                let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+                (layers, notices)
+            };
+            let (layers, notices) = added(true);
+            assert!(!layers.is_empty(), "{params}");
+            // What the document says, it says whichever layer is picked, the second one too
+            // (ground overlays are drawn only with the whole file, and say so, and what a layer
+            // says is said with that layer).
+            if params.get("layer").is_none() {
+                whole_notices = notices
+                    .iter()
+                    .filter(|n| !n.contains("layer") && !n.contains("picture") && !n.starts_with("places points"))
+                    .cloned()
+                    .collect();
+                assert!(!whole_notices.is_empty(), "{notices:?}");
+            } else {
+                for said in &whole_notices {
+                    assert!(notices.contains(said), "{params}: {said} not in {notices:?}");
+                }
+            }
+            assert_eq!((layers, notices), added(false), "{params}");
         }
     }
     let _ = std::fs::remove_dir_all(dir);
@@ -13843,7 +13940,7 @@ fn files_read_whole_take_the_size_read_into_memory() {
         for (command, params) in [("layer.addData", json!({"path": path})), ("info.fileLayers", json!({"path": path}))] {
             let e = rustgis_data::io::with_max_bytes(size - 1, || s.run(command, &params).unwrap_err());
             // Refused at the limit taken, not a fixed one.
-            assert_eq!(e, rustgis_data::io::file_size_error(&path, size - 1), "{command} {path}");
+            assert_eq!(e, rustgis_data::io::file_too_large(&path, size, size - 1), "{command} {path}");
             assert!(rustgis_data::io::with_max_bytes(size, || s.run(command, &params)).is_ok(), "{command} {path}");
         }
     }
@@ -13856,7 +13953,7 @@ fn files_read_whole_take_the_size_read_into_memory() {
     let mut s = new_session(Project::default());
     let params = json!({"path": path});
     let e = rustgis_data::io::with_max_bytes(size - 1, || s.run("layer.addData", &params).unwrap_err());
-    assert_eq!(e, rustgis_data::io::file_size_error(&path, size - 1));
+    assert_eq!(e, rustgis_data::io::file_too_large(&path, size, size - 1));
     // (At its own size the member's reader would take its budget from that limit too.)
     let added = s.run("layer.addData", &params);
     assert!(added.is_ok(), "{added:?}");
@@ -14324,15 +14421,11 @@ fn route_read_ahead_lands_once_rejects_stale_and_supports_scripts() {
         match change {
             0 => changed.map_mut().layer_mut(id).unwrap().definition_query = Some("cost > 1.5".into()),
             1 => drop(changed.map_mut().layer_mut(id).unwrap().dataset.features.set_value(0, 0, V::Float(5.0))),
-            2 => drop(
-                changed
-                    .map_mut()
-                    .layer_mut(id)
-                    .unwrap()
-                    .dataset
-                    .features
-                    .set_geometry(0, Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(0.1, 0.0)]]))),
-            ),
+            2 => drop(changed.map_mut().layer_mut(id).unwrap().dataset.features.set_geometry(
+                0,
+                Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(0.1, 0.0)]])),
+                &mut rustgis_data::ZmDrops::default(),
+            )),
             3 => {
                 changed.map_mut().layers.retain(|l| l.id != id);
             }
@@ -14783,11 +14876,20 @@ fn simulate_says_when_a_row_holds_no_polygon() {
 
     let unasked = [(SIMULATE_SQUARE, 5), (SIMULATE_NO_GEOMETRY, 0), (point, 0), (line, 0)];
     assert_eq!(simulate_in(&unasked, json!({"field": "n"})), (5, vec![]));
+
+    // A selected row the layer doesn't have is counted too, though a query keeps no such row.
+    let (mut s, id) = simulate_areas(&[(SIMULATE_SQUARE, 5)]);
+    let layer = s.map_mut().layer_mut(id).unwrap();
+    (layer.selection, layer.definition_query) = (vec![0, 9], Some("n > 3".into()));
+    let mark = s.notice_mark();
+    assert_eq!(s.run("analysis.simulate", &json!({"layer": id, "count": 5})).unwrap()["points"], 5);
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.contains("1 feature(s) of areas have no geometry")), "{said:?}");
 }
 
 /// `analysis.simulate` looks at Cancel once its points are made, before it counts them polygon by
-/// polygon: with a count from a field, after each polygon's. Cancelled at any look, it adds no
-/// layer.
+/// polygon: with a count from a field, before each polygon's too. Cancelled at any look, it adds
+/// no layer.
 #[test]
 fn simulate_looks_at_cancel_once_its_points_are_made() {
     use rustgis_analysis::control::Control;
@@ -14800,10 +14902,7 @@ fn simulate_looks_at_cancel_once_its_points_are_made() {
         let mut looks = 0;
         loop {
             let control = Control::cancelled_at_look(looks + 1);
-            let result = {
-                let _probe = rustgis_data::progress::install(Some(control.clone()));
-                s.run("analysis.simulate", &params)
-            };
+            let result = rustgis_analysis::run_under("Simulation", &control, || s.run("analysis.simulate", &params));
             if control.looked() <= looks {
                 assert_eq!(result.unwrap()["points"], 3);
                 return looks;
@@ -14819,8 +14918,93 @@ fn simulate_looks_at_cancel_once_its_points_are_made() {
     };
     let fixed = looks_of(json!({"layer": id, "count": 1}));
     let field = looks_of(json!({"layer": id, "field": "n"}));
-    // With a fixed number, once before the points are counted; from a field, after each polygon's.
-    assert_eq!(field, fixed + 2, "from a field, Simulation looks at Cancel after the points of each of its 3 polygons");
+    // With a fixed number, once before the points are counted; from a field, before each polygon's
+    // points and once they are all made.
+    assert_eq!(field, fixed + 3, "from a field, Simulation looks at Cancel before each of its 3 polygons and after them");
+}
+
+/// `analysis.simulate` makes its points off the window's thread and adds what it adds here, with
+/// the same notices and one Undo step. It adds nothing once the rows, selection, query, layer,
+/// project system or project it read have changed, or when cancelled, and refuses a wrong request
+/// before it starts.
+#[test]
+fn simulate_read_ahead_adds_what_the_command_does_and_rejects_stale() {
+    use rustgis_analysis::control::Control;
+    use rustgis_data::Value as Attr;
+    use rustgis_engine::cmd::reads::{read_ahead, read_land};
+
+    let rows = [(SIMULATE_SQUARE, 100_001), (SIMULATE_STRIP, 1000), (SIMULATE_FLAT, 5), (SIMULATE_NO_GEOMETRY, 1), (SIMULATE_SQUARE, 7)];
+    for params in [json!({"field": "n"}), json!({"count": 1000}), json!({"count": 100_001})] {
+        let landed = |ahead: bool| {
+            let (mut s, id) = simulate_areas(&rows);
+            // On a selection too, whose rows come from it.
+            if params["count"] == 100_001 {
+                s.map_mut().layer_mut(id).unwrap().selection = vec![1, 4];
+            }
+            let mut p = params.clone();
+            p["layer"] = json!(id);
+            let (mark, layers, undo) = (s.notice_mark(), s.map().layers.len(), s.undo_depth());
+            let answer = if ahead {
+                let read = read_ahead(&mut s, "analysis.simulate", &p).unwrap();
+                assert!(read.reads(), "{params}: made on a thread of its own");
+                let done = read.run(&Control::stoppable()).unwrap();
+                assert_eq!(s.map().layers.len(), layers, "{params}: nothing added before it lands");
+                read_land(&mut s, done).unwrap()
+            } else {
+                s.run("analysis.simulate", &p).unwrap()
+            };
+            assert_eq!((s.map().layers.len(), s.undo_depth()), (layers + 1, undo + 1), "{params}");
+            let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+            assert!(!said.is_empty(), "{params}");
+            let made = s.map().layer(answer["layer"].as_u64().unwrap() as u32).unwrap();
+            let points: Vec<_> = made.dataset.features.iter().map(|f| (f.geometry.clone(), f.attrs.clone())).collect();
+            (answer.clone(), said, made.name.clone(), points)
+        };
+        assert!(landed(true) == landed(false), "{params}: the points or notices differ");
+    }
+
+    let square = [(SIMULATE_SQUARE, 3), (SIMULATE_SQUARE, 4)];
+    for (change, refusal) in [
+        ("rows", "changed"),
+        ("selection", "changed"),
+        ("query", "changed"),
+        ("system", "changed"),
+        ("layer", "no layer"),
+        ("project", "project"),
+        ("cancel", "cancelled"),
+    ] {
+        let (mut s, id) = simulate_areas(&square);
+        let p = json!({"layer": id, "field": "n"});
+        let read = read_ahead(&mut s, "analysis.simulate", &p).unwrap();
+        let landed = if change == "cancel" {
+            read.run(&Control::cancelled_once_started()).map(|_| Value::Null)
+        } else {
+            let done = read.run(&Control::stoppable()).unwrap();
+            match change {
+                "rows" => drop(s.map_mut().layer_mut(id).unwrap().dataset.features.set_value(0, 0, Attr::Int(9))),
+                "selection" => s.map_mut().layer_mut(id).unwrap().selection = vec![1],
+                "query" => s.map_mut().layer_mut(id).unwrap().definition_query = Some("n > 3".into()),
+                "system" => s.project.coordinate_system = Some(rustgis_data::raster::Crs::WebMercator),
+                "layer" => s.map_mut().layers.retain(|l| l.id != id),
+                _ => s.project = Project::default(),
+            }
+            let layers = s.map().layers.len();
+            let landed = read_land(&mut s, done);
+            assert_eq!(s.map().layers.len(), layers, "{change}");
+            landed
+        };
+        assert!(landed.as_ref().is_err_and(|e| e.contains(refusal)), "{change}: {landed:?}");
+        assert!(!s.can_undo(), "{change}: left an Undo step");
+    }
+
+    let (mut s, id) = simulate_areas(&square);
+    for (params, refusal) in [
+        (json!({"layer": id, "field": "none"}), "no field named 'none'"),
+        (json!({"layer": id, "field": 5}), "field must be text, not 5"),
+        (json!({"layer": "Cities"}), "points are simulated inside polygons"),
+    ] {
+        assert!(read_ahead(&mut s, "analysis.simulate", &params).err().is_some_and(|e| e.contains(refusal)), "{params}");
+    }
 }
 
 /// `profile.alongLine` reports a non-finite coordinate directly instead of "the line doesn't cross
@@ -14959,7 +15143,7 @@ fn a_parquet_table_whose_server_stops_answering_ranges_is_downloaded() {
                 char::from(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(seed >> 58) as usize])
             })
             .collect();
-        ds.features.push_row(Feature { id: i, geometry: None, attrs: vec![Cell::Int(i as i64), Cell::Text(b)] });
+        ds.features.push_row(Feature::new(i, None, vec![Cell::Int(i as i64), Cell::Text(b)]));
     }
     let body = std::sync::Arc::new(rustgis_data::source::parquet::write(&ds).unwrap());
     assert!(body.len() > 256 << 10, "{}", body.len());

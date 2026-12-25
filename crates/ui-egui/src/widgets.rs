@@ -1196,6 +1196,16 @@ fn submenu_config(ui: &Ui) -> egui::containers::menu::MenuConfig {
     config
 }
 
+/// A dropdown whose current choice, `shown`, goes on to the next line where it is too long for the
+/// pane, rather than past the pane's edge. A right-to-left choice's rows are broken here, as the
+/// dropdown's own wrapping would reverse them.
+pub(crate) fn wrapped_combo(ui: &Ui, id: impl egui::AsIdSalt, shown: &str) -> egui::ComboBox<'static> {
+    let space = ui.spacing();
+    let room = ui.available_width() - 2.0 * space.button_padding.x - space.icon_spacing - space.icon_width;
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    egui::ComboBox::from_id_salt(id).selected_text(crate::i18n::fit_display_to(ui, shown, room, &font)).wrap()
+}
+
 /// [`submenu`] for a list named as one that can be long (a layer's fields, colour ramps); it
 /// scrolls the same way.
 pub fn long_submenu(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) -> Response {
@@ -2152,6 +2162,28 @@ pub(crate) fn menu_shapes(output: &egui::FullOutput, rows: Rect) -> Vec<egui::Sh
     output.shapes.iter().for_each(|s| flatten(&s.shape, &mut shapes));
     let frame = shapes.iter().rposition(|s| matches!(s, egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect.contains_rect(rows)));
     shapes.split_off(frame.expect("the menu has a frame") + 1)
+}
+
+/// The texts the last frame painted whose centre is in `within`, left to right, each with the
+/// colour it is painted in.
+#[cfg(test)]
+pub(crate) fn text_inks(output: &egui::FullOutput, within: Rect) -> Vec<(String, egui::Color32)> {
+    fn walk(shape: &egui::Shape, within: Rect, out: &mut Vec<(f32, String, egui::Color32)>) {
+        match shape {
+            egui::Shape::Vec(all) => all.iter().for_each(|s| walk(s, within, out)),
+            egui::Shape::Text(t) if within.contains(t.visual_bounding_rect().center()) => {
+                let Some(section) = t.galley.job.sections.first() else { return };
+                let own = t.override_text_color.unwrap_or(section.format.color);
+                let ink = if own == egui::Color32::PLACEHOLDER { t.fallback_color } else { own };
+                out.push((t.pos.x, t.galley.text().to_string(), ink));
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    output.shapes.iter().for_each(|s| walk(&s.shape, within, &mut found));
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    found.into_iter().map(|(_, text, ink)| (text, ink)).collect()
 }
 
 /// The centre and radius of each filled circle of `shapes` in `row`.

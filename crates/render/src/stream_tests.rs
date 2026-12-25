@@ -290,7 +290,7 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
     let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: map.camera, sky: false };
 
     let mut moved = ds.clone();
-    moved.features.set_geometry(0, Some(Geometry::Point(Coord::new(0.05, 0.0))));
+    moved.features.set_geometry(0, Some(Geometry::Point(Coord::new(0.05, 0.0))), &mut rustgis_data::ZmDrops::default());
     let mut reference = map.clone();
     reference.layers[0].dataset.features = moved.features.clone();
     // Keep the frame's picture out of this test so every attempt gathers its own obstacles.
@@ -1265,11 +1265,7 @@ fn pitched_mixed_sources_keep_windows_and_pending_on_the_owner() {
 
 #[test]
 fn perspective_snapshot_budget_counts_all_layers_capacity_and_nested_values() {
-    let row = Feature {
-        id: 1,
-        geometry: Some(Geometry::MultiPoint(vec![Coord::new(0.0, 0.0); 8])),
-        attrs: vec![Value::Text("large attribute".repeat(16))],
-    };
+    let row = Feature::new(1, Some(Geometry::MultiPoint(vec![Coord::new(0.0, 0.0); 8])), vec![Value::Text("large attribute".repeat(16))]);
     let row_bytes = rustgis_data::source::chunk_memory::feature_bytes(&row) + std::mem::size_of::<Feature>();
     let mut budget = SnapshotBudget::new(row_bytes);
     let mut first = Vec::new();

@@ -860,6 +860,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("geotiff-crs", command_gives_geotiff_crs),
     ("slope-percent", command_uses_percent_slope),
     ("terrain-method", command_uses_terrain_method),
+    ("terrain-edges", command_uses_terrain_edges),
     ("layer-credit", command_sets_layer_credit),
     (super::ATTENTION_EXCLUSIONS, command_uses_attention_exclusions),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
@@ -969,6 +970,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layer-tone-mask", command_masks_tone),
     ("tile-resampling", command_resamples_tiles),
     ("tile-mask", command_masks_tiles),
+    ("earth-engine-source", command_computes_in_earth_engine),
     ("raster-scaled", command_scales_tiles),
     ("scan-exif", command_imports_jpeg),
     ("scan-fit", command_keeps_scan_fit),
@@ -1574,6 +1576,16 @@ fn command_masks_tiles(id: &str, params: &Value) -> bool {
     match id {
         "map.setTiles" | "map.addTiles" | "service.add" => params.get("mask").and_then(Value::as_str).is_some_and(|n| !n.trim().is_empty()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_masks_tiles)),
+        _ => false,
+    }
+}
+
+/// A saved `ee.add` with an expression, or `ee.renew` (#5550): an older reader has neither.
+fn command_computes_in_earth_engine(id: &str, params: &Value) -> bool {
+    match id {
+        "ee.add" => params.get("expression").is_some_and(|e| !e.is_null()),
+        "ee.renew" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_computes_in_earth_engine)),
         _ => false,
     }
 }
@@ -3496,6 +3508,24 @@ fn command_uses_terrain_method(id: &str, params: &serde_json::Value) -> bool {
     }
 }
 
+/// A saved `raster.function` or `raster.functionChain` terrain step whose `computeEdges`
+/// evaluates to false (#5520): an older reader ignores `computeEdges` and computes the clamped
+/// or centre-filled edges. Uses [`crate::cmd::bool_param_value`] so it matches `cmd::b`.
+fn command_uses_terrain_edges(id: &str, params: &serde_json::Value) -> bool {
+    let empty = |p: &serde_json::Value| {
+        matches!(p.get("function").and_then(serde_json::Value::as_str), Some("slope" | "aspect" | "hillshade"))
+            && p.get("computeEdges").and_then(crate::cmd::bool_param_value) == Some(false)
+    };
+    match id {
+        "raster.function" => empty(params),
+        "raster.functionChain" => params.get("steps").and_then(serde_json::Value::as_array).is_some_and(|steps| steps.iter().any(empty)),
+        "script.run" => {
+            params.get("script").and_then(serde_json::Value::as_str).is_some_and(|s| script_uses(s, command_uses_terrain_edges))
+        }
+        _ => false,
+    }
+}
+
 /// Blank and km² unit choices need no capability.
 fn command_uses_tabulate_unit(id: &str, params: &Value) -> bool {
     tabulate_uses(id, params, |p| {
@@ -3833,6 +3863,11 @@ fn raster_scaled(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.scaled && r.data.as_ref().is_none_or(|d| d.in_physical_units))
 }
 
+/// Whether a raster keeps the Earth Engine image and box its cells were read from (#5550).
+fn earth_engine_source(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.earth_engine.is_some())
+}
+
 /// Whether a scan keeps the control points it was fitted to (`raster.georeference` with
 /// `keepSource`): an older reader would read its file as laid over the view and save it so,
 /// dropping the fit.
@@ -4140,6 +4175,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         // Exclusions from Needs attention: an older reader would drop them on saving.
         (!layer.exclusions.is_empty(), super::ATTENTION_EXCLUSIONS),
         (raster_scaled(layer), "raster-scaled"),
+        // The Earth Engine box its cells came from: an older reader would save it without.
+        (earth_engine_source(layer), "earth-engine-source"),
         (scan_exif(layer), "scan-exif"),
         (scan_fit(layer), "scan-fit"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
@@ -4227,6 +4264,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
     let mut tile_mask = false;
+    let mut earth_engine = false;
     let mut ascii_crs = false;
     let mut tiff_crs = false;
     let mut light_color = false;
@@ -4277,6 +4315,9 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         crisp |= map.tiles.iter().any(|t| t.resampling != rustgis_map::raster::Resampling::Bilinear);
         // A tile layer masked by a polygon layer (#2530), which an older reader would draw whole.
         tile_mask |= map.tiles.iter().any(|t| t.mask.is_some());
+        // What an Earth Engine layer shows (#5550), which an older reader would save it without:
+        // once its map expired nothing could make it again, nor say where a raster's cells came from.
+        earth_engine |= map.tiles.iter().any(|t| t.earth_engine.is_some()) || map.layers.iter().any(earth_engine_source);
         ascii_crs |= map.layers.iter().any(ascii_grid_crs);
         tiff_crs |= map.layers.iter().any(geotiff_crs);
         undef_kept |= map.layers.iter().any(grads_undef_kept);
@@ -4420,6 +4461,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (callout_lines, "label-callout-line"),
         (crisp, "tile-resampling"),
         (tile_mask, "tile-mask"),
+        (earth_engine, "earth-engine-source"),
         (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
         (paper, "blank-paper"),
@@ -5627,6 +5669,26 @@ mod tests {
         assert!(!command_resamples_tiles("map.setTiles", &json!({"index": 0, "resampling": "bilinear"})));
     }
 
+    /// What Earth Engine layers show (#5550), a stored image's and a computed one's, reads back as
+    /// it was and saving names `earth-engine-source`; layers without it name nothing.
+    #[test]
+    fn earth_engine_source_fixture_reads_what_its_layers_show() {
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/earth_engine_source.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["earth-engine-source"]));
+        let shows = |i: usize| fixture.maps[0].tiles[i].earth_engine.clone().unwrap();
+        assert!(shows(0).expression.as_ref().unwrap().contains("USGS/SRTMGL1_003"));
+        assert_eq!((shows(0).min, shows(0).max, shows(0).palette.len()), (Some(0.0), Some(1.0), 2));
+        assert_eq!((shows(1).asset.as_deref(), shows(1).bands.len()), (Some("USGS/SRTMGL1_003"), 1));
+        let reopened = Project::from_json(&saved.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&reopened).unwrap(), saved);
+        let mut plain = fixture;
+        for t in &mut plain.maps[0].tiles {
+            t.earth_engine = None;
+        }
+        assert!(serde_json::to_value(&plain).unwrap().get("requires").is_none());
+    }
+
     /// A tile layer masked by a polygon layer (#2530) reads back with its mask and saving names
     /// `tile-mask`; one unmasked, as an older reader would save it, names nothing.
     #[test]
@@ -6203,6 +6265,15 @@ mod tests {
             (&["slope-percent"], "raster.functionChain", json!({"steps": [{"function": "slope", "units": "percent"}]})),
             (&["terrain-method"], "raster.function", json!({"function": "slope", "method": "ground"})),
             (&["terrain-method"], "raster.functionChain", json!({"steps": [{"function": "hillshade", "method": "ground"}]})),
+            (&["terrain-edges"], "raster.function", json!({"function": "hillshade", "computeEdges": false})),
+            (&["terrain-edges"], "raster.functionChain", json!({"steps": [{"function": "slope", "computeEdges": false}]})),
+            (&["terrain-edges"], "raster.function", json!({"function": "slope", "computeEdges": "maybe"})),
+            (&["terrain-edges"], "raster.functionChain", json!({"steps": [{"function": "aspect", "computeEdges": "auto"}]})),
+            (&[], "raster.function", json!({"function": "hillshade", "computeEdges": true})),
+            (&[], "raster.function", json!({"function": "hillshade"})),
+            (&[], "raster.function", json!({"function": "slope", "computeEdges": 2})),
+            (&[], "raster.function", json!({"function": "threshold", "computeEdges": false})),
+            (&[], "raster.function", json!({"function": "threshold", "computeEdges": "maybe"})),
             (&["tabulate-intersection-unit"], "tabulateIntersection", json!({"areaUnit": "ac"})),
             (&["tabulate-intersection-empty-zones"], "tabulateIntersection", json!({"includeEmptyZones": true})),
             (&["layout-element-background"], "layout.update", json!({"element": 1, "background": {}})),
@@ -6352,6 +6423,8 @@ mod tests {
             (&[], "labels.placement", json!({"lineStyle": null})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
             (&["tile-mask"], "map.setTiles", json!({"index": 0, "mask": "Countries"})),
+            (&["earth-engine-source"], "ee.add", json!({"expression": {"result": "0", "values": {"0": {}}}})),
+            (&["earth-engine-source"], "ee.renew", json!({})),
             (&[], "map.setTiles", json!({"index": 0, "mask": null})),
             (&[], "map.setTiles", json!({"index": 0, "mask": " "})),
             (&["tile-mask"], "map.addTiles", json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "mask": "Countries"})),
@@ -7316,6 +7389,84 @@ mod tests {
         }
         let mut document = base;
         let script = "raster.function {\"function\":\"hillshade\",\"method\":\"ground\"}";
+        document["notebooks"] = json!([
+            {"name": "Notes", "cells": [{"kind": "markdown", "source": script}]},
+            {"name": "Foreign", "cells": [{"kind": "code", "source": script}],
+             "jupyter": {"metadata": {"kernelspec": {"language": "python"}}}}
+        ]);
+        let project = Project::from_json(&document.to_string()).unwrap();
+        assert!(serde_json::to_value(&project).unwrap().get("requires").is_none());
+    }
+
+    /// Every saved executable container protects `computeEdges: false` terrain steps, while
+    /// default/explicit edge computation, non-terrain steps carrying the key and non-executable
+    /// notebook text stay readable without the capability.
+    #[test]
+    fn terrain_edges_capability_follows_saved_executables() {
+        let mut fixture = Project::from_json(include_str!("../../../schema/fixtures/terrain_edges.rgis")).unwrap();
+        assert_eq!(fixture.models[0].steps[0].params["computeEdges"], false);
+        assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["terrain-edges"]));
+        fixture.models.clear();
+        let base = serde_json::to_value(&fixture).unwrap();
+        for function in ["slope", "aspect", "hillshade"] {
+            for edges in [
+                None,
+                Some(json!(true)),
+                Some(json!(null)),
+                Some(json!(2)),
+                Some(json!(false)),
+                Some(json!("false")),
+                Some(json!("maybe")),
+                Some(json!("auto")),
+            ] {
+                let mut step = json!({"function": function, "layer": "DEM"});
+                if let Some(edges) = &edges {
+                    step["computeEdges"] = edges.clone();
+                }
+                for (id, params) in [("raster.function", step.clone()), ("raster.functionChain", json!({"layer": "DEM", "steps": [step]}))]
+                {
+                    let script = format!("# Terrain\n{id}= {params}");
+                    for (field, value) in [
+                        ("models", json!([{"name": "Steps", "steps": [{"tool": id, "params": params}]}])),
+                        (
+                            "models",
+                            json!([{"name": "Graph", "graph": {"nodes": [{"id": "s", "kind": "tool", "tool": id, "params": params}]}}]),
+                        ),
+                        ("tasks", json!([{"name": "Task", "steps": [{"title": "Terrain", "command": id, "params": params}]}])),
+                        (
+                            "tasks",
+                            json!([{"name": "Script", "steps": [{"title": "Terrain", "command": "script.run", "params": {"script": script}}]}]),
+                        ),
+                        ("notebooks", json!([{"name": "Notebook", "cells": [{"kind": "code", "source": script}]}])),
+                        (
+                            "gp_history",
+                            json!([{"tool": "Terrain", "params": {}, "command": [id, params], "ok": true, "messages": [], "millis": 0}]),
+                        ),
+                    ] {
+                        let mut document = base.clone();
+                        document[field] = value;
+                        let project = Project::from_json(&document.to_string()).unwrap();
+                        let saved = serde_json::to_value(&project).unwrap();
+                        let off = edges
+                            .as_ref()
+                            .is_some_and(|e| *e == json!(false) || *e == json!("false") || *e == json!("maybe") || *e == json!("auto"));
+                        if off {
+                            assert_eq!(saved["requires"], json!(["terrain-edges"]), "{function} {id} {field}");
+                        } else {
+                            assert!(saved.get("requires").is_none(), "{function} {id} {field} {edges:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // A non-terrain step carrying the key changes nothing an older reader would compute.
+        let step = json!({"function": "threshold", "layer": "DEM", "computeEdges": false});
+        let mut document = base.clone();
+        document["models"] = json!([{"name": "Steps", "steps": [{"tool": "raster.function", "params": step}]}]);
+        let project = Project::from_json(&document.to_string()).unwrap();
+        assert!(serde_json::to_value(&project).unwrap().get("requires").is_none());
+        let mut document = base;
+        let script = "raster.function {\"function\":\"hillshade\",\"computeEdges\":false}";
         document["notebooks"] = json!([
             {"name": "Notes", "cells": [{"kind": "markdown", "source": script}]},
             {"name": "Foreign", "cells": [{"kind": "code", "source": script}],

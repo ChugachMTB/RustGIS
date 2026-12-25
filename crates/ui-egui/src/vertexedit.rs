@@ -830,8 +830,7 @@ mod tests {
     fn app(geometries: impl Iterator<Item = Geometry>) -> RustGisApp {
         let mut session = Session::new(Project::new("Shared preview cache"));
         let mut data = Dataset::new("Parcels", rustgis_engine::data::GeometryType::Polygon, vec![]);
-        data.features =
-            geometries.enumerate().map(|(id, g)| Feature { id: id as u64, geometry: Some(g), attrs: vec![] }).collect::<Vec<_>>().into();
+        data.features = geometries.enumerate().map(|(id, g)| Feature::new(id as u64, Some(g), vec![])).collect::<Vec<_>>().into();
         let id = session.map_mut().add_dataset(data);
         session.active_layer = Some(id);
         session.map_mut().layer_mut(id).unwrap().selection = vec![0];
@@ -861,7 +860,7 @@ mod tests {
         let layer = app.session.map_mut().layer_mut(id).unwrap();
         let far =
             |x: f64| Geometry::Polygon(vec![vec![vec![Coord::new(x, 0.), Coord::new(1e9, 0.), Coord::new(x, 1.), Coord::new(x, 0.)]]]);
-        layer.dataset.features.set_geometry(0, Some(far(500_000.)));
+        layer.dataset.features.set_geometry(0, Some(far(500_000.)), &mut rustgis_data::ZmDrops::default());
         layer.touch_geometry();
         let mark = app.session.notice_mark();
         say_unplaced(&mut app);
@@ -872,7 +871,7 @@ mod tests {
         assert!(targets(&app).is_empty());
         // Two of them, selected: counted, once.
         let layer = app.session.map_mut().layer_mut(id).unwrap();
-        layer.dataset.features.set_geometry(1, Some(far(500_100.)));
+        layer.dataset.features.set_geometry(1, Some(far(500_100.)), &mut rustgis_data::ZmDrops::default());
         layer.touch_geometry();
         layer.selection = vec![0, 1, 2];
         let mark = app.session.notice_mark();
@@ -904,7 +903,7 @@ mod tests {
         ]]]);
         let layer = app.session.map_mut().layer_mut(id).unwrap();
         layer.dataset.hold_in(utm).unwrap();
-        layer.dataset.features.set_geometry(0, Some(far.clone()));
+        layer.dataset.features.set_geometry(0, Some(far.clone()), &mut rustgis_data::ZmDrops::default());
         layer.touch_geometry();
         app.run("map.projection", json!({"type": "EPSG:32631"})).unwrap();
         let cam = &mut app.session.map_mut().camera;
@@ -1031,7 +1030,7 @@ mod tests {
             Coord::new(500_000., 0.),
         ]]]);
         for r in [49, 50, 52] {
-            layer.dataset.features.set_geometry(r, Some(far.clone()));
+            layer.dataset.features.set_geometry(r, Some(far.clone()), &mut rustgis_data::ZmDrops::default());
         }
         layer.selection = (0..53).collect();
         // 49 placed, two unplaced (49, 50), the 50th placed (51): the cap; 52 is past it.
@@ -1105,7 +1104,7 @@ mod tests {
         let layer = app.session.map_mut().layer_mut(id).unwrap();
         layer.dataset.held_in = rustgis_engine::data::raster::Crs::from_epsg(32631).unwrap();
         for r in 0..n {
-            layer.dataset.features.set_geometry(r, None);
+            layer.dataset.features.set_geometry(r, None, &mut rustgis_data::ZmDrops::default());
         }
         layer.touch_geometry();
         let said = |app: &mut RustGisApp, rows: Vec<usize>| {
@@ -1193,12 +1192,9 @@ mod tests {
             vec![vec![o, a, o, b, o], vec![Coord::new(f64::EPSILON, 0.), a, b]],
         ]);
         let expected: Vec<_> = g.edges().into_iter().filter(|(_, a, b)| *a == o || *b == o).map(|(_, a, b)| (a, b)).collect();
-        let features = [
-            Feature { id: 0, geometry: Some(g), attrs: vec![] },
-            Feature { id: 1, geometry: Some(Geometry::Line(vec![vec![o, a]])), attrs: vec![] },
-        ];
+        let features = [Feature::new(0, Some(g), vec![]), Feature::new(1, Some(Geometry::Line(vec![vec![o, a]])), vec![])];
         assert_eq!(shared_edges(features.iter().map(|f| f.geometry.as_ref()), o), expected);
-        let dense = Feature { id: 2, geometry: Some(Geometry::Polygon(vec![vec![vec![o; MAX_HANDLES * 2]]])), attrs: vec![] };
+        let dense = Feature::new(2, Some(Geometry::Polygon(vec![vec![vec![o; MAX_HANDLES * 2]]])), vec![]);
         SCANNED_EDGES.set(0);
         assert_eq!(shared_edges(std::iter::once(dense.geometry.as_ref()), o).len(), MAX_HANDLES);
         assert_eq!(SCANNED_EDGES.get(), MAX_HANDLES, "also stop inside one large ring");

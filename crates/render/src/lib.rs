@@ -69,8 +69,8 @@ pub use tiles::{Live, live as live_tiles};
 
 pub use rustgis_tiles;
 pub use tiles::{
-    draws_labels as tile_draws_labels, draws_pictures as tile_draws_pictures, fetch_error as tile_fetch_error,
-    source_layers as tile_source_layers, spec as tile_spec, style_view,
+    draws_pictures as tile_draws_pictures, fetch_error as tile_fetch_error, labelled_tile_layers, source_layers as tile_source_layers,
+    spec as tile_spec, style_view,
 };
 
 /// Drops what is kept only to draw again sooner, for a system short of memory: the tile cache
@@ -2528,7 +2528,9 @@ fn sync_view_sources(map: &mut Map, view: &View, scale: f64, block: bool, env: &
     let own = view_own(map, view);
     let flat = map.flat();
     let fades = tone_fades(map, scale, view.camera.res);
-    map.sync_sources_reaching(&lonlat, own.as_ref(), scale, block, env, |layer| {
+    // The distance the draw reads label classes' `closest`/`farthest` against (#5507).
+    let distance = Some(viewing_distance(map.ground_res_at(&view.camera), view.height));
+    map.sync_sources_reaching(&lonlat, own.as_ref(), scale, distance, block, env, |layer| {
         grown_for_shadow(&flat, own, view, scale, layer, fade_of(&fades, layer))
     })
 }
@@ -2638,6 +2640,60 @@ pub fn render_offscreen(map: &mut Map, view: &View) -> Option<Rendered> {
 
 fn render_offscreen_with(map: &mut Map, view: &View, env: &Env) -> Option<Rendered> {
     raster::with_screen_tiles(false, || render_cpu(map, view, false, false, &mut None, env))
+}
+
+thread_local! {
+    /// Exports allocate their outer canvases fallibly without changing interactive maps.
+    static FALLIBLE_RENDER_CANVAS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A canvas allocation failed while [`FALLIBLE_RENDER_CANVAS`] was set.
+    static RENDER_CANVAS_ALLOCATION_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs an export render with fallible outer canvases, returning whether one could not be
+/// allocated. The previous state is restored for a nested render and while unwinding.
+pub(crate) fn with_fallible_render_canvas<T>(draw: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore {
+        fallible: bool,
+        failed: bool,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FALLIBLE_RENDER_CANVAS.set(self.fallible);
+            RENDER_CANVAS_ALLOCATION_FAILED.set(self.failed);
+        }
+    }
+    let restore = Restore { fallible: FALLIBLE_RENDER_CANVAS.replace(true), failed: RENDER_CANVAS_ALLOCATION_FAILED.replace(false) };
+    let drawn = draw();
+    let failed = RENDER_CANVAS_ALLOCATION_FAILED.get();
+    drop(restore);
+    (drawn, failed)
+}
+
+/// An outer map-rendering canvas: fallible only while an export is being made.
+fn render_canvas(record: bool, width: u32, height: u32) -> Option<Canvas> {
+    let fallible = FALLIBLE_RENDER_CANVAS.get();
+    let canvas = if fallible {
+        if record { Canvas::try_recording(width, height) } else { Canvas::try_new(width, height) }
+    } else if record {
+        Canvas::recording(width, height)
+    } else {
+        Canvas::new(width, height)
+    };
+    // A non-finite view becomes a zero side and remains the ordinary "could not draw" case.
+    if fallible && width > 0 && height > 0 && canvas.is_none() {
+        RENDER_CANVAS_ALLOCATION_FAILED.set(true);
+    }
+    canvas
+}
+
+/// Marks an incomplete fallible export canvas and says whether the export must stop.
+fn incomplete_render_canvas(canvas: &Canvas) -> bool {
+    if FALLIBLE_RENDER_CANVAS.get() && canvas.allocation_failed() {
+        RENDER_CANVAS_ALLOCATION_FAILED.set(true);
+        true
+    } else {
+        false
+    }
 }
 
 /// Renders on the CPU, kept as vectors where it can be (`record`, see
@@ -3051,7 +3107,7 @@ fn draw_fields(layer: &rustgis_map::Layer) -> Option<Vec<usize>> {
     let ds = &layer.dataset;
     let mut used = vec![false; ds.fields.len()];
     let mut names = vec![layer.renderer.field()];
-    let mut expressions = layer.drawing_expressions(None, true);
+    let mut expressions = layer.drawing_expressions(None, None, true);
     expressions.extend(layer.definition_query.as_deref());
     if let Some(r) = &layer.marker_rotation {
         names.push(Some(&r.field));
@@ -3667,7 +3723,7 @@ fn render_tilted(
     // Labels are placed in the tilted view: a lock on a flat view's labels doesn't apply.
     let mut gathered = Gathered::default();
     let (w, h) = view.pixel_size();
-    let mut pm = Canvas::new(w, h)?;
+    let mut pm = render_canvas(false, w, h)?;
     let lock = map.label_lock.take();
     let mut warp = Warp::new(view, map);
     // On terrain the bands are kept, to lay over the ground's relief once all are drawn: every
@@ -3783,6 +3839,9 @@ fn render_tilted(
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
     let absent = absences.finish();
     tile_errors.extend(absent.iter().cloned());
+    if incomplete_render_canvas(&pm) {
+        return None;
+    }
     Some(Rendered {
         pixmap: pm.into_pixmap(),
         labels: placed.labels,
@@ -5666,8 +5725,10 @@ fn sync_tilted(map: &mut Map, view: &View, bands: &[rustgis_map::camera::Band], 
         bands.iter().map(|b| (band_view(view, b), map.ground_res_at(&b.camera) / rustgis_geom::PIXEL_M)).collect();
     let fades: Vec<(u32, f64)> = band_views.iter().flat_map(|(_, scale)| tone_fades(map, *scale, view.camera.res)).collect();
     let mut pending = false;
-    for &(_, scale) in &band_views {
-        pending |= map.sync_sources_reaching(&lonlat, own.as_ref(), scale, block, env, |layer| {
+    for (bv, scale) in &band_views {
+        // The distance this band's draw reads label classes' `closest`/`farthest` against (#5507).
+        let distance = Some(viewing_distance(map.ground_res_at(&bv.camera), bv.height));
+        pending |= map.sync_sources_reaching(&lonlat, own.as_ref(), *scale, distance, block, env, |layer| {
             let reach = band_views
                 .iter()
                 .filter(|(_, s)| layer.in_scale_range(*s))
@@ -5858,7 +5919,7 @@ fn render_turned(
     let recorded = r.recorded.take();
     let (pw, ph) = recorded.as_ref().map_or((r.pixmap.width(), r.pixmap.height()), |c| (c.width(), c.height()));
     let (w, h) = view.pixel_size();
-    let mut pm = if recorded.is_some() { Canvas::recording(w, h)? } else { Canvas::new(w, h)? };
+    let mut pm = render_canvas(recorded.is_some(), w, h)?;
     // Physical pixels per logical point of each frame (the north-up one may have been capped
     // at MAX_SIDE).
     let k_out = w as f64 / view.width.max(1e-9);
@@ -5880,6 +5941,9 @@ fn render_turned(
         if let Some(icon) = &l.icon {
             draw_icon(&mut pm, icon, view.pixels_per_point as f32);
         }
+    }
+    if incomplete_render_canvas(&pm) {
+        return None;
     }
     if pm.is_recording() {
         return Some(Rendered { pixmap: Pixmap::new(1, 1)?, recorded: Some(pm), ..r });
@@ -6190,7 +6254,7 @@ fn render_frame_attempt(
         && !map.projection.is_globe()
         && map.view.effects.is_none()
         && (full_res_rasters || map.view.color_vision == rustgis_map::view::ColorVision::Normal);
-    let mut pm = if record { Canvas::recording(w, h)? } else { Canvas::new(w, h)? };
+    let mut pm = render_canvas(record, w, h)?;
     // Streamed layers read the view: in the background for the screen, in place for an export
     // (the full-resolution render), which waits for them; only the layers drawn at the view's
     // scale read. A tilted view's bands share its read.
@@ -10969,6 +11033,9 @@ fn render_frame_attempt(
     let pending_in_place = tile_out.pending_in_place;
     match backend {
         Backend::Cpu => {
+            if incomplete_render_canvas(&pm) {
+                return None;
+            }
             if let Some(keep) = keep {
                 keep();
             }
@@ -14337,17 +14404,23 @@ impl ShadowsSaid {
     }
 
     /// What was drawn without grids still to come, naming which, or none when none was.
-    pub fn to_come_text(&self) -> Option<String> {
+    pub fn to_come_note(&self) -> Option<rustgis_data::loss::Note> {
         let what = match (self.shadows_to_come, self.turns_to_come) {
             (true, true) => "the cast shadows, sky visibility, texture or light adapted to the landforms",
             (true, false) => "the cast shadows, sky visibility or texture",
             (false, true) => "the light adapted to the landforms (drawn with one light)",
             (false, false) => return None,
         };
-        Some(format!(
+        Some(unlit_note(format!(
             "made without {what} still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
-        ))
+        )))
     }
+}
+
+/// `text`, which says a Shaded Relief was drawn without one of its light grids (cast shadows, sky,
+/// texture or the light's turns), as that loss.
+fn unlit_note(text: String) -> rustgis_data::loss::Note {
+    rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedReliefLight, text)
 }
 
 /// Runs `f`, which draws maps or pages on this thread, and gives what its frames said of their
@@ -14364,7 +14437,7 @@ pub fn shadows_said<T>(f: impl FnOnce() -> T) -> (T, ShadowsSaid) {
 /// else they approximated ([`approximations::take`]).
 fn take_said() -> ShadowsSaid {
     let mut keys = take_shadow_notices();
-    let mut notices: Vec<_> = keys.iter().map(rustgis_data::loss::Note::from).collect();
+    let mut notices: Vec<_> = keys.iter().cloned().map(unlit_note).collect();
     for (kind, e) in approximations::take_keyed(&[]) {
         let key = notice_key(&kind);
         if !keys.contains(&key) {
@@ -14610,7 +14683,13 @@ fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option
     // to say: an earlier one's may have been drawn again with them. What frames before it said
     // is kept (see `shadows_said`).
     let before = (SHADOWS_TO_COME.with(|c| c.replace(false)), take_shadow_notices(), TURNS_TO_COME.with(|c| c.replace(false)));
+    // Held before this draws, so its frames leave tile labels out; a lock this takes itself
+    // hides none (see `complete_passes`).
+    let held = map.label_display.locked && map.label_lock.is_some();
     let mut r = complete_passes(map, view, record, failed_source, env);
+    if held && r.is_some() {
+        note_locked_tile_labels(map, &view.camera);
+    }
     if let Some(r) = &mut r {
         for (id, error) in overview_errors {
             // `complete_passes` polls every raster before drawing each pass, so a callback that
@@ -14651,8 +14730,29 @@ fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option
     r
 }
 
-/// [`complete`]'s passes, each saying afresh what it drew of cast shadows.
+/// Notes the tile layers whose labels a held lock left out of a picture of `map` (Never silent), in
+/// the words the map view says it in, once a picture however many frames draw the same layers.
+fn note_locked_tile_labels(map: &Map, camera: &rustgis_map::Camera) {
+    let layers = tiles::labelled_tile_layers(map, camera);
+    if layers.is_empty() {
+        return;
+    }
+    let names = layers.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ");
+    approximations::note_loss(
+        format!("locked tile labels\0{names}"),
+        rustgis_data::loss::LossCode::DroppedLockedTileLabel,
+        format!(
+            "While Lock is on, a flat Web Mercator map draws no labels from these tile layers ({}): {names}. Turn Lock off to see them again, and Pause too if it is on.",
+            layers.len()
+        ),
+    );
+}
+
+/// [`complete`]'s passes, each saying afresh what it drew of cast shadows. With no lock held on
+/// entry, each pass starts without one: an earlier pass's, taken before the tiles came, would leave
+/// their labels out of the later ones.
 fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut Option<u64>, env: &Env) -> Option<Rendered> {
+    let unlocked = map.label_lock.is_none();
     // What had come when it drew: what lands meanwhile is news to the wait.
     let mut drawn_at = rustgis_tiles::cache::generation();
     // Elevation tiles that couldn't be read are the last pass's to count (a tile on its way in an
@@ -14689,6 +14789,10 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
             approximations::forget_terrain_tiles();
         }
         approximations::forget_elevation_gaps_but(&elevation_gaps_said);
+        if unlocked {
+            map.label_lock = None;
+            map.label_lock_line_anchors.clear();
+        }
         r = render_cpu(map, view, true, record, failed_source, env)?;
     }
     Some(r)
@@ -14706,23 +14810,32 @@ pub fn render_drawing(map: &mut Map, view: &View) -> Result<vector::Drawing, Str
     }
 }
 
+/// A map drawn as pixels, not recorded, placed on a recording for a drawing; refused when the
+/// recording can't be allocated, as an export too large to draw.
+fn pixels_on_recording(pixmap: &Pixmap) -> Result<Canvas, String> {
+    let mut c = Canvas::try_recording(pixmap.width(), pixmap.height()).ok_or_else(|| "the map is too large to draw".to_string())?;
+    c.draw_pixmap(0, 0, pixmap.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    Ok(c)
+}
+
 /// Completes the recording, retaining a fatal source's identity through the pixel fallback.
 fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u64>) -> Result<vector::Drawing, String> {
-    let r = render_complete_recorded(map, view, failed_source).ok_or_else(|| "could not draw the map".to_string())?;
+    let (r, allocation_failed) = with_fallible_render_canvas(|| render_complete_recorded(map, view, failed_source));
+    if allocation_failed {
+        return Err("the map is too large to draw".to_string());
+    }
+    let r = r.ok_or_else(|| "could not draw the map".to_string())?;
     refuse_incomplete(map, (&r.partial, &r.pending_in_place), "drawing")?;
     let mut pm = match r.recorded {
         Some(c) => c,
-        None => {
-            // Not recorded: its pixels, placed on a recording.
-            let mut c =
-                Canvas::recording(r.pixmap.width(), r.pixmap.height()).ok_or_else(|| "could not allocate the drawing".to_string())?;
-            c.draw_pixmap(0, 0, r.pixmap.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-            c
-        }
+        None => pixels_on_recording(&r.pixmap)?,
     };
     draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), map, view.pixels_per_point as f32);
     text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
     draw_export_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32);
+    if pm.allocation_failed() {
+        return Err("the map is too large to draw".to_string());
+    }
     pm.into_drawing().ok_or_else(|| "could not complete the drawing".to_string())
 }
 
@@ -14870,11 +14983,18 @@ pub fn render_pixmap(map: &mut Map, view: &View) -> Result<Pixmap, String> {
 
 /// The map drawn for an export, with its labels, a scale bar, a north arrow and its credits.
 fn exported_pixmap(map: &mut Map, view: &View) -> Result<Pixmap, String> {
-    let r = render_exported(map, view)?;
+    let (r, allocation_failed) = with_fallible_render_canvas(|| render_exported(map, view));
+    if allocation_failed {
+        return Err("the map is too large to draw".to_string());
+    }
+    let r = r?;
     let mut pm = Canvas::from_pixmap(r.pixmap);
     draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), map, view.pixels_per_point as f32);
     text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
     draw_export_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32);
+    if pm.allocation_failed() {
+        return Err("the map is too large to draw".to_string());
+    }
     Ok(pm.into_pixmap())
 }
 
@@ -14903,12 +15023,17 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
         (take_shadow_notices(), (SHADOWS_TO_COME.with(|c| c.replace(false)), TURNS_TO_COME.with(|c| c.replace(false))));
     // So is what it approximated: its own, said with it.
     let approximated_before = approximations::keep();
-    let r = render_exported(map, view).map(|mut r| {
+    let (r, allocation_failed) = with_fallible_render_canvas(|| render_exported(map, view));
+    let r = if allocation_failed { Err("the map is too large to draw".to_string()) } else { r };
+    let r = r.and_then(|mut r| {
         // Label drawing can report omissions too; keep them inside this export's notice scope.
         let mut pm = Canvas::from_pixmap(r.pixmap);
         draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), map, view.pixels_per_point as f32);
+        if pm.allocation_failed() {
+            return Err("the map is too large to draw".to_string());
+        }
         r.pixmap = pm.into_pixmap();
-        r
+        Ok(r)
     });
     let (shadows, to_come) = (
         take_shadow_notices(),
@@ -14923,11 +15048,9 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
     approximations::restore(approximated_before);
     let r = r?;
     // Tile layers that couldn't be drawn are among what it approximated (see `complete`).
-    let mut gaps: Vec<_> = shadows.into_iter().map(rustgis_data::loss::Note::from).collect();
+    let mut gaps: Vec<_> = shadows.into_iter().map(unlit_note).collect();
     gaps.extend(approximated);
-    if let Some(text) = to_come.to_come_text() {
-        gaps.push(text.into());
-    }
+    gaps.extend(to_come.to_come_note());
     if r.tiles_pending {
         gaps.push("some tiles were still on their way when the export stopped waiting, so parts of tile layers are empty: export again once the map has drawn them".into());
     }
@@ -15098,6 +15221,20 @@ pub(crate) fn draw_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32
 #[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_marked_layer_target_is_incomplete_in_a_fallible_render() {
+        let (drawn, failed) = with_fallible_render_canvas(|| {
+            let mut map = Canvas::new(8, 8).unwrap();
+            let mut target = Canvas::new(8, 8).unwrap();
+            target.pixels().fill(tiny_skia::Color::from_rgba8(20, 40, 80, 255));
+            target.mark_allocation_failed();
+            map.place(target, Transform::identity(), 0.5, rustgis_map::effects::Blend::Normal, None);
+            (map.pixmap().pixel(3, 4).is_some_and(|p| p.alpha() > 0), incomplete_render_canvas(&map))
+        });
+        assert_eq!(drawn, (true, true));
+        assert!(failed);
+    }
 
     pub(super) fn label(text: &str, x: f32, icon: Option<PlacedIcon>, align: f32) -> PlacedLabel {
         PlacedLabel {
@@ -16242,7 +16379,7 @@ mod tests {
         m.layer_mut(id).unwrap().labels.default.other_positions = false;
         // A geometry changed is projected again, and its label follows it.
         let l = m.layer_mut(id).unwrap();
-        l.dataset.features.set_geometry(0, Some(disc(5.5)));
+        l.dataset.features.set_geometry(0, Some(disc(5.5)), &mut rustgis_data::ZmDrops::default());
         l.touch_geometry();
         let (again, moved) = frame(&mut m, &view_at(5.0));
         assert_eq!(again, 7);
@@ -19501,6 +19638,75 @@ mod tests {
         let outer = approximations::take();
         assert!(outer.iter().any(|n| n.contains("U+10FFFE")), "{outer:?}");
         assert!(!outer.iter().any(|n| n.contains("U+10FFFD")), "{outer:?}");
+    }
+
+    /// A plain map whose turned label cannot allocate its picture, and that picture's exact size.
+    fn turned_label_export() -> (Map, View, (u32, u32)) {
+        let mut map = Map::new("Map");
+        map.basemap = rustgis_map::Basemap::Blank;
+        let mut data = Dataset::new("Labels", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        data.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Text("Turned".into())]);
+        let id = map.add_dataset(data);
+        let class = &mut map.layer_mut(id).unwrap().labels.default;
+        class.field = "name".into();
+        class.by.angle = Some("30".into());
+        map.layer_mut(id).unwrap().labels.enabled = true;
+        let view = View {
+            width: 200.0,
+            height: 160.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: Coord::new(0.0, 0.0), res: 1000.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let drawn = render(&mut map, &view).unwrap();
+        let label = drawn.labels.iter().find(|label| label.text == "Turned").expect("the turned label is placed");
+        assert!(label.angle.is_some());
+        let pad = 4.0 + label.size * 0.5 + text::drawn_halo_reach(label) + text::background_reach(label).into_iter().fold(0.0, f32::max);
+        let side = (
+            (text::label_width(label) + 2.0 * pad).ceil().max(1.0) as u32,
+            (text::block_height(&label.text, label.size).max(text::line_pitch(label.size)) + 2.0 * pad).ceil().max(1.0) as u32,
+        );
+        (map, view, side)
+    }
+
+    #[test]
+    fn a_plain_pixmap_export_refuses_a_failed_label_picture() {
+        let (mut map, view, side) = turned_label_export();
+        crate::canvas::FAIL_SIDE.set(Some(side));
+        let result = exported_pixmap(&mut map, &view);
+        crate::canvas::FAIL_SIDE.set(None);
+        assert_eq!(result.err().as_deref(), Some("the map is too large to draw"));
+    }
+
+    #[test]
+    fn a_ground_image_export_refuses_a_failed_label_picture() {
+        let (mut map, view, side) = turned_label_export();
+        crate::canvas::FAIL_SIDE.set(Some(side));
+        let result = render_placed(&mut map, &view);
+        crate::canvas::FAIL_SIDE.set(None);
+        assert_eq!(result.err().as_deref(), Some("the map is too large to draw"));
+    }
+
+    #[test]
+    fn a_vector_map_export_refuses_a_failed_outer_canvas() {
+        let (mut map, view, _) = turned_label_export();
+        crate::canvas::FAIL_SIDE.set(Some(view.pixel_size()));
+        let mut failed_source = None;
+        let result = render_drawing_inner(&mut map, &view, &mut failed_source);
+        crate::canvas::FAIL_SIDE.set(None);
+        assert_eq!(result.err().as_deref(), Some("the map is too large to draw"));
+    }
+
+    /// A drawing whose map came back as pixels refuses, rather than aborts, when the recording
+    /// it places them on can't be allocated.
+    #[test]
+    fn a_vector_map_export_refuses_a_failed_pixel_fallback() {
+        let pixmap = Pixmap::new(40, 30).unwrap();
+        crate::canvas::FAIL_SIDE.set(Some((40, 30)));
+        let refused = pixels_on_recording(&pixmap).err();
+        crate::canvas::FAIL_SIDE.set(None);
+        assert_eq!(refused.as_deref(), Some("the map is too large to draw"));
+        assert!(pixels_on_recording(&pixmap).is_ok_and(|c| c.is_recording()));
     }
 
     /// A sprite that failed to allocate keeps its key in the cache, so a layer picture records
@@ -25464,11 +25670,11 @@ mod tests {
         m.label_display.locked = false;
         m.label_lock = None;
         // Wrapped at its spaces, centred; not curved character by character.
-        m.layer_mut(line).unwrap().dataset.features = vec![rustgis_data::Feature {
-            id: 0,
-            geometry: Some(Geometry::Line(vec![vec![Coord::new(-2.0, 0.0), Coord::new(2.0, 0.0)]])),
-            attrs: vec![Value::Text("Obere Töss".into())],
-        }]
+        m.layer_mut(line).unwrap().dataset.features = vec![rustgis_data::Feature::new(
+            0,
+            Some(Geometry::Line(vec![vec![Coord::new(-2.0, 0.0), Coord::new(2.0, 0.0)]])),
+            vec![Value::Text("Obere Töss".into())],
+        )]
         .into();
         m.layer_mut(line).unwrap().touch_geometry();
         let c = &mut m.layer_mut(line).unwrap().labels.default;
@@ -25777,12 +25983,16 @@ mod to_come_tests {
     /// the light's turns toward the landforms, both, or nothing.
     #[test]
     fn the_notice_names_the_grids_still_to_come() {
-        let said = |shadows_to_come, turns_to_come| ShadowsSaid { shadows_to_come, turns_to_come, ..ShadowsSaid::default() };
-        assert_eq!(said(false, false).to_come_text(), None);
-        let shadows = said(true, false).to_come_text().unwrap_or_default();
+        let said = |shadows_to_come, turns_to_come| {
+            let note = ShadowsSaid { shadows_to_come, turns_to_come, ..ShadowsSaid::default() }.to_come_note();
+            assert!(note.iter().all(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedReliefLight)), "{note:?}");
+            note.map(|n| n.text)
+        };
+        assert_eq!(said(false, false), None);
+        let shadows = said(true, false).unwrap_or_default();
         assert!(shadows.contains("cast shadows, sky visibility or texture") && !shadows.contains("landforms"), "{shadows}");
-        let turns = said(false, true).to_come_text().unwrap_or_default();
+        let turns = said(false, true).unwrap_or_default();
         assert!(turns.contains("light adapted to the landforms") && !turns.contains("cast shadows"), "{turns}");
-        assert!(said(true, true).to_come_text().unwrap_or_default().contains("texture or light adapted to the landforms"));
+        assert!(said(true, true).unwrap_or_default().contains("texture or light adapted to the landforms"));
     }
 }

@@ -33,6 +33,9 @@ fn record(l: &rustgis_map::Layer) -> Result<(&rustgis_data::sync::Synced, &str),
                 l.name
             ));
         }
+        if let Some(why) = source.filter(|_| !l.is_streamed()).and_then(past_publish_limit) {
+            return Err(format!("{}: {why}", l.name));
+        }
         if source.is_some_and(rustgis_data::sync::is_syncable) && !l.is_streamed() {
             return Err(format!(
                 "{} has no record of its file as it was read (it was added before RustGIS kept one, a part of the file couldn't be read, or an older RustGIS saved the project): add the file again to compare it",
@@ -50,6 +53,29 @@ fn record(l: &rustgis_map::Layer) -> Result<(&rustgis_data::sync::Synced, &str),
         return Err(format!("{}: {path} isn't a Shapefile, .geojson or GeoParquet file on this computer, so it isn't checked", l.name));
     }
     Ok((synced, path.as_str()))
+}
+
+/// Why a layer read whole from the file at `path` keeps no record of it, when the file (a
+/// Shapefile's `.dbf` too) is past what Publish to Source reads into memory
+/// ([`rustgis_data::io::max_bytes`]): the layer opened, read from its file a part at a time, but
+/// can't be compared with it or written back. `None` for a smaller one, and for a path that isn't
+/// a local file of a kind a record is made for ([`local_file`]), which isn't looked at: a project
+/// from elsewhere names it, and looking at a network share can send the user's login to its host.
+pub(crate) fn past_publish_limit(path: &str) -> Option<String> {
+    if !local_file(path) {
+        return None;
+    }
+    let max = rustgis_data::io::max_bytes();
+    let shp = path.to_ascii_lowercase().ends_with(".shp");
+    let parts = std::iter::once(std::path::PathBuf::from(path)).chain(shp.then(|| std::path::Path::new(path).with_extension("dbf")));
+    let len = parts.filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).max()?;
+    (len > max).then(|| {
+        format!(
+            "{path} is {} MiB, past the {} MiB Publish to Source reads on this computer, so edits can't be written back to it; Export Features writes the layer to a new file",
+            len.div_ceil(1 << 20),
+            max >> 20
+        )
+    })
 }
 
 /// `source.publish`'s work, its inputs taken from the session ([`super::exports`]): writes layer
@@ -82,18 +108,19 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
             (synced.clone(), path.to_string(), l.dataset.clone(), l.instance_id(), l.name.clone());
         Ok(Box::new(move || {
             // The digests the record needs, before anything is written, so Cancel can't leave a
-            // written file without its record. A layer held in its own system is hashed as held
-            // (no conversion), and in longitude/latitude too only when its record is of that kind
-            // (an older release's kept no native one), in the same pass. A record of a kind not
-            // hashed here (a held layer read back in longitude/latitude) differs, so the layer
-            // takes what was read back: refreshed, never out of step.
+            // written file without its record, kept for the publish, which takes them for the
+            // rows read back when those are the layer's to the bit rather than hashing those
+            // again. A layer held in its own system is hashed as held (no conversion), and in
+            // longitude/latitude too only when its record is of that kind (an older release's
+            // kept no native one), in the same pass. A record of a kind not hashed here (a held
+            // layer read back in longitude/latitude) differs, so the layer takes what was read
+            // back: refreshed, never out of step.
             let err = |e: rustgis_data::DataError| e.to_string();
-            let (lonlat_rows, native_rows) = if synced.native.is_none() || dataset.coord_crs() == rustgis_data::raster::Crs::LonLat {
-                let (rows, native) = rustgis_data::sync::digests(&dataset).map_err(err)?;
-                (Some(rows), native)
-            } else {
-                (None, Some(rustgis_data::sync::native_digest(&dataset).map_err(err)?))
-            };
+            let lonlat = synced.native.is_none() || dataset.coord_crs() == rustgis_data::raster::Crs::LonLat;
+            let known = rustgis_data::sync::Known::of(&dataset, lonlat).map_err(err)?;
+            let lonlat_rows = known.rows();
+            // As held: none for a layer held in longitude/latitude, which has no other system.
+            let native_rows = known.native();
             let of_kind = |native: bool| if native { native_rows } else { lonlat_rows };
             let rows = of_kind(synced.native.is_some());
             let features = dataset.features.len();
@@ -120,13 +147,13 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
             }
             let lower = path.to_ascii_lowercase();
             let publish = if lower.ends_with(".shp") {
-                rustgis_data::publish::shapefile
+                rustgis_data::publish::shapefile_known
             } else if super::layer::is_parquet_name(&path) {
-                rustgis_data::publish::geoparquet
+                rustgis_data::publish::geoparquet_known
             } else {
-                rustgis_data::publish::geojson
+                rustgis_data::publish::geojson_known
             };
-            let published = publish(&dataset, std::path::Path::new(&path), &synced).map_err(|e| e.to_string())?;
+            let published = publish(&known, std::path::Path::new(&path), &synced).map_err(|e| e.to_string())?;
             // Already hashed before the files were placed: Cancel must not leave a successful
             // write without its sync record. Feature ids do not contribute to the digest.
             let new = rustgis_data::sync::Synced { files: published.files, rows: published.rows, native: published.native };

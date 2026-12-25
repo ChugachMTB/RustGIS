@@ -794,7 +794,9 @@ fn draw_page(
             let lonlat = crate::view_lonlat(map, &view);
             let view_own = crate::view_own(map, &view);
             let scale = map.ground_res_at(&cam) / rustgis_geom::PIXEL_M;
-            map.sync_sources_in(&lonlat, view_own.as_ref(), scale, true, env);
+            // The distance the frame's draw reads label classes' `closest`/`farthest` against (#5507).
+            let distance = Some(crate::viewing_distance(map.ground_res_at(&cam), view.height));
+            map.sync_sources_in(&lonlat, view_own.as_ref(), scale, distance, true, env);
             #[cfg(test)]
             LEGEND_SYNCS.with(|n| n.set(n.get() + 1));
             let mut failed_source = None;
@@ -926,6 +928,7 @@ fn draw_page(
                     hide_graticule: e.kind.hides_graticule(),
                 };
                 let mut failed_source = None;
+                let mut allocation_failed = false;
                 let mut cut_here = false;
                 let drawn = match frame_canvas(
                     map,
@@ -934,6 +937,7 @@ fn draw_page(
                     (&mut pending.frames, &mut cut_here),
                     over,
                     &mut failed_source,
+                    &mut allocation_failed,
                     env,
                 ) {
                     Ok(drawn) => drawn,
@@ -943,6 +947,9 @@ fn draw_page(
                     }
                 };
                 let Some(mut frame_pm) = drawn else {
+                    if allocation_failed {
+                        return None;
+                    }
                     if frame_requires_complete(map, &view) {
                         *source_error = failed_source_error(map, failed_source);
                         return None;
@@ -955,13 +962,23 @@ fn draw_page(
                 let too_large =
                     frame_pm.overflowed() || pm.recorded_cost().saturating_add(frame_pm.recorded_cost()) > crate::vector::max_cost();
                 if frame_pm.is_recording() && too_large {
-                    match frame_canvas(map, &view, false, (&mut pending.frames, &mut cut_here), over, &mut None, env) {
+                    match frame_canvas(
+                        map,
+                        &view,
+                        false,
+                        (&mut pending.frames, &mut cut_here),
+                        over,
+                        &mut None,
+                        &mut allocation_failed,
+                        env,
+                    ) {
                         Ok(Some(pixels)) => {
                             frame_pm = pixels;
                             if let Some(list) = record.as_deref_mut() {
                                 list.push((e.id, e.name.clone()));
                             }
                         }
+                        Ok(None) if allocation_failed => return None,
                         Ok(None) => {}
                         Err(why) => {
                             *source_error = Some(why);
@@ -1430,7 +1447,7 @@ fn draw_page(
         }
     }
     pm.layer(None);
-    Some(pm)
+    (!pm.allocation_failed()).then_some(pm)
 }
 
 /// An arrow's head: a filled triangle, its tip at `tip` and pointing along `(dx, dy)` (a unit

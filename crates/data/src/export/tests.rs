@@ -643,7 +643,16 @@ fn a_streamed_export_into_an_existing_geopackage_starts_again_inside_its_transac
     assert_eq!(src.passes.load(std::sync::atomic::Ordering::Relaxed), 3, "written three times");
     assert_eq!(
         (e.written, table),
-        (20, Some(GpkgWritten { table: "both".into(), replaced: false, dependents: vec![], declaration_changes: Default::default() }))
+        (
+            20,
+            Some(GpkgWritten {
+                table: "both".into(),
+                replaced: false,
+                dependents: vec![],
+                declaration_changes: Default::default(),
+                dropped: Default::default()
+            })
+        )
     );
     let whole = d.join("whole.gpkg");
     crate::io::write_path(&both, &whole).unwrap();
@@ -826,7 +835,7 @@ fn a_mixed_layer_added_to_a_geopackage_keeps_every_kind() {
     let mut mixed = squares();
     mixed.name = "mixed".into();
     for i in [1usize, 298] {
-        mixed.features.set_geometry(i, Some(Geometry::Point(Coord::new(i as f64, 1.0))));
+        mixed.features.set_geometry(i, Some(Geometry::Point(Coord::new(i as f64, 1.0))), &mut crate::ZmDrops::default());
     }
     let layer = Dataset::new(mixed.name.clone(), mixed.geometry_type, mixed.fields.clone());
     let add = GpkgTable { mode: crate::io::GpkgMode::AddTable, name: None };

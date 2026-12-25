@@ -2730,6 +2730,7 @@ pub fn stored_sample_bits(path: &Path) -> Option<u16> {
 /// capture the sidecar revision is an error.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Raster>) -> Result<Option<PartRead>> {
+    // Not a GeoTIFF: nothing to read by part, and no world file looked for.
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if !matches!(ext.as_str(), "tif" | "tiff") {
         return Ok(None);
@@ -2740,6 +2741,53 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
     // A world file is compared with the file's whole grid as it is read: read whole.
     if world::beside(path).is_some() {
         return Ok(None);
+    }
+    read_path_part_by_tags(path, part, max, same_as)
+}
+
+/// [`read_path_part`] of a mosaic's tile (#4763): one with a world file beside it is read by part
+/// too, placed by its own tags, with the world file compared as a whole read compares it
+/// ([`apply_world_file`]): a notice when it places the tile differently. A tile placed only by its
+/// world file is refused, as a mosaic places its tiles by their tags.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_tile_part(path: &Path, list: &Path, part: Part, max: usize) -> Result<Option<PartRead>> {
+    // What is read beside the tile (its world file, its `.prj`, its sidecars) is checked as the list
+    // is, as the guard binds the list and not the files beside its tiles.
+    crate::open_guard::with_named_by(list, || {
+        let Some(mut read) = read_path_part_by_tags(path, part, max, None)? else { return Ok(None) };
+        if let Some((found, wf)) = world::beside(path) {
+            // One the guard refuses stops the read, saying why, as a whole read does.
+            if wf.is_err() {
+                crate::open_guard::check(&found)?;
+            }
+            if !read.raster.georeferenced {
+                return Err(DataError::Format(
+                    "it is placed only by the world file beside it, which a mosaic doesn't read: give it coordinates of its own".into(),
+                ));
+            }
+            // Named by its place, not its file name, so the tiles it is true of are said once with the names they have.
+            read.raster = place_by_world_file(
+                "beside it",
+                wf,
+                read.raster,
+                || sidecar_crs(path),
+                "put a .prj next to it",
+                crate::loss::LossCode::DroppedPlacement,
+            )?;
+        }
+        Ok(Some(read))
+    })
+}
+
+/// [`read_path_part`] without its look for a world file.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_path_part_by_tags(path: &Path, part: Part, max: usize, same_as: Option<&Raster>) -> Result<Option<PartRead>> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "tif" | "tiff") {
+        return Ok(None);
+    }
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(DataError::Format(format!("{} is not a regular file", path.display())));
     }
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
     let snapshot = if let Some(original) = same_as {
@@ -2917,8 +2965,15 @@ fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<
     // A STAC ItemCollection of GeoTIFF tiles on this computer, read as one raster (#4543): the
     // asset taken from each item is the layer's `subdataset`.
     if is_mosaic_list(path) {
+        // The asset's key as given: ` red ` isn't the `red` asset (#4766).
         #[cfg(not(target_arch = "wasm32"))]
-        return mosaic::read(path, subdataset.map(str::trim).filter(|s| !s.is_empty()));
+        {
+            let mut r = mosaic::read(path, subdataset.filter(|s| !s.trim().is_empty()))?;
+            if crs.is_some_and(|c| !c.trim().is_empty()) {
+                r.lost.push(crate::loss::Note::plain("crs was ignored: a mosaic's tiles give their coordinate system"));
+            }
+            return Ok(r);
+        }
         #[cfg(target_arch = "wasm32")]
         return Err(DataError::Unsupported(MOSAIC_DESKTOP_ONLY.into()));
     }
@@ -3153,6 +3208,18 @@ pub struct ScanExif {
     reduction: Option<(u32, u32, u32)>,
 }
 
+impl ScanExif {
+    /// The file-order dimensions for a scan whose displayed pixels are `width` × `height`.
+    pub fn file_size(self, width: u64, height: u64) -> (u64, u64) {
+        match Orientation::from_exif(self.orientation) {
+            Some(Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH) => {
+                (height, width)
+            }
+            _ => (width, height),
+        }
+    }
+}
+
 /// A grid of samples seen in file order (control points), or in display order
 /// (ordinary reprojection). The bands themselves always stay in display order.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3314,6 +3381,16 @@ fn read_scan_limited<R: std::io::BufRead + std::io::Seek>(name: &str, mut source
 /// overlay is. Pictures are at most 4096 pixels a side. After rotation the limits
 /// are 16,384 pixels a side and 32 million pixels in all.
 pub fn from_image(name: &str, bytes: &[u8], bbox: [f64; 4], rotation: f64) -> Result<Raster> {
+    match from_image_within(name, bytes, bbox, rotation, None)? {
+        Some(raster) => Ok(raster),
+        None => Err(DataError::Format(format!("{name}: the picture is too large to decode"))),
+    }
+}
+
+/// [`from_image`], bounded by `max_bytes` when given: decoder header/profile allocations and the
+/// peak decoded RGBA pixels plus output float bands (using the actual rotated grid dimensions)
+/// must fit within `max_bytes`, returning `Ok(None)` before decoding when they do not.
+pub fn from_image_within(name: &str, bytes: &[u8], bbox: [f64; 4], rotation: f64, max_bytes: Option<usize>) -> Result<Option<Raster>> {
     use image::ImageDecoder as _;
     let [w, s, e, n] = bbox;
     if !(w < e && s < n) {
@@ -3325,21 +3402,37 @@ pub fn from_image(name: &str, bytes: &[u8], bbox: [f64; 4], rotation: f64) -> Re
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(128 << 20);
+    limits.max_alloc = Some(max_bytes.map_or(128 << 20, |m| (128 << 20).min(m as u64)));
     let fail = |e: image::ImageError| DataError::Format(format!("{name}: {e}"));
-    let Picture { decoder, jpeg_orientation, .. } = picture_decoder(reader, limits).map_err(fail)?;
+    let over_budget = |e: &image::ImageError| {
+        max_bytes.is_some() && matches!(e, image::ImageError::Limits(l) if l.kind() == image::error::LimitErrorKind::InsufficientMemory)
+    };
+    let Picture { decoder, jpeg_orientation, .. } = match picture_decoder(reader, limits) {
+        Ok(picture) => picture,
+        Err(e) if over_budget(&e) => return Ok(None),
+        Err(e) => return Err(fail(e)),
+    };
     let orientation = jpeg_orientation.unwrap_or(Orientation::NoTransforms);
     let (w0, h0) = decoder.dimensions();
     let (width, height) = oriented_size(orientation, w0, h0);
     let transform =
         GeoTransform { origin_x: w, origin_y: n, pixel_width: (e - w) / f64::from(width), pixel_height: -(n - s) / f64::from(height) };
-    let decode = || image::DynamicImage::from_decoder(decoder).map(|img| img.into_rgba8()).map_err(fail);
+    let decode = || match image::DynamicImage::from_decoder(decoder) {
+        Ok(img) => Ok(Some(img.into_rgba8())),
+        Err(e) if over_budget(&e) => Ok(None),
+        Err(e) => Err(fail(e)),
+    };
     let color = ColorHint::Rgb { alpha: true };
+    let rgba_bytes = u64::from(w0).saturating_mul(u64::from(h0)).saturating_mul(4);
     if !rotation.is_finite() || rotation.abs() < 1e-9 {
-        let img = decode()?;
+        let out_bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(16);
+        if max_bytes.is_some_and(|max| rgba_bytes.saturating_add(out_bytes) > max as u64) {
+            return Ok(None);
+        }
+        let Some(img) = decode()? else { return Ok(None) };
         let bands = deinterleave(img.as_raw(), w0, h0, 4, 1, orientation)?;
         drop(img);
-        return Raster::new(name, width, height, bands, transform, Crs::LonLat, None, color, "UInt8");
+        return Raster::new(name, width, height, bands, transform, Crs::LonLat, None, color, "UInt8").map(Some);
     }
     // Check the turned box before decoding. Sample the original RGBA pixels
     // directly so a rotated overlay never holds two sets of float bands.
@@ -3360,7 +3453,11 @@ pub fn from_image(name: &str, bytes: &[u8], bbox: [f64; 4], rotation: f64) -> Re
     if ow > 16384 || oh > 16384 || u64::from(ow) * u64::from(oh) > 32 << 20 {
         return Err(DataError::Format(format!("{name}: the turned picture is too large ({ow} × {oh} pixels)")));
     }
-    let img = decode()?;
+    let out_bytes = u64::from(ow).saturating_mul(u64::from(oh)).saturating_mul(16);
+    if max_bytes.is_some_and(|max| rgba_bytes.saturating_add(out_bytes) > max as u64) {
+        return Ok(None);
+    }
+    let Some(img) = decode()? else { return Ok(None) };
     let mut bands = (0..4).map(|_| filled(ow as usize, oh as usize, 0.0f32)).collect::<Result<Vec<_>>>()?;
     for row in 0..oh {
         crate::progress::check()?;
@@ -3385,7 +3482,7 @@ pub fn from_image(name: &str, bytes: &[u8], bbox: [f64; 4], rotation: f64) -> Re
     }
     drop(img);
     let transform = GeoTransform { origin_x: cx + min_x, origin_y: cy + max_y, pixel_width: px, pixel_height: -py };
-    Raster::new(name, ow, oh, bands, transform, Crs::LonLat, None, color, "UInt8")
+    Raster::new(name, ow, oh, bands, transform, Crs::LonLat, None, color, "UInt8").map(Some)
 }
 
 /// The size, in cells of a pixel's area, of the north-up box around `w`×`h` pixels placed by
@@ -5705,6 +5802,15 @@ mod scan_tests {
         }
         assert_eq!(counts, ScaleCounts { rounded, ..ScaleCounts::default() });
         assert!(threaded.iter().zip(&one).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+    #[test]
+    fn scan_exif_file_size_swaps_axes_for_quarter_turns() {
+        for tag in 1..=4 {
+            assert_eq!(ScanExif { orientation: tag, reduction: None }.file_size(20, 40), (20, 40), "EXIF {tag}");
+        }
+        for tag in 5..=8 {
+            assert_eq!(ScanExif { orientation: tag, reduction: None }.file_size(20, 40), (40, 20), "EXIF {tag}");
+        }
     }
 }
 
