@@ -72,6 +72,7 @@ pub fn enabled(app: &RustGisApp) -> bool {
 
 /// Lets agents in on a free port and shows their page, or its detailed instructions.
 #[cfg(all(test, target_os = "linux"))]
+#[expect(clippy::expect_used, reason = "a test without its relay fails there")]
 pub(crate) fn page_fixture(app: &mut RustGisApp, detailed: bool) {
     // First, as loading the provider picks the page.
     crate::assistant::ensure_loaded(app, &egui::Context::default());
