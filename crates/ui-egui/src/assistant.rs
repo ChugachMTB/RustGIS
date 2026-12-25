@@ -1679,9 +1679,14 @@ fn send_from(app: &mut RustGisApp, text: String, from_box: bool, ctx: &egui::Con
     #[cfg(not(target_arch = "wasm32"))]
     if !crate::assistantstart::may_send(app) {
         if !from_box && !text.trim().is_empty() {
-            // With those commands asked for after it, in order.
-            app.assistant.asked.insert(0, text.trim().to_string());
-            app.assistant.hold();
+            // Under what the box holds, with those commands asked for after it: in order, also with
+            // ones that come later.
+            let state = &mut app.assistant;
+            let draft = std::mem::take(&mut state.input);
+            let mut lines = if draft.trim().is_empty() { Vec::new() } else { vec![draft] };
+            lines.push(text.trim().to_string());
+            lines.append(&mut state.asked);
+            state.input = lines.join("\n");
         }
         app.session.notify(tl!("The message waits in the message box: set up an AI, then send it from there."), false);
         return;

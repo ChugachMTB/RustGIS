@@ -1452,6 +1452,9 @@ mod tests {
             // What the start screen left behind doesn't name the way back.
             app.assistant.start.shown = true;
             app.assistant.start.boxed = true;
+            // Whether an AI was set up before shows once its sign-in is read.
+            app.assistant.sign_in_read = Some((None, Default::default()));
+            app.assistant.settings_pending = Some("chatgpt".into());
             app.relay = Some(rustgis_assistant::relay::Relay::start(0).unwrap());
             let pane = app.assistant.threads.pane.as_mut().unwrap();
             pane.input = "My draft".into();
@@ -1471,6 +1474,7 @@ mod tests {
             h.get_by_label("Message to the agent");
             let pane = h.state().assistant.threads.pane.as_ref().unwrap();
             assert!(pane.live() && pane.input == "My draft");
+            assert!(h.state().assistant.settings_pending.is_some(), "the read still decides");
             assert!(h.state().assistant.input.is_empty());
         }
     }

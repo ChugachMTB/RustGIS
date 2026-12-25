@@ -3849,28 +3849,31 @@ pub(crate) mod tests {
         if !in_isolated_settings("assistantpane::tests::a_read_that_ends_later_leaves_the_conversation") {
             return;
         }
-        let mut h = chat(Vec::new(), "m");
-        let ctx = h.ctx.clone();
-        let app = h.state_mut();
-        app.connect.detected = Some(Vec::new());
-        app.assistant.agent = Some(Agent::new(Config { model: "mine".into(), ..Config::from_env("ollama") }, &app.session));
-        crate::assistantstart::switch_provider(app, "chatgpt", &ctx);
-        // The read goes on until the test ends it.
-        app.assistant.sign_in_read = Some((None, Slot::default()));
-        h.run_steps(4);
-        h.get_by_label("Who answers").click();
-        h.run_steps(4);
-        h.get_by_label("Another AI…").click();
-        h.run_steps(4);
-        h.get_by_label("Back to the conversation").click();
-        h.run_steps(4);
-        assert!(assistant::key_loading(h.state()));
-        let app = h.state_mut();
-        app.assistant.sign_in_read = None;
-        app.assistant.agent.as_mut().unwrap().config.key.clear();
-        h.run_steps(6);
-        assert!(!h.state().assistant.settings);
-        h.get_by_label("Who answers");
+        for page in ["Another AI…", "Connect my agent"] {
+            let mut h = chat(Vec::new(), "m");
+            let ctx = h.ctx.clone();
+            let app = h.state_mut();
+            app.connect.detected = Some(Vec::new());
+            app.assistant.agent = Some(Agent::new(Config { model: "mine".into(), ..Config::from_env("ollama") }, &app.session));
+            crate::assistantstart::switch_provider(app, "chatgpt", &ctx);
+            // The read goes on until the test ends it.
+            app.assistant.sign_in_read = Some((None, Slot::default()));
+            h.run_steps(4);
+            h.get_by_label("Who answers").click();
+            h.run_steps(4);
+            h.get_by_label(page).click();
+            h.run_steps(4);
+            h.get_by_label("Back to the conversation").click();
+            h.run_steps(4);
+            assert!(assistant::key_loading(h.state()));
+            assert!(!crate::assistantstart::only_tried(h.state(), "chatgpt"), "{page}: it is the one in use");
+            let app = h.state_mut();
+            app.assistant.sign_in_read = None;
+            app.assistant.agent.as_mut().unwrap().config.key.clear();
+            h.run_steps(6);
+            assert!(!h.state().assistant.settings, "{page}");
+            h.get_by_label("Who answers");
+        }
     }
 
     /// In each language the interface fonts cover, at the pane's default width and its narrowest:
@@ -4402,8 +4405,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Several messages commands ask for before an AI is chosen wait in the order they were asked
-    /// for, one said twice twice, above what was being written, and are said once.
+    /// Messages commands ask for before an AI is chosen wait under what was being written, in the
+    /// order they were asked for, together or later, with a repeat kept.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn messages_before_an_ai_is_chosen_keep_their_order() {
@@ -4418,9 +4421,12 @@ pub(crate) mod tests {
             app.run("ui.pane.assistant", serde_json::json!({"ask": ask})).unwrap();
         }
         h.run_steps(3);
-        assert_eq!(h.state().assistant.input, "First\nSecond\nSecond\nMy draft");
+        assert_eq!(h.state().assistant.input, "My draft\nFirst\nSecond\nSecond");
         let waits = "The message waits in the message box: set up an AI, then send it from there.";
-        assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.text == waits).count(), 1);
+        assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.text == waits).count(), 1, "said once");
+        h.state_mut().run("ui.pane.assistant", serde_json::json!({"ask": "Third"})).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().assistant.input, "My draft\nFirst\nSecond\nSecond\nThird");
     }
 
     /// Each choice shows when it is pointed at, and when the keyboard is on it.

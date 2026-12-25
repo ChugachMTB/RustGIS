@@ -385,6 +385,8 @@ pub(crate) fn bar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     match way {
         Way::Connect => app.connect.detailed = false,
+        // From the connect view too, but where that leads to an agent's chat.
+        Way::Chat if desktop(app) && !crate::agentthreads::in_pane(app) => to_conversation(app),
         _ if app.connect.view => app.connect.view = false,
         Way::SetUp | Way::Settings => app.assistant.start.page = Some(Page::Settings),
         Way::Choices if app.assistant.start.trying.is_some() => back(app, ui.ctx()),
