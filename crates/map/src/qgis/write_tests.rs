@@ -1748,7 +1748,7 @@ fn label_settings_left_out_are_said() {
     c.other_positions = true;
     c.show_all = true;
     c.callout = Some(20.0);
-    c.moved = vec![MovedLabel { id: 1, at: [8.0, 47.0] }];
+    c.moved = vec![MovedLabel { id: 1, at: [8.0, 47.0], line: None }];
     c.by.text = Some("upper(\"name\") || ' ' || to_string(@map_scale)".into());
     c.offset = [0.0, -4.0];
     let written = write_style(&l).unwrap();

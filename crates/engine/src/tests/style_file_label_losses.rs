@@ -252,7 +252,7 @@ fn a_dropped_duplicate_list_form_class_is_not_counted_as_unchecked() {
 fn a_generated_layer_before_a_feature_layer_causes_no_false_moved_label_loss() {
     let mut s = super::world();
     let city = s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap();
-    city.labels.default.moved.push(rustgis_map::symbology::MovedLabel { id: 1, at: [10.0, 20.0] });
+    city.labels.default.moved.push(rustgis_map::symbology::MovedLabel { id: 1, at: [10.0, 20.0], line: None });
     let saved_map = s.map().clone();
     let text = serde_json::to_string(&saved_map).unwrap();
 

@@ -5693,7 +5693,7 @@ fn labels_move_takes_a_row_names_the_label_and_says_when_hidden() {
     let mark = s.notice_mark();
     let r = s.run("labels.move", &json!({"layer": id, "row": 3, "to": [1, 2]})).unwrap();
     assert_eq!(r, json!({"feature": fid, "label": name}));
-    assert_eq!(moved(&s), vec![rustgis_map::symbology::MovedLabel { id: fid, at: [1.0, 2.0] }]);
+    assert_eq!(moved(&s), vec![rustgis_map::symbology::MovedLabel { id: fid, at: [1.0, 2.0], line: None }]);
     assert!(!hidden(&s, mark), "drawn: no notice");
     // By its id, the same answer.
     let r = s.run("labels.move", &json!({"layer": id, "feature": fid, "to": [1, 3]})).unwrap();
@@ -5760,7 +5760,8 @@ fn moved_labels_preserve_off_window_features_at_the_cap() {
     let fid = s.map().layer(id).unwrap().dataset.features.first().unwrap().id;
     let layer = s.map_mut().layer_mut(id).unwrap();
     layer.dataset.windowed = true;
-    layer.labels.default.moved = (0..MAX_MOVED_LABELS).map(|i| MovedLabel { id: 1_000_000 + i as u64, at: [1.0, 1.0] }).collect();
+    layer.labels.default.moved =
+        (0..MAX_MOVED_LABELS).map(|i| MovedLabel { id: 1_000_000 + i as u64, at: [1.0, 1.0], line: None }).collect();
     let error = s.run("labels.move", &json!({"layer": id, "feature": fid, "to": [2, 2]})).unwrap_err();
     assert!(error.contains("at most"), "{error}");
     assert_eq!(s.map().layer(id).unwrap().labels.default.moved.len(), MAX_MOVED_LABELS);
@@ -5777,7 +5778,8 @@ fn moved_labels_of_removed_features_make_room_with_a_notice() {
     let id = s.map().layer_by_name("Cities").unwrap().id;
     let fid = s.map().layer(id).unwrap().dataset.features.first().unwrap().id;
     let layer = s.map_mut().layer_mut(id).unwrap();
-    layer.labels.default.moved = (0..MAX_MOVED_LABELS).map(|i| MovedLabel { id: 1_000_000 + i as u64, at: [1.0, 1.0] }).collect();
+    layer.labels.default.moved =
+        (0..MAX_MOVED_LABELS).map(|i| MovedLabel { id: 1_000_000 + i as u64, at: [1.0, 1.0], line: None }).collect();
     let mark = s.notice_mark();
     s.run("labels.move", &json!({"layer": id, "feature": fid, "to": [2, 2]})).unwrap();
     assert_eq!(s.map().layer(id).unwrap().labels.default.moved.len(), 1);
@@ -5812,7 +5814,7 @@ fn labels_are_moved_by_command_and_reset() {
     let fid = s.map().layer(id).unwrap().dataset.features.first().unwrap().id;
     let moved = |s: &Session| s.map().layer(id).unwrap().labels.default.moved.clone();
     s.run("labels.move", &json!({"layer": id, "feature": fid, "to": [12.5, 41.9]})).unwrap();
-    assert_eq!(moved(&s), vec![rustgis_map::symbology::MovedLabel { id: fid, at: [12.5, 41.9] }]);
+    assert_eq!(moved(&s), vec![rustgis_map::symbology::MovedLabel { id: fid, at: [12.5, 41.9], line: None }]);
     // By the class's name too (Default's); again moves it again.
     let name = s.map().layer(id).unwrap().labels.default.name.clone();
     s.run("labels.move", &json!({"layer": id, "class": name, "feature": fid, "to": [13.0, 42.0]})).unwrap();
@@ -5875,7 +5877,7 @@ fn labels_are_moved_by_command_and_reset() {
         _ => None,
     };
     let put = a.dataset.features.iter().find(|f| at(&f.geometry) == Some([2.0, 2.0])).expect("the moved one's annotation");
-    assert_eq!(a.labels.default.moved, vec![rustgis_map::symbology::MovedLabel { id: put.id, at: [2.0, 2.0] }]);
+    assert_eq!(a.labels.default.moved, vec![rustgis_map::symbology::MovedLabel { id: put.id, at: [2.0, 2.0], line: None }]);
     // The tool by its code.
     s.run("tool.set", &json!({"tool": "moveLabel"})).unwrap();
     assert_eq!(s.tool, rustgis_engine::Tool::MoveLabel);
@@ -17200,4 +17202,95 @@ fn a_place_past_180_degrees_on_a_fitted_scan_is_taken_back_from_either_longitude
     let e = s.run("raster.georefPixel", &json!({"layer": "plate", "lon": 100.0, "lat": 49.0})).unwrap_err();
     assert!(e.contains("outside the image"), "{e}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Whether a drag slides a class's labels along their lines is each class's own, on at first: saved
+/// with what it needs only when off, moving no label, and undone.
+#[test]
+fn labels_slide_when_moved_by_class() {
+    let mut s = Session::new(Project::default());
+    s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
+    let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
+    s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
+    s.run("labels.placement", &json!({"layer": "Trails", "position": "curved"})).unwrap();
+    s.run("labels.class.add", &json!({"layer": "Trails", "name": "Big", "where": "name = 'Ridge'"})).unwrap();
+    s.run("labels.move", &json!({"layer": "Trails", "row": 0, "to": [1, 1]})).unwrap();
+    let of = |s: &Session| s.map().layer_by_name("Trails").unwrap().labels.clone();
+    let before = of(&s);
+    let text = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    assert!(!text(&mut s).contains("move_freely") && !text(&mut s).contains("label-along-line"));
+    for bad in [json!(1), json!("no")] {
+        assert!(s.run("labels.placement", &json!({"layer": "Trails", "slide": bad})).is_err(), "{bad}");
+    }
+    s.run("labels.placement", &json!({"layer": "Trails", "slide": false})).unwrap();
+    let off = of(&s);
+    assert!(off.default.move_freely && !off.classes[0].move_freely);
+    assert_eq!((&off.default.moved, &off.classes[0].moved), (&before.default.moved, &before.classes[0].moved));
+    assert!(text(&mut s).contains("label-along-line"));
+    assert_eq!(new_session(Project::from_json(&text(&mut s)).unwrap()).map().layer_by_name("Trails").unwrap().labels, off);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(of(&s), before);
+    for on in [json!(true), json!(null)] {
+        s.run("labels.placement", &json!({"layer": "Trails", "slide": false})).unwrap();
+        s.run("labels.placement", &json!({"layer": "Trails", "slide": on})).unwrap();
+        assert_eq!(of(&s), before);
+    }
+}
+
+/// `labels.move` puts a line's label beside it: by a share of it or nearest a place, on a
+/// side; saved, undone and put back as any move, and refused for labels that aren't along lines.
+#[test]
+fn labels_move_along_their_lines() {
+    let mut s = Session::new(Project::default());
+    s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
+    let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
+    s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line.clone(), "attributes": {"name": "Ridge"}})).unwrap();
+    let moved = |s: &Session| s.map().layer_by_name("Trails").unwrap().labels.default.moved.clone();
+    let slide = |s: &mut Session, mut p: Value| {
+        p["layer"] = json!("Trails");
+        p["row"] = json!(0);
+        s.run("labels.move", &p)
+    };
+    let err = slide(&mut s, json!({"along": 0.5})).unwrap_err();
+    assert!(err.contains("curved"), "{err}");
+    s.run("labels.placement", &json!({"layer": "Trails", "position": "curved", "lineOffset": 2})).unwrap();
+    for bad in [json!({"along": 1.5}), json!({"along": "x"}), json!({"to": [1, 1], "side": "up"}), json!({"side": "left"}), json!({})] {
+        assert!(slide(&mut s, bad.clone()).is_err(), "{bad}");
+    }
+    assert!(moved(&s).is_empty());
+    let r = slide(&mut s, json!({"along": 0.25})).unwrap();
+    assert_eq!(r["line"], json!({"along": 0.25, "side": "left"}), "{r}");
+    assert!((r["at"][0].as_f64().unwrap() - 2.5).abs() < 1e-9);
+    // Nearest a place; then along again, on the side it was.
+    let r = slide(&mut s, json!({"to": [7, 3], "side": "right"})).unwrap();
+    assert!((r["line"]["along"].as_f64().unwrap() - 0.7).abs() < 1e-9 && r["line"]["side"] == "right", "{r}");
+    assert_eq!(slide(&mut s, json!({"along": 0.5})).unwrap()["line"]["side"], "right");
+    // Saved with what it needs, and read back.
+    let (text, _) = s.project.saved_text(None).unwrap();
+    assert!(text.contains("label-along-line"));
+    assert_eq!(moved(&new_session(Project::from_json(&text).unwrap())), moved(&s));
+    // A step each to undo; a free move leaves the line, and needs nothing new; back where its class puts it.
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!((moved(&s)[0].line.unwrap().along - 0.7).abs() < 1e-9);
+    slide(&mut s, json!({"to": [1, 1]})).unwrap();
+    assert!(moved(&s)[0].line.is_none());
+    assert!(!s.project.saved_text(None).unwrap().0.contains("label-along-line"));
+    slide(&mut s, json!({"to": null})).unwrap();
+    assert!(moved(&s).is_empty());
+    // Straight along the line too; placed level its place is kept, and Reset Moved clears it with
+    // one moved freely, in one step to undo.
+    s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Creek"}})).unwrap();
+    s.run("labels.placement", &json!({"layer": "Trails", "position": "parallel"})).unwrap();
+    slide(&mut s, json!({"along": 0.25})).unwrap();
+    s.run("labels.move", &json!({"layer": "Trails", "row": 1, "to": [1, 1]})).unwrap();
+    let both = moved(&s);
+    assert!(both.len() == 2 && both[0].line.is_some() && both[1].line.is_none());
+    for position in ["auto", "curved"] {
+        s.run("labels.placement", &json!({"layer": "Trails", "position": position})).unwrap();
+        assert_eq!(moved(&s), both, "{position}");
+    }
+    s.run("labels.resetMoved", &json!({"layer": "Trails"})).unwrap();
+    assert!(moved(&s).is_empty());
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(moved(&s), both);
 }

@@ -317,6 +317,12 @@ impl Line {
         if flipped { Some((&self.rev, total - d)) } else { Some((&self.fwd, d)) }
     }
 
+    /// Whether text `len` points long centred there reads back along the line, to stand upright
+    /// ([`Line::upright`]); `None` where it doesn't fit.
+    pub(super) fn flipped(&self, len: f32, overrun: f32, at: Option<f32>) -> Option<bool> {
+        self.upright(len, overrun, at).map(|(path, _)| std::ptr::eq(path, &self.rev))
+    }
+
     /// Squared screen distance and distance along the path of its nearest point.
     pub(super) fn nearest(&self, point: (f32, f32), overrun: f32) -> Option<(f32, f32)> {
         let mut best = None;

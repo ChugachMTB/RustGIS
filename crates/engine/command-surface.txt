@@ -223,9 +223,9 @@ labels.enable layer? on?
 labels.field layer? class? field
 labels.fonts search?
 labels.lock on?
-labels.move layer? class? feature? row? to
+labels.move layer? class? feature? row? to? side? along?
 labels.pause on?
-labels.placement layer? class? position? to? side? offset? repeat? lineOffset? overrun? otherPositions? stack? minSize? fit? abbreviations? showAll? weight? priorityField? priorityReversed? obstacleWeight? clearance? removeDuplicates? callout? repel? lineStyle? guide?
+labels.placement layer? class? position? to? side? offset? repeat? lineOffset? overrun? slide? otherPositions? stack? minSize? fit? abbreviations? showAll? weight? priorityField? priorityReversed? obstacleWeight? clearance? removeDuplicates? callout? repel? lineStyle? guide?
 labels.report layer? layout? frame? width? height? limit? placed?
 labels.resetMoved layer? class? all?
 labels.scaleRange layer? class? min? max? clear?

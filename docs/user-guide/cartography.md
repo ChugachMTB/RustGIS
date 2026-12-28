@@ -1090,6 +1090,23 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   anything else pans the map; Esc leaves the tool
   (`labels.move={"layer": "Cities", "feature": 12, "to": [2.5, 49.1]}`; `"to": null` puts it back;
   `labels.resetMoved={"layer": "Cities", "all": true}`).
+  A line's label whose position is **Curved** or **Parallel** slides along its line while **Slide
+  along the line when moved** (Labeling pane › Position › Along lines) is on, as it is at first; off,
+  a drag moves the label anywhere and sets it level, as holding **Alt** does while the box is on
+  (it may be pressed or let go during the drag). With the box on, a label off its line goes back onto
+  it when dragged. The box is the label class's, saved with the project, and moves no label by itself (`labels.placement={"layer": "Trails", "slide": false}`).
+  A sliding label stays beside the line at its distance, bending or turning with it, and changes
+  sides once the pointer is a little past the line. It goes where you put it even where the map
+  wouldn't: a curved one on a smoother curve where the line bends sharply, or straight where even
+  that can't follow it. As it is dragged, a dot on the line beside each end is filled where that end
+  is about as far from the line as it should be. The arrow keys then move the last one slid by small
+  steps while it is in view; click the map or leave the tool for them to pan again. It keeps its
+  place on the line as the map zooms, as other parts of the line are edited, and when the position
+  changes between Curved and Parallel; under any other position it goes where its class puts it, and
+  back to its place on the line when that is Curved or Parallel again, unless it was dragged
+  meanwhile
+  (`labels.move={"layer": "Trails", "feature": 12, "along": 0.35, "side": "left"}`: a share of the
+  line from its start, and the side as the line runs).
   The command names the feature by its id (`_id` in the assistant's `read_features`) or by its
   row (`"row": 230`, the `_row` it gives), not both, and answers with the id and the label's text
   (`{"feature": 231, "label": "Bogota"}`), so a wrong feature shows at once; a feature the

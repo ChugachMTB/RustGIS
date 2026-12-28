@@ -1,0 +1,207 @@
+//! A line's label (Curved or Parallel) moved along it by hand (the Move Label tool): beside the line at the place
+//! chosen, on the side chosen, drawn whatever the line does there.
+use crate::{LabelGlyph, PlacedLabel, line_labels, text};
+use rustgis_map::line_place::{LinePlace, LineSide, OnLine, nearest_on_line};
+use unicode_segmentation::UnicodeSegmentation;
+
+/// How far past the line (points) the pointer goes before the name changes sides.
+const DEAD_ZONE: f64 = 6.0;
+/// Where the line bends too much for its label's usual course, it is smoothed over this many times
+/// the text's size instead; past the last, the name is straight.
+const SMOOTHER: [f32; 4] = [1.0, 1.5, 2.0, 3.0];
+/// The most an end's distance from the line may differ from the label's own (ems) to sit well.
+const EVEN_END: f64 = 0.15;
+
+/// A name slid along its line.
+#[derive(Clone, Debug)]
+pub struct SlidLabel {
+    /// As the map draws it there.
+    pub label: PlacedLabel,
+    pub line: LinePlace,
+    /// The place on the line it is beside, in the units its line was given in.
+    pub point: (f64, f64),
+    /// Beside its first and its last letter: the place on the line, and whether that end is about
+    /// as far from the line as it should be.
+    pub ends: Vec<((f64, f64), bool)>,
+}
+
+/// A name beside its line: its centre, its angle when straight, and its characters when curved.
+pub(crate) type Beside = ((f32, f32), Option<f32>, Vec<LabelGlyph>);
+
+/// `name` beside its line at the place `on` it, `offset` points from it. `curved`, as unmoved labels
+/// curve ([`line_labels::Line::curved`]) where they can, else on a smoother course, else straight,
+/// as Parallel labels are; a name longer than its line at the line's middle. `size` and `spacing`
+/// (letter spacing) are a [`PlacedLabel`]'s.
+pub(crate) fn beside(
+    parts: &[Vec<(f64, f64)>],
+    on: &OnLine,
+    side: LineSide,
+    name: &str,
+    (size, spacing, face): (f32, f32, text::Face),
+    (offset, curved): (f32, bool),
+) -> Option<Beside> {
+    // (One too long to curve goes straight, as unmoved.)
+    let chars: Vec<&str> = name.graphemes(true).take(line_labels::MAX_CURVED_CHARS + 1).collect();
+    let curved = curved && chars.len() <= line_labels::MAX_CURVED_CHARS;
+    let advances: Vec<f32> = chars.iter().map(|c| text::measure_in(c, size, face)).collect();
+    let gap = spacing * 1.33;
+    let len = if curved { line_labels::curved_len(&advances, gap) } else { text::spaced_block_width(name, size, face, spacing) };
+    let mut pts: Vec<(f32, f32)> = parts.get(on.part)?.iter().map(|p| (p.0 as f32, p.1 as f32)).collect();
+    let (mut line, mut at) = (line_labels::Line::new(&pts)?, on.at as f32);
+    let once = line.length();
+    if pts.first() == pts.last() && len < once {
+        // A loop has no ends: twice round, a name can cross the place it is drawn from.
+        pts.extend_from_within(1..);
+        line = line_labels::Line::new(&pts)?;
+        at += if at < once / 2.0 { once } else { 0.0 };
+    }
+    let total = line.length();
+    let at = if len < total { at.clamp(len / 2.0, total - len / 2.0) } else { total / 2.0 };
+    let off = line_labels::off_line(offset.abs(), text::block_height(name, size));
+    // Read back along the line, its left is below the text.
+    let off = if (side == LineSide::Left) == line.flipped(len, len, Some(at))? { -off } else { off };
+    let curve = |k: &f32| line_labels::curved_off(line.curved(&advances, gap, size * k, len, Some(at))?, off);
+    if let Some((centre, turns)) = SMOOTHER.iter().filter(|_| curved).find_map(curve) {
+        let glyph = |(c, (dx, dy, angle)): (&str, _)| LabelGlyph { text: c.into(), dx, dy, angle };
+        return Some((centre, None, chars.into_iter().zip(turns).map(glyph).collect()));
+    }
+    let (x, y, angle) = line_labels::parallel_off(line.parallel(len, len, Some(at))?, off);
+    Some(((x, y), Some(angle), Vec::new()))
+}
+
+/// `label` slid along its line to the place nearest `to`, `offset` points off it. `parts` are the
+/// line's, on the screen as `label` and `to` are; `curved`, bending along it. It keeps to the leg
+/// and the side it `was` on (none: the side `label` is on now) until `to` is a little past the line.
+pub fn slide_label(
+    label: &PlacedLabel,
+    parts: &[Vec<(f64, f64)>],
+    (offset, curved): (f32, bool),
+    was: Option<LinePlace>,
+    to: (f64, f64),
+) -> Option<SlidLabel> {
+    let nearest = |x: f32, y: f32| nearest_on_line(parts, (f64::from(x), f64::from(y)), None, 0.0);
+    // (Only legs drawn over one another: any more, and it would lag behind the pointer.)
+    let on = nearest_on_line(parts, to, was.map(|w| w.along), 0.001)?;
+    let left = match was {
+        Some(was) => was.side == LineSide::Left,
+        None => nearest(label.x, label.y)?.left >= 0.0,
+    };
+    let side = if on.left > if left { -DEAD_ZONE } else { DEAD_ZONE } { LineSide::Left } else { LineSide::Right };
+    let face = text::label_face(label);
+    let ((x, y), angle, glyphs) = beside(parts, &on, side, &label.text, (label.size, label.spacing, face), (offset, curved))?;
+    let off = f64::from(line_labels::off_line(offset.abs(), text::block_height(&label.text, label.size)));
+    // Its first and last letters' middles about its centre.
+    let half = (text::spaced_block_width(&label.text, label.size, face, label.spacing) - label.size) / 2.0;
+    let straight = angle.map(|a| (half * a.cos(), half * a.sin()));
+    let letters = [glyphs.first(), glyphs.last()].map(|g| g.map(|g| (g.dx, g.dy)));
+    let letters = straight.map_or(letters, |(dx, dy)| [Some((-dx, -dy)), Some((dx, dy))]);
+    let end = |d: Option<(f32, f32)>| {
+        let (x, y) = d.map(|d| (x + d.0, y + d.1))?;
+        let p = nearest(x, y)?.point;
+        let away = (p.0 - f64::from(x)).hypot(p.1 - f64::from(y));
+        Some((p, (away - off).abs() <= EVEN_END * 1.33 * f64::from(label.size)))
+    };
+    let ends = letters.into_iter().filter_map(end).collect();
+    let mut label = PlacedLabel { x, y, angle, glyphs, ..label.clone() };
+    (label.collide.callout, label.collide.underline, label.collide.callout_anchor) = (None, None, None);
+    Some(SlidLabel { label, line: LinePlace { along: on.share, side }, point: on.point, ends })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OFF: f32 = 3.0;
+
+    fn label(text: &str, x: f32, y: f32) -> PlacedLabel {
+        PlacedLabel { x, y, ..crate::tests::label(text, x, None, 0.0) }
+    }
+
+    fn slide(line: &[(f64, f64)], text: &str, side: LineSide, to: (f64, f64)) -> SlidLabel {
+        slide_label(&label(text, 0.0, 0.0), &[line.to_vec()], (OFF, true), Some(LinePlace { along: 0.0, side }), to).unwrap()
+    }
+
+    /// It follows the pointer along its line and no further off it than its distance, changes
+    /// sides past the dead zone and not before, and says how its ends sit.
+    #[test]
+    fn a_slid_name_follows_the_pointer_and_flips_past_the_line() {
+        let line = [(0.0, 100.0), (400.0, 100.0), (400.0, 400.0)];
+        let first = slide_label(&label("Newton", 200.0, 90.0), &[line.to_vec()], (OFF, true), None, (100.0, 40.0)).unwrap();
+        assert_eq!((first.point, first.line.side), ((100.0, 100.0), LineSide::Left));
+        assert!((first.label.x - 100.0).abs() < 1.0 && first.label.y > 75.0 && first.label.y < 97.0, "{first:?}");
+        assert!(first.ends.len() == 2 && first.ends.iter().all(|(p, even)| *even && p.1 == 100.0), "{:?}", first.ends);
+        for (side, y, now) in [
+            (LineSide::Left, 105.0, LineSide::Left),
+            (LineSide::Left, 107.0, LineSide::Right),
+            (LineSide::Right, 95.0, LineSide::Right),
+            (LineSide::Right, 93.0, LineSide::Left),
+        ] {
+            let s = slide(&line, "Newton", side, (100.0, y));
+            assert_eq!(s.line.side, now, "{side:?} {y}");
+            assert_eq!(s.label.y < 100.0, now == LineSide::Left);
+        }
+        // Drawn from right to left, above it is its right.
+        let back = [(400.0, 100.0), (0.0, 100.0)];
+        assert!(slide(&back, "Newton", LineSide::Right, (100.0, 100.0)).label.y < 100.0);
+        // Past the line's end it stays beside it, its ends no longer even round a corner.
+        let end = slide(&line, "Newton", LineSide::Left, (420.0, 900.0));
+        assert!(end.label.y < 400.0 && end.point == (400.0, 400.0), "{:?}", end.label);
+        assert!(slide(&line, "Newton", LineSide::Right, (400.0, 100.0)).ends.iter().any(|(_, even)| !even));
+    }
+
+    /// Wherever it is put it is drawn: upright, its letters apart, whatever the line does there;
+    /// a name longer than its line at the line's middle.
+    #[test]
+    fn a_slid_name_is_never_refused() {
+        let corner = [(0.0, 0.0), (200.0, 0.0), (200.0, 200.0)];
+        let hairpin = [(0.0, 0.0), (200.0, 0.0), (200.0, 8.0), (0.0, 8.0)];
+        let spike = [(0.0, 0.0), (200.0, 0.0), (120.0, 40.0)];
+        let short = [(0.0, 0.0), (20.0, 4.0)];
+        let zigzag: Vec<_> = (0..40).map(|k| (f64::from(k) * 6.0, f64::from(k % 2) * 14.0)).collect();
+        for line in [&corner[..], &hairpin, &spike, &short, &zigzag] {
+            for k in 0..=40 {
+                for side in [LineSide::Left, LineSide::Right] {
+                    let on = rustgis_map::line_place::share_on_line(&[line.to_vec()], f64::from(k) / 40.0).unwrap();
+                    let s = slide(line, "Newton", side, on.point);
+                    assert_eq!(s.line.side, side);
+                    assert!(s.label.glyphs.len() == 6 || s.label.angle.is_some(), "{:?}", s.label);
+                    let upright = std::f32::consts::FRAC_PI_2 + line_labels::MAX_TURN;
+                    assert!(s.label.glyphs.iter().all(|g| g.angle.abs() <= upright), "{line:?} {k}: {:?}", s.label);
+                    let apart = |w: &[LabelGlyph]| (w[1].dx - w[0].dx).hypot(w[1].dy - w[0].dy);
+                    assert!(s.label.glyphs.windows(2).all(|w| apart(w) > 2.0), "{line:?} {k} {side:?}: {:?}", s.label);
+                }
+            }
+        }
+        let s = slide(&short, "Newton", LineSide::Left, (0.0, 0.0));
+        assert!((s.label.x - 10.0).abs() < 4.0, "{:?}", s.label);
+    }
+
+    /// Not curved it stays straight, turned to the line there and as far from it, on either side.
+    #[test]
+    fn a_straight_name_slides_too() {
+        let line = [(0.0, 0.0), (200.0, 0.0), (200.0, 200.0)];
+        let at = |side, to| {
+            slide_label(&label("Newton", 0.0, 0.0), &[line.to_vec()], (OFF, false), Some(LinePlace { along: 0.0, side }), to).unwrap()
+        };
+        let (above, right) = (at(LineSide::Left, (100.0, 0.0)), at(LineSide::Left, (200.0, 100.0)));
+        assert!(above.label.angle == Some(0.0) && above.label.glyphs.is_empty() && above.label.y < -OFF, "{:?}", above.label);
+        assert!((right.label.angle.unwrap().abs() - std::f32::consts::FRAC_PI_2).abs() < 1e-3 && right.label.x > 200.0 + OFF);
+        assert!(at(LineSide::Right, (100.0, 0.0)).label.y > OFF);
+        assert!(above.ends.iter().chain(&right.ends).all(|(_, even)| *even), "{:?} {:?}", above.ends, right.ends);
+    }
+
+    /// A loop has no ends: a name slides across the place it was drawn from as anywhere else.
+    #[test]
+    fn a_slid_name_crosses_a_loops_start() {
+        let ring = |from: i32| -> Vec<(f64, f64)> {
+            let mut ring: Vec<_> = (from..from + 72).map(|k| (f64::from(k) / 72.0 * std::f64::consts::TAU).sin_cos()).collect();
+            ring.push(ring[0]);
+            ring.into_iter().map(|(s, c)| (90.0 * s, -90.0 * c)).collect()
+        };
+        let (here, elsewhere) = (ring(0), ring(36));
+        for to in [(-1.0, -95.0), (0.0, -95.0), (1.0, -95.0)] {
+            let [a, b] = [&here, &elsewhere].map(|line| slide(line, "Winter Loop", LineSide::Left, to).label);
+            assert!((a.x - b.x).hypot(a.y - b.y) < 0.3, "{to:?}: {} {} {} {}", a.x, a.y, b.x, b.y);
+        }
+    }
+}

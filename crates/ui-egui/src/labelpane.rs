@@ -993,6 +993,14 @@ fn position(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
             pick(app, ui, LabelPlacement::Curved);
         });
         if cur.along_line() {
+            ui.add_space(4.0);
+            let mut on = !c.it.move_freely;
+            let help = tl!(
+                "A label dragged with Move Label slides along its line, one moved off it too. Hold Alt to move it anywhere, or turn this off. Labels stay where they are until dragged."
+            );
+            if ui.checkbox(&mut on, tl!("Slide along the line when moved")).on_hover_text(help).changed() {
+                run(app, "labels.placement", c.params(json!({"slide": on})));
+            }
             repeat(app, ui, l, c);
             line_offset(app, ui, l, c);
             overrun_row(app, ui, l, c);
@@ -3007,6 +3015,36 @@ mod tests {
         h.step();
         h.run();
         assert_eq!(repel_of(&h, "Cities"), None, "unticked: off");
+    }
+
+    /// Sliding when dragged is offered for labels along lines only, on at first; its box moves no label.
+    #[test]
+    fn sliding_when_moved_is_set_in_position() {
+        use egui::accesskit::Role;
+        const BOX: &str = "Slide along the line when moved";
+        let mut h = harness(with_cities());
+        h.run();
+        let rivers = layer_id(h.state(), "Rivers");
+        let run = |h: &mut egui_kittest::Harness<'_, RustGisApp>, id: &str, p: serde_json::Value| {
+            h.state_mut().session.run(id, &p).unwrap();
+            h.run();
+        };
+        run(&mut h, "layer.select", json!({"layer": rivers}));
+        run(&mut h, "labels.placement", json!({"layer": rivers, "position": "above"}));
+        open_tab(&mut h, "Position");
+        assert!(h.query_by_role_and_label(Role::CheckBox, BOX).is_none());
+        run(&mut h, "labels.move", json!({"layer": rivers, "row": 0, "to": [10, 20]}));
+        let class = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer(rivers).unwrap().labels.default.clone();
+        let moved = class(&h).moved;
+        assert_eq!(moved.len(), 1);
+        for position in ["parallel", "curved"] {
+            run(&mut h, "labels.placement", json!({"layer": rivers, "position": position}));
+            for free in [true, false] {
+                h.get_by_role_and_label(Role::CheckBox, BOX).click();
+                h.run();
+                assert_eq!((class(&h).move_freely, &class(&h).moved), (free, &moved), "{position}");
+            }
+        }
     }
 
     /// A line layer's labels can try other places along the line (#1187): the box is there for a

@@ -252,6 +252,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (labels().any(|c| c.min_size.is_some()), "label-shrink"),
         // And overruns (#4442).
         (labels().any(|c| c.overrun.is_some()), "label-overrun"),
+        // And labels moved along their lines, or whose class moves them freely.
+        (labels().any(slides_labels), "label-along-line"),
         // And repel (#4528).
         (labels().any(|c| c.repel.is_some()), "label-repel"),
         // And its `breaks`, whatever it is: a reader with repel alone would save the class without it,
@@ -982,6 +984,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-stack", command_stacks_labels),
     ("label-shrink", command_shrinks_labels),
     ("label-overrun", command_overruns_labels),
+    ("label-along-line", command_moves_labels_along),
     ("label-repel", command_repels_labels),
     ("label-repel-breaks", command_repels_labels),
     ("label-priority", command_ranks_labels),
@@ -4287,6 +4290,22 @@ fn draws_callouts_anew(class: &rustgis_map::LabelClass) -> bool {
     !class.line_style.is_simple() || class.callout_dot
 }
 
+/// A saved `labels.move` along a line: an older reader needs its `to`, or moves the label onto it.
+/// And a saved `labels.placement` whose class moves its labels freely: it runs that without the key.
+fn command_moves_labels_along(id: &str, params: &Value) -> bool {
+    match id {
+        "labels.move" => ["along", "side"].iter().any(|k| params.get(k).is_some_and(|v| !v.is_null())),
+        "labels.placement" => params.get("slide").and_then(Value::as_bool) == Some(false),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_moves_labels_along)),
+        _ => false,
+    }
+}
+
+/// Whether a label class keeps labels moved along their lines, or moves them freely when dragged.
+fn slides_labels(class: &rustgis_map::LabelClass) -> bool {
+    class.move_freely || class.moved.iter().any(|m| m.line.is_some())
+}
+
 /// Whether a label class ranks its own labels (#4826): an older reader would drop the setting, and
 /// place and save them in the rows' order.
 fn ranks_labels(class: &rustgis_map::LabelClass) -> bool {
@@ -4522,6 +4541,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (stacks_labels(layer), "label-stack"),
         (shrinks_labels(layer), "label-shrink"),
         (overruns_labels(layer), "label-overrun"),
+        (layer.labels.in_order().any(slides_labels), "label-along-line"),
         (repels_labels(layer), "label-repel"),
         (repels_labels(layer), "label-repel-breaks"),
         (callouts_from_fields(layer), "label-callout-from"),
@@ -4583,6 +4603,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut obstructing = false;
     let mut shrunk = false;
     let mut overrunning = false;
+    let mut along = false;
     let mut repelling = false;
     let mut callouts_from = false;
     let mut ranked = false;
@@ -4642,6 +4663,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         stacked |= map.layers.iter().any(stacks_labels);
         shrunk |= map.layers.iter().any(shrinks_labels);
         overrunning |= map.layers.iter().any(overruns_labels);
+        along |= map.layers.iter().any(|l| l.labels.in_order().any(slides_labels));
         repelling |= map.layers.iter().any(repels_labels);
         callouts_from |= map.layers.iter().any(callouts_from_fields);
         ranked |= map.layers.iter().any(|l| l.labels.in_order().any(ranks_labels));
@@ -4802,6 +4824,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (stacked, "label-stack"),
         (shrunk, "label-shrink"),
         (overrunning, "label-overrun"),
+        (along, "label-along-line"),
         (repelling, "label-repel"),
         (repelling, "label-repel-breaks"),
         (callouts_from, "label-callout-from"),
@@ -6906,6 +6929,8 @@ mod tests {
             (&["label-stack"], "labels.placement", json!({"stack": true})),
             (&["label-shrink"], "labels.placement", json!({"minSize": 6})),
             (&["label-overrun"], "labels.placement", json!({"overrun": 0})),
+            (&["label-along-line"], "labels.move", json!({"feature": 1, "along": 0.5})),
+            (&["label-along-line"], "labels.placement", json!({"slide": false})),
             (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": true})),
             (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"direction": "y"}})),
             (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"breaks": 2}})),

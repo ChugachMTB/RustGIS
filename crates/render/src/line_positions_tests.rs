@@ -923,3 +923,47 @@ fn a_lock_keeps_a_label_on_the_other_side() {
         assert!(map.label_lock.as_ref().unwrap().contains(&key));
     }
 }
+
+/// Moved along its line, a label is drawn there whatever is in the way, the same at a printed page's
+/// resolution; its line edited, at the nearest place on what is there. Straight along the line, at
+/// the same place; placed level, as if never moved, until it is along the line again.
+#[test]
+fn a_label_moved_along_its_line_is_drawn_there() {
+    use rustgis_map::line_place::{LinePlace, LineSide};
+    let (mut map, id, view) = off_line_map(LabelPlacement::Curved, 5.0);
+    let row = map.layer(id).unwrap().dataset.features.row(0).unwrap().id();
+    let place = |map: &mut Map, p| map.layer_mut(id).unwrap().labels.default.placement = p;
+    place(&mut map, LabelPlacement::Above);
+    let level = labels_at(&mut map, &view, "road");
+    place(&mut map, LabelPlacement::Curved);
+    let c = &mut map.layer_mut(id).unwrap().labels.default;
+    assert!(c.move_label_along(row, Some([0.05, 0.0]), Some(LinePlace { along: 0.5, side: LineSide::Right })));
+    let drawn = |map: &mut Map, view: &View| render(map, view).unwrap().labels.into_iter().find(|l| l.text == "road").unwrap();
+    let road = drawn(&mut map, &view);
+    // 0.05 degrees east at 750 m a point, below the road, which runs east.
+    assert!((road.x - 200.0 - 5566.0 / 750.0).abs() < 1.0 && road.y > 153.0, "{} {}", road.x, road.y);
+    assert!(road.glyphs.len() == 4 && road.collide.pinned && road.collide.callout.is_none());
+    let page = drawn(&mut map, &View { pixels_per_point: 3.0, ..view });
+    assert!(near((page.x, page.y), (road.x, road.y)), "{} {}", page.x, page.y);
+    assert!(page.glyphs.iter().zip(&road.glyphs).all(|(a, b)| near((a.dx, a.dy), (b.dx, b.dy))));
+    // Zoomed in, the same place on the ground.
+    let closer = View { camera: Camera { res: view.camera.res / 2.0, ..view.camera }, ..view };
+    assert!((drawn(&mut map, &closer).x - 200.0 - 5566.0 / 375.0).abs() < 1.0);
+    place(&mut map, LabelPlacement::Parallel);
+    let straight = drawn(&mut map, &view);
+    assert!(near((straight.x, straight.y), (road.x, road.y)) && straight.angle.is_some() && straight.glyphs.is_empty(), "{straight:?}");
+    place(&mut map, LabelPlacement::Above);
+    assert_eq!(labels_at(&mut map, &view, "road"), level);
+    place(&mut map, LabelPlacement::Curved);
+    add_blocker(&mut map, 0.0, "BLOCKER", 10.0);
+    assert!(near(labels_at(&mut map, &view, "road")[0], (road.x, road.y)));
+    // Its line edited; and then shorter than the name.
+    for (line, x, y) in [([(-1.0, 0.05), (1.0, 0.05)], 207.4, 142.6), ([(0.04, 0.0), (0.06, 0.0)], 207.4, 150.0)] {
+        let line = line.map(|(x, y)| Coord::new(x, y)).to_vec();
+        let layer = map.layer_mut(id).unwrap();
+        layer.dataset.features.edit_rows(|rows| rows[0].geometry = Some(Geometry::Line(vec![line])));
+        layer.touch_geometry();
+        let there = labels_at(&mut map, &view, "road")[0];
+        assert!((there.0 - x).abs() < 1.0 && there.1 > y + 3.0 && there.1 < y + 20.0, "{there:?}");
+    }
+}
