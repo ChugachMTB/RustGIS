@@ -183,7 +183,12 @@ mod tests {
         assert!((leg(Some((-1.0, 0.0))).share - 1050.0 / 1100.0).abs() < 1e-9);
         assert_eq!(leg(None), nearest_on_line(&there_and_back, (50.0, 0.0), Some(0.9), 0.5).unwrap());
         // (One leg there, or two that run one way: not asked for.)
-        assert!(leg_there(&there_and_back, (-50.0, 0.0), 0.9, 0.5, || unreachable!()).is_some());
+        let asked = std::cell::Cell::new(false);
+        let way = || {
+            asked.set(true);
+            None
+        };
+        assert!(leg_there(&there_and_back, (-50.0, 0.0), 0.9, 0.5, way).is_some() && !asked.get());
     }
 
     /// Two legs beside one another: the share says which. A start moved elsewhere leaves the place.

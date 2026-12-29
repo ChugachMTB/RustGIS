@@ -85,7 +85,7 @@ pub fn way_on_screen(parts: &[Vec<Coord>], m: &MovedLabel, screen: impl Fn(Coord
     let step = |d: f64| screen(merc_to_lonlat(Coord::new(on.point.0 + d * on.way.0, on.point.1 + d * on.way.1)));
     let (a, b) = (step(-1.0)?, step(1.0)?);
     let l = (b.0 - a.0).hypot(b.1 - a.1);
-    (l.is_finite() && l > 0.0).then(|| ((b.0 - a.0) / l, (b.1 - a.1) / l))
+    (l.is_finite() && l > 0.0).then_some(((b.0 - a.0) / l, (b.1 - a.1) / l))
 }
 
 /// The share of the whole line on the ground at `at`, a place found on it as a view draws it: on the leg
@@ -93,7 +93,7 @@ pub fn way_on_screen(parts: &[Vec<Coord>], m: &MovedLabel, screen: impl Fn(Coord
 pub fn share_on_ground(parts: &[Vec<Coord>], at: Coord, ahead: Coord, along: f64) -> Option<f64> {
     let (a, b) = (lonlat_to_merc_unclamped(at), lonlat_to_merc_unclamped(ahead));
     let l = (b.x - a.x).hypot(b.y - a.y);
-    let way = (l.is_finite() && l > 0.0).then(|| ((b.x - a.x) / l, (b.y - a.y) / l));
+    let way = (l.is_finite() && l > 0.0).then_some(((b.x - a.x) / l, (b.y - a.y) / l));
     leg_there(&on_ground(parts), (a.x, a.y), along, 1.0, || way).map(|on| on.share)
 }
 

@@ -11259,6 +11259,22 @@ mod tests {
         }
     }
 
+    /// Dropped near where a line turns back, its start out of sight round the globe, a label stays on the leg it was
+    /// on, though its share of the part in view is nearer the other leg's of the whole line.
+    #[test]
+    fn a_label_dropped_by_a_turn_keeps_its_leg_on_the_globe() {
+        let mut h = trail_harness(&[[-179.0, 0.0], [-90.0, 0.0], [40.0, 0.0], [0.0, 0.0]]);
+        h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+        h.state_mut().run("map.zoomToExtent", json!({"extent": [-60, -50, 60, 50]})).unwrap();
+        let along = 224.0 / 259.0;
+        h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
+        ridge(&mut h);
+        drag_ridge(&mut h, vec2(-12.0, 0.0), egui::Modifiers::NONE);
+        let kept = ridge_moved(&h).unwrap();
+        let line = kept.line.unwrap();
+        assert!(kept.at[0] < 35.0 && line.side == LineSide::Left && line.along > along && line.along < along + 0.04, "{kept:?}");
+    }
+
     /// Dropped in a tilted view, a label is drawn where the drag showed it.
     #[test]
     fn a_label_dropped_in_a_tilted_view_is_where_it_was_shown() {
