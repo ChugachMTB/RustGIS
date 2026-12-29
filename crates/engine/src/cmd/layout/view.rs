@@ -21,6 +21,12 @@ pub struct PageMaps {
 }
 
 impl PageMaps {
+    /// The maps of `copy`, a copy of the session made when it was at `made`
+    /// ([`Session::opened`] and [`Session::revision`]), whose shared rows `retained` counts.
+    pub(crate) fn of_copy(mut copy: Session, made: (u64, u64), retained: ReadRows) -> PageMaps {
+        PageMaps { maps: std::mem::take(&mut copy.project.maps), made, _retained: retained }
+    }
+
     /// The copy's maps, for the page to draw on. What the reads on them note goes back with
     /// [`Session::land_noted`].
     pub fn maps_mut(&mut self) -> &mut [Map] {
@@ -127,7 +133,7 @@ pub struct ViewPage {
     /// The pictures drawn as a grey box, when asked for.
     pub pictures: Option<Vec<rustgis_data::loss::Note>>,
     /// The profiles it doesn't draw, or draws from fewer samples than cells or with gaps.
-    pub profiles: Vec<String>,
+    pub profiles: Vec<rustgis_data::loss::Note>,
 }
 
 /// A page that couldn't be drawn: why, and its texts, which are looked at all the same.

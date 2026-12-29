@@ -2088,6 +2088,10 @@ fn search_action(id: &str) -> Option<SearchAction> {
         "layout.save" => Command("ui.saveLayout"),
         "layout.export" => Command("ui.exportLayout"),
         "layout.rename" => Dialog("renameLayout"),
+        // Made and then shown in its pane, as their buttons do.
+        "report.new" => Command("ui.newReport"),
+        "presentation.new" => Command("ui.newPresentation"),
+        "notebook.new" => Command("ui.newNotebook"),
         "report.open" => OpenItem("report"),
         "report.export" => Command("ui.exportReport"),
         "report.save" => SaveItem("report"),
@@ -2552,6 +2556,9 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
                 .fold(0.0, f32::max);
             // Enter runs the picked row: the first that is available now until an arrow moves it.
             let mut position = 0;
+            if shown.is_empty() {
+                ui.label(egui::RichText::new(tl!("No command matches")).weak());
+            }
             for ((id, label, loc), why) in shown {
                 let on = why.is_none();
                 let picked = on && position == row;
@@ -3292,6 +3299,21 @@ mod tests {
         }
     }
 
+    /// #6159: a query nothing matches says so instead of leaving the box blank.
+    #[test]
+    fn command_search_says_when_nothing_matches() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(800.0, 600.0))
+            .build_ui_state(|ui, app: &mut RustGisApp| command_search(app, ui.ctx()), RustGisApp::with_sample());
+        for (query, says) in [("chatbot", true), ("zoom in", false), ("", false)] {
+            h.state_mut().ui.command_search = Some(query.into());
+            h.run_steps(3);
+            assert_eq!(h.query_by_label("No command matches").is_some(), says, "{query:?}");
+        }
+    }
+
     #[test]
     fn step_row_stops_at_the_ends() {
         assert_eq!(step_row(0, 3, true, false), 1);
@@ -3392,6 +3414,29 @@ mod tests {
         h.run_steps(2);
         assert_eq!(h.state().ui.right, Some(RightPane::Script));
         assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("script_text"))));
+    }
+
+    /// New Report, New Presentation and New Notebook from Command Search open what they make in
+    /// its pane, as their buttons do (#6192).
+    #[test]
+    fn command_search_opens_the_pane_of_the_item_it_makes() {
+        use crate::RightPane;
+
+        for (typed, pane) in
+            [("report.new", RightPane::Report), ("presentation.new", RightPane::Presentation), ("notebook.new", RightPane::Notebook)]
+        {
+            let mut app = RustGisApp::with_sample();
+            app.ui.command_search = Some(typed.into());
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(vec2(800.0, 600.0))
+                .build_ui_state(|ui, app: &mut RustGisApp| command_search(app, ui.ctx()), app);
+            h.run();
+            h.key_press(Key::Enter);
+            h.run_steps(2);
+            let project = &h.state().session.project;
+            assert_eq!(project.reports.len() + project.presentations.len() + project.notebooks.len(), 1, "{typed}: made once");
+            assert_eq!(h.state().ui.right, Some(pane), "{typed}");
+        }
     }
 
     /// Command Search closed with a row picked and opened again on the next pass starts from the

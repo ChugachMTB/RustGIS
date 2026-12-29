@@ -31,6 +31,16 @@ const TESTED_AS_FILE_COMMANDS: &[&str] = &[
     "share.saveWebScene",
     "share.saveWebLinkChart",
     "share.upload",
+    "share.export3d",
+    "presentation.export",
+    "time.export",
+    "imagery.hostedImagery",
+    "imagery.mesh",
+    "map.save",
+    "layer.save",
+    "project.package",
+    "map.package",
+    "gp.package",
 ];
 
 /// The declared background exports these tests list.
@@ -881,6 +891,19 @@ fn a_browser_file_command_over_the_limit_is_stopped_as_it_is_made() {
     }
 }
 
+/// A time animation is offered to save where files are (a phone; the browser build has no encoder).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_time_animation_is_offered_as_a_download() {
+    let files = Files::new();
+    let mut s = items(&files, true);
+    s.run("time.set", &json!({"dates": ["2001-01-01", "2001-02-01"], "date": "2001-01-01"})).unwrap();
+    let pending = s.run("time.export", &json!({"path": "steps.zip", "width": 64, "height": 64})).unwrap();
+    let (name, bytes, answer) = deliver(&mut s, &pending, None);
+    assert!(name.ends_with("steps.zip") && bytes.starts_with(b"PK"), "{name}");
+    assert_eq!(answer.unwrap()["frames"], 2);
+}
+
 /// An item the interface downloads itself (the ribbon's save buttons) is held to the same room as
 /// the command that saves it, and takes none of the queue's places.
 #[test]
@@ -1192,9 +1215,19 @@ fn spots(files: &Files, browser: bool) -> Session {
 /// it is refused as it is made, nothing waits, and the history keeps the failed run.
 #[test]
 fn a_browser_tool_file_is_held_to_its_room_as_it_is_made() {
-    for (tool, input, file) in [("vectorToPmtiles", "Spots", "spots.pmtiles"), ("rasterToPmtiles", "Dem", "dem.pmtiles")] {
+    for (tool, input, file, webp) in [
+        ("vectorToPmtiles", "Spots", "spots.pmtiles", false),
+        ("rasterToPmtiles", "Dem", "dem.pmtiles", false),
+        ("rasterToPmtiles", "Dem", "webp.pmtiles", true),
+    ] {
         let files = Files::new();
-        let params = |output: &str| json!({"tool": tool, "params": {"input": input, "minZoom": 0, "maxZoom": 3, "output": output}});
+        let params = |output: &str| {
+            let mut p = json!({"input": input, "minZoom": 0, "maxZoom": 3, "output": output});
+            if webp {
+                p["format"] = json!("WebP");
+            }
+            json!({"tool": tool, "params": p})
+        };
         let mut desktop = spots(&files, false);
         let path = files.path().join(file);
         desktop.run("gp.run", &params(path.to_str().unwrap())).unwrap();
