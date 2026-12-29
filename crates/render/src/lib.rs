@@ -9675,6 +9675,12 @@ fn draw_frame_attempt(
                         // Moved along its line, beside its place on that.
                         let slid = moved.and(fid).and_then(|id| class.moved_label(id)?.line);
                         if let (Some(at), Some(kept), Geometry::Line(parts)) = (moved, slid, g) {
+                            // (Of a tilted view's bands, the one whose ground it is on, at its scale.)
+                            if let Labels::Tilted(to, _) = &labels_to
+                                && !on_bands_ground(to, ctx.view, at)
+                            {
+                                continue;
+                            }
                             let how = (class.line_offset * 1.33 * label_factor, class.placement == LabelPlacement::Curved);
                             let beside = label_beside(ctx, parts, at, kept, &text, (size, spacing, face), how);
                             let Some(((x, y), angle, glyphs)) = beside else { continue };
@@ -12418,6 +12424,16 @@ fn globe_runs(g: &Globe, part: &[Coord]) -> Vec<Vec<(f32, f32)>> {
 /// cut at the horizon, even where none of its own places are in sight.
 pub fn globe_line_on_screen(g: &Globe, part: &[Coord]) -> Vec<Vec<(f64, f64)>> {
     globe_line_runs(g, part).into_iter().map(|run| run.into_iter().map(|v| g.project(v)).collect()).collect()
+}
+
+/// Whether the place drawn at `at` in `band`, one of the bands of the tilted view `to`, is on that band's
+/// own ground, not another's.
+fn on_bands_ground(to: &View, band: &View, at: (f64, f64)) -> bool {
+    let place = band.camera.to_map(at.0, at.1, band.width, band.height);
+    let Some(scale) = to.camera.depth_scale(place, to.height) else { return false };
+    let bands = to.camera.tilt_bands(to.width, to.height);
+    let own = bands.iter().find(|b| 1.0 / scale <= b.depth.1).or(bands.last());
+    own.is_some_and(|own| own.camera == band.camera)
 }
 
 /// A label kept beside its line by hand ([`rustgis_map::line_place`]), its place on the line drawn at

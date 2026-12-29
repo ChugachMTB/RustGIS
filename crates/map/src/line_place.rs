@@ -80,6 +80,20 @@ pub fn nearest_on_line(parts: &[Vec<Point>], to: Point, along: Option<f64>, same
     near.into_iter().filter(|n| along.is_none() || n.0 <= least + same).min_by(|a, b| far(a).total_cmp(&far(b))).map(|n| n.1)
 }
 
+/// Whether the line `now` runs the other way than it `was`: its places lie nearer the old ones counted
+/// from its other end. (False where they say neither, as for a line out and back.)
+pub fn runs_back(was: &[Vec<Point>], now: &[Vec<Point>]) -> bool {
+    let apart = |back: bool| -> Option<f64> {
+        let places = (0..=8).map(|k| {
+            let share = f64::from(k) / 8.0;
+            let (a, b) = (share_on_line(was, share)?.point, share_on_line(now, if back { 1.0 - share } else { share })?.point);
+            Some((a.0 - b.0).hypot(a.1 - b.1))
+        });
+        places.sum()
+    };
+    apart(true).zip(apart(false)).is_some_and(|(back, same)| back < same)
+}
+
 /// The place a share `along` the line (0 its start, 1 its end).
 pub fn share_on_line(parts: &[Vec<Point>], along: f64) -> Option<OnLine> {
     let (segments, total) = segments(parts)?;
@@ -108,6 +122,21 @@ mod tests {
         assert!(share_on_line(&[], 0.5).is_none() && share_on_line(&parts, f64::NAN).is_none());
         assert!(nearest_on_line(&[vec![(1.0, 1.0); 3]], (0.0, 0.0), None, 0.0).is_none());
         assert!(nearest_on_line(&parts, (f64::NAN, 0.0), None, 0.0).is_none());
+    }
+
+    /// A line drawn the other way is told from one that isn't, edited or not, and a loop too.
+    #[test]
+    fn a_line_drawn_the_other_way_is_told() {
+        let line = vec![vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], vec![(50.0, 0.0), (50.0, 20.0)]];
+        let ring = vec![(0..=12).map(|k| (f64::from(k) / 12.0 * std::f64::consts::TAU).sin_cos()).collect::<Vec<_>>()];
+        let back = |l: &[Vec<Point>]| l.iter().rev().map(|p| p.iter().rev().copied().collect()).collect::<Vec<Vec<_>>>();
+        for l in [&line, &ring] {
+            assert!(runs_back(l, &back(l)) && !runs_back(l, l));
+        }
+        let mut edited = line.clone();
+        edited[0][0] = (-3.0, 4.0);
+        assert!(runs_back(&line, &back(&edited)) && !runs_back(&line, &edited));
+        assert!(!runs_back(&line, &[]) && !runs_back(&[], &line));
     }
 
     /// Two legs beside one another: the share says which. A start moved elsewhere leaves the place.

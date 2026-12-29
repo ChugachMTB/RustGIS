@@ -462,6 +462,7 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
         // `limit` (not `features.len()`) avoids treating skipped undecodable geometries as a cut.
         let partial = editable.matched > limit as u64;
         let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+        let was = l.dataset.clone();
         let mut fields = src.info().fields.clone();
         l.keep_field_settings(&mut fields);
         let old_fields = std::mem::replace(&mut l.dataset.fields, fields);
@@ -472,6 +473,7 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
         l.dataset.crs = table_crs(&src);
         l.dataset.zm_dropped = false;
         l.dataset.record_vertical(src.info().crs_block.clone());
+        super::labels::follow_reversed_lines(l, &was);
         l.selection.clear();
         l.touch_geometry();
         let baseline = rustgis_map::source::versions_of(l.dataset.features.rows(), &Default::default(), &read);

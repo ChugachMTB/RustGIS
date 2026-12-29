@@ -1093,6 +1093,7 @@ fn labels(l: &Layer, ds: &Dataset, kind: Geom, loss: &mut Losses<'_>) -> Option<
         (c.callout.is_some() || c.callout_from.is_some(), "callouts"),
         (c.guide.is_some() || c.square_to.is_some(), "guide lines"),
         (c.show_all, "labels drawn over each other"),
+        (c.move_freely, "labels moved freely by hand"),
         (c.priority.is_some() || c.remove_duplicates.is_some() || c.repel.is_some(), "label priority and duplicates"),
     ] {
         if on {

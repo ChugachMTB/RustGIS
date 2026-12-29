@@ -1747,6 +1747,7 @@ fn label_settings_left_out_are_said() {
     c.closest = Some(100.0);
     c.other_positions = true;
     c.show_all = true;
+    c.move_freely = true;
     c.callout = Some(20.0);
     c.moved = vec![MovedLabel { id: 1, at: [8.0, 47.0], line: None }];
     c.by.text = Some("upper(\"name\") || ' ' || to_string(@map_scale)".into());
@@ -1765,6 +1766,7 @@ fn label_settings_left_out_are_said() {
     assert!(has(LossCode::DroppedQgisExport, "its label settings QGIS has no setting for (viewing distances, two lines"), "{said:?}");
     assert!(has(LossCode::DroppedQgisExport, "its label settings other places tried round a point, every label drawn"), "{said:?}");
     assert!(has(LossCode::DroppedQgisExport, "its labels moved by hand"), "{said:?}");
+    assert!(said.iter().any(|(_, t)| t.contains("moved freely by hand")), "{said:?}");
     assert!(has(LossCode::ApproximatedQgisExport, "how much its labels keep off its features"), "{said:?}");
     assert!(has(LossCode::ApproximatedQgisExport, "its label text by the expression"), "{said:?}");
     assert!(has(LossCode::ApproximatedQgisExport, "label offsets of labels QGIS doesn't offset"), "{said:?}");

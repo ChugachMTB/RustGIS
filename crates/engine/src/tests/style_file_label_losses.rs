@@ -267,3 +267,26 @@ fn a_generated_layer_before_a_feature_layer_causes_no_false_moved_label_loss() {
     let notices = crate::project::label_losses::map_notices(&text, &repaired, false, false);
     assert!(notices.is_empty(), "{notices:?}");
 }
+
+/// A `move_freely` that isn't true or false is read as off, and that is said, for the Default class and
+/// the others; one that is says nothing.
+#[test]
+fn a_damaged_move_freely_is_said() {
+    let class = |value: Value| {
+        let mut s = style();
+        let mut c = s["labels"].clone();
+        c["name"] = json!("Extra");
+        c["enabled"] = json!(true);
+        c["move_freely"] = value;
+        s["labels"]["classes"] = json!([c]);
+        s
+    };
+    let of = |styled: Value| {
+        let (s, mark) = add(&style_file(true, vec![styled]));
+        said(&s, mark).iter().filter(|n| n.contains("1 \"move freely\" label setting(s)")).count()
+    };
+    for (value, notices) in [(json!("yes"), 1), (json!(true), 0), (json!(false), 0)] {
+        assert_eq!(of(with(style(), "move_freely", value.clone())), notices, "{value}");
+        assert_eq!(of(class(value.clone())), notices, "a class's {value}");
+    }
+}

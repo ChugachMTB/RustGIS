@@ -397,6 +397,9 @@ fn say_class(c: &LabelClass, g: GeometryType, said: &mut Said) {
     if c.callout.is_some() || c.callout_from.is_some() {
         yet.push("callouts");
     }
+    if c.move_freely {
+        yet.push("labels moved freely by hand");
+    }
     if !yet.is_empty() {
         said.dropped(format!("its label settings {}, which a QGIS style written by RustGIS doesn't hold yet", yet.join(", ")));
     }

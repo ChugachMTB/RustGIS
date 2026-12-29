@@ -17302,7 +17302,14 @@ fn labels_move_along_their_lines() {
     let err = slide(&mut s, json!({"along": 0.5})).unwrap_err();
     assert!(err.contains("curved"), "{err}");
     s.run("labels.placement", &json!({"layer": "Trails", "position": "curved", "lineOffset": 2})).unwrap();
-    for bad in [json!({"along": 1.5}), json!({"along": "x"}), json!({"to": [1, 1], "side": "up"}), json!({"side": "left"}), json!({})] {
+    for bad in [
+        json!({"along": 1.5}),
+        json!({"along": "x"}),
+        json!({"to": [1, 1], "side": "up"}),
+        json!({"side": "left"}),
+        json!({"to": null, "side": "left"}),
+        json!({}),
+    ] {
         assert!(slide(&mut s, bad.clone()).is_err(), "{bad}");
     }
     assert!(moved(&s).is_empty());
@@ -17375,6 +17382,8 @@ fn flip_line_leaves_a_label_moved_along_it_where_it_is() {
     let before = moved(&s);
     s.run("select.rows", &json!({"layer": "Trails", "rows": [0]})).unwrap();
     s.run("edit.flip", &Value::Null).unwrap();
+    assert!(before.len() == 2 && before.iter().all(|c| c.len() == 1), "one in each class: {before:?}");
+    assert_eq!(moved(&s).iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
     for (now, was) in moved(&s).iter().flatten().zip(before.iter().flatten()) {
         assert_eq!(now.at, was.at);
         assert_eq!(json!(now.line), json!({"along": 0.75, "side": "right"}));
@@ -17410,6 +17419,48 @@ fn a_label_moved_along_its_line_converts_where_it_is_drawn() {
             // (At the line's middle vertex, as one never moved.)
             assert!((at.x - 10.0).abs() < 0.5, "{position}: {at:?}");
         }
-        assert!(l.labels.default.moved.is_empty(), "{position}");
+        // Moved by hand, it stays where it is put; one its class placed isn't moved.
+        let moved = &l.labels.default.moved;
+        assert_eq!(moved.len(), usize::from(beside), "{position}");
+        assert!(moved.iter().all(|m| m.line.is_none() && (m.at[0] - at.x).hypot(m.at[1] - at.y) < 1e-6), "{position}: {moved:?}");
     }
+}
+
+/// With labels paused, a label moved along its line becomes an annotation on the line as it is now,
+/// not where the line was when the label was moved.
+#[test]
+fn a_label_moved_along_an_edited_line_converts_onto_the_line() {
+    let mut s = Session::new(Project::default());
+    s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
+    let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
+    s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
+    s.run("labels.field", &json!({"layer": "Trails", "field": "name"})).unwrap();
+    s.run("labels.placement", &json!({"layer": "Trails", "position": "curved"})).unwrap();
+    s.run("labels.move", &json!({"layer": "Trails", "row": 0, "along": 0.75, "side": "right"})).unwrap();
+    let id = s.map().layer_by_name("Trails").unwrap().id;
+    let north = rustgis_data::Geometry::Line(vec![vec![rustgis_data::Coord::new(0.0, 4.0), rustgis_data::Coord::new(10.0, 4.0)]]);
+    let layer = s.map_mut().layer_mut(id).unwrap();
+    layer.dataset.features.set_geometry(0, Some(north), &mut rustgis_data::ZmDrops::default());
+    layer.touch_geometry();
+    s.run("labels.pause", &json!({"on": true})).unwrap();
+    s.run("labels.convert", &json!({"layer": "Trails"})).unwrap();
+    let l = s.map().layer_by_name("Trails Annotation").unwrap();
+    let g = l.dataset.features.row(0).unwrap().geometry().unwrap().into_owned();
+    let rustgis_data::Geometry::Point(at) = l.dataset.geometry_to_lonlat(&g).unwrap().into_owned() else { panic!("a point") };
+    assert!((at.x - 7.5).abs() < 0.01 && (at.y - 4.0).abs() < 0.01, "{at:?}");
+}
+
+/// Given a place with its share of the line, as the map gives one it found on the line drawn (bent on
+/// the globe), a label is kept at that place, not taken onto the straight line between its ends.
+#[test]
+fn a_place_given_with_its_share_is_kept_as_it_is() {
+    let mut s = Session::new(Project::default());
+    s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
+    let line = json!({"type": "LineString", "coordinates": [[-60, 50], [60, 50]]});
+    s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
+    s.run("labels.placement", &json!({"layer": "Trails", "position": "curved"})).unwrap();
+    let p = json!({"layer": "Trails", "row": 0, "to": [30, 64.2], "along": 0.7, "side": "left"});
+    let r = s.run("labels.move", &p).unwrap();
+    assert_eq!(r["at"], json!([30.0, 64.2]), "{r}");
+    assert!((r["line"]["along"].as_f64().unwrap() - 0.75).abs() < 1e-6, "{r}");
 }

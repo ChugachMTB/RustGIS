@@ -945,6 +945,7 @@ fn a_label_moved_along_its_line_is_drawn_there() {
     assert!(road.glyphs.len() == 4 && road.collide.pinned && road.collide.callout.is_none());
     let page = drawn(&mut map, &View { pixels_per_point: 3.0, ..view });
     assert!(near((page.x, page.y), (road.x, road.y)), "{} {}", page.x, page.y);
+    assert_eq!(page.glyphs.len(), road.glyphs.len());
     assert!(page.glyphs.iter().zip(&road.glyphs).all(|(a, b)| near((a.dx, a.dy), (b.dx, b.dy))));
     // Zoomed in, the same place on the ground.
     let closer = View { camera: Camera { res: view.camera.res / 2.0, ..view.camera }, ..view };
@@ -992,4 +993,33 @@ fn a_slid_label_stays_beside_an_arc_whose_ends_are_out_of_sight() {
     let off = rustgis_map::line_place::nearest_on_line(&runs, (f64::from(l.x), f64::from(l.y)), None, 0.0).unwrap();
     let away = (off.point.0 - f64::from(l.x)).hypot(off.point.1 - f64::from(l.y));
     assert!(away < 20.0, "{away} from the arc: {l:?}");
+}
+
+/// In a tilted view a label slid along its line is set as one never moved is there: its letters as far
+/// apart, near the top of the view as well as at its foot.
+#[test]
+fn a_slid_label_keeps_its_letters_apart_in_a_tilted_view() {
+    use rustgis_map::line_place::{LinePlace, LineSide};
+    let mut far = 0;
+    for north in [-60.0, 0.0, 200.0, 400.0, 600.0] {
+        let (mut map, id, view) = off_line_map(LabelPlacement::Curved, 5.0);
+        let lat = (north * 750.0_f64 / 6_378_137.0).to_degrees();
+        let layer = map.layer_mut(id).unwrap();
+        layer.labels.default.other_positions = false;
+        let line = vec![Coord::new(-4.0, lat), Coord::new(4.0, lat)];
+        layer.dataset.features.set_geometry(0, Some(Geometry::Line(vec![line])), &mut rustgis_data::ZmDrops::default());
+        layer.touch_geometry();
+        let row = layer.dataset.features.row(0).unwrap().id();
+        let view = View { camera: Camera { pitch: 60.0, ..view.camera }, ..view };
+        let road = |map: &mut Map| render(map, &view).unwrap().labels.into_iter().find(|l| l.text == "road");
+        let Some(unmoved) = road(&mut map) else { continue };
+        let c = &mut map.layer_mut(id).unwrap().labels.default;
+        c.move_label_along(row, Some([0.0, lat]), Some(LinePlace { along: 0.5, side: LineSide::Left }));
+        let slid = road(&mut map).expect("drawn");
+        let wide = |l: &PlacedLabel| l.glyphs.last().unwrap().dx - l.glyphs[0].dx;
+        assert!((wide(&slid) / wide(&unmoved) - 1.0).abs() < 0.1, "{north}: {} {}", wide(&slid), wide(&unmoved));
+        assert!((slid.y - unmoved.y).abs() < 2.0, "{north}: {} {}", slid.y, unmoved.y);
+        far += usize::from(view.camera.depth_scale(rustgis_geom::lonlat_to_merc_unclamped(Coord::new(0.0, lat)), 300.0).unwrap() < 0.5);
+    }
+    assert!(far > 0, "one far off");
 }

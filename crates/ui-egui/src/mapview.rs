@@ -573,7 +573,7 @@ pub struct MapView {
     moving_label: Option<MovingLabel>,
     /// The label last slid along its line, which the arrow keys then move: the project and the map
     /// it was in, and its layer, feature and class.
-    slid_label: Option<((u64, usize), u32, u64, String)>,
+    slid_label: Option<((u64, u64), u32, u64, String)>,
     sketch: Vec<Coord>,
     sketch_class: Option<crate::annotation_classes::SketchClass>,
     selection_gesture: Option<SelectionGesture>,
@@ -3029,7 +3029,7 @@ struct MovingLabel {
     replacement: u64,
     rows: std::sync::Weak<rustgis_engine::data::Table>,
     /// Labels a line along it, so may slide along that; whether it does now.
-    along: bool,
+    along: Option<LabelledLine>,
     slides: bool,
     /// Its class's labels move freely, with Alt or without.
     free: bool,
@@ -3059,30 +3059,71 @@ fn level_label(app: &RustGisApp, m: &MovingLabel) -> PlacedLabel {
     l
 }
 
-/// The line of a label placed along it, as the map shows it (from the view's corner, broken where it
-/// is out of sight); how far the label is from it (points), and whether it curves. None for any
-/// other label.
-fn label_line(app: &RustGisApp, rect: Rect, layer: u32, feature: u64, class: &str) -> Option<(Vec<Vec<(f64, f64)>>, (f32, bool))> {
+/// The line of a label placed along it: its parts in longitude and latitude, and how far the label is
+/// from it (points) and whether it curves.
+struct LabelledLine {
+    parts: Vec<Vec<Coord>>,
+    how: (f32, bool),
+}
+
+/// The line of a label placed along it. None for any other label.
+fn labelled_line(app: &RustGisApp, layer: u32, feature: u64, class: &str) -> Option<LabelledLine> {
     let map = app.session.map();
     let layer = map.layer(layer)?;
     let class = layer.labels.class(class).filter(|c| c.placement.along_line())?;
     let row = layer.dataset.features.rows().find(|f| f.id() == feature)?;
     let held = row.geometry()?;
     let shape = layer.dataset.geometry_to_lonlat(&held).ok()?;
-    let Geometry::Line(parts) = shape.as_ref() else { return None };
-    let screen = |c: &Coord| lonlat_to_screen(app, rect, *c).map(|p| (f64::from(p.x - rect.min.x), f64::from(p.y - rect.min.y)));
-    let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
-    let globe = globe(app, rect);
-    for part in parts {
-        if let Some(g) = &globe {
-            runs.extend(rustgis_engine::render::globe_line_on_screen(g, part));
-            continue;
-        }
-        let points: Vec<_> = part.iter().map(screen).collect();
-        runs.extend(points.split(Option::is_none).map(|run| run.iter().flatten().copied().collect()));
-    }
+    let Geometry::Line(parts) = shape.into_owned() else { return None };
     let curved = class.placement == rustgis_engine::map::LabelPlacement::Curved;
-    Some((runs, (class.line_offset * 1.33 * layer.size_factor(map.scale()), curved)))
+    Some(LabelledLine { parts, how: (class.line_offset * 1.33 * layer.size_factor(map.scale()), curved) })
+}
+
+impl LabelledLine {
+    /// Its runs as the map shows them (from the view's corner), cut where they go out of sight: over
+    /// the globe's edge, or behind a tilted view's camera.
+    fn on_screen(&self, app: &RustGisApp, rect: Rect) -> Vec<Vec<(f64, f64)>> {
+        if let Some(g) = &globe(app, rect) {
+            return self.parts.iter().flat_map(|part| rustgis_engine::render::globe_line_on_screen(g, part)).collect();
+        }
+        let map = app.session.map();
+        let (w, h) = (f64::from(rect.width()), f64::from(rect.height()));
+        let see = |c: Coord| map.camera.try_to_screen(c, w, h).filter(|(x, y)| x.is_finite() && y.is_finite());
+        let mut runs = Vec::new();
+        for part in &self.parts {
+            let part: Vec<Option<Coord>> = part.iter().map(|c| map.to_map(*c)).collect();
+            for run in part.split(Option::is_none) {
+                let (mut on, mut last): (Vec<(f64, f64)>, Option<(Coord, bool)>) = (Vec::new(), None);
+                for c in run.iter().flatten().copied() {
+                    let at = see(c);
+                    match last {
+                        Some((was, false)) if at.is_some() => on.extend(last_in_sight(c, was, see)),
+                        Some((was, true)) if at.is_none() => {
+                            on.extend(last_in_sight(was, c, see));
+                            runs.push(std::mem::take(&mut on));
+                        }
+                        _ => {}
+                    }
+                    on.extend(at);
+                    last = Some((c, at.is_some()));
+                }
+                runs.push(on);
+            }
+        }
+        runs
+    }
+}
+
+/// Where the straight line from `near`, which `see` gives a place on the screen, to `far`, which it
+/// doesn't, goes out of sight.
+fn last_in_sight(near: Coord, far: Coord, see: impl Fn(Coord) -> Option<(f64, f64)>) -> Option<(f64, f64)> {
+    let at = |t: f64| Coord::new(near.x + t * (far.x - near.x), near.y + t * (far.y - near.y));
+    let (mut seen, mut unseen) = (0.0, 1.0);
+    for _ in 0..40 {
+        let t = (seen + unseen) / 2.0;
+        if see(at(t)).is_some() { seen = t } else { unseen = t }
+    }
+    see(at(seen))
 }
 
 /// The arrow keys, in the order their owners are listed.
@@ -3097,17 +3138,13 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
         return false;
     }
     let (Tool::MoveLabel, Some((on, layer, feature, class))) = (app.session.tool, app.map.slid_label.clone()) else { return false };
-    if on != (app.session.opened, app.session.project.active_map) {
+    if on != (app.session.opened, app.session.map().instance_id()) {
         return false;
     }
-    let Some((parts, _)) = label_line(app, rect, layer, feature, &class) else { return false };
-    let Some(l) = app.session.map().layer(layer) else { return false };
     let drawn = |(l, id, c)| (l, id) == (layer, feature) && label_class_name(app, l, c).is_some_and(|c| c == class);
-    if !app.map.labels.iter().any(|l| l.collide.source.is_some_and(drawn)) {
-        return false;
-    }
-    let kept = l.labels.class(&class).and_then(|c| Some((c.size * l.size_factor(app.session.map().scale()), c.moved_label(feature)?)));
-    let Some((size, [x, y], line)) = kept.and_then(|(size, m)| Some((size, m.at, m.line?))) else { return false };
+    let Some(size) = app.map.labels.iter().find(|l| l.collide.source.is_some_and(drawn)).map(|l| l.size) else { return false };
+    let of = app.session.map().layer(layer).and_then(|l| l.labels.class(&class)).filter(|c| c.placement.along_line());
+    let Some(([x, y], line)) = of.and_then(|c| c.moved_label(feature)).and_then(|m| Some((m.at, m.line?))) else { return false };
     let Some(at) = lonlat_to_screen(app, rect, Coord::new(x, y)).filter(|p| rect.contains(*p)) else { return false };
     let pressed = |key| mine(key) && ui.input(|i| i.key_pressed(key));
     let way = |less, more| f64::from(i8::from(pressed(more)) - i8::from(pressed(less)));
@@ -3115,6 +3152,8 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     if (dx, dy) == (0.0, 0.0) {
         return true;
     }
+    // (Its row is looked for only as a key goes down or repeats, not on every frame one is held.)
+    let Some(parts) = labelled_line(app, layer, feature, &class).map(|l| l.on_screen(app, rect)) else { return false };
     let length: f64 = parts.iter().flat_map(|p| p.iter().zip(p.iter().skip(1))).map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1)).sum();
     let step = f64::from(size) * 1.33 / 4.0 / length;
     // Round a loop's start; any other line's label stops at its ends.
@@ -3125,9 +3164,11 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     let Some((here, (back, ahead))) = on.and_then(|on| Some((on.share, there(on.share - step).zip(there(on.share + step))?))) else {
         return true;
     };
-    let forward = (ahead.point.0 - back.point.0) * dx + (ahead.point.1 - back.point.1) * dy >= 0.0;
-    let on = if forward { ahead } else { back };
-    if on.share == here {
+    let (east, south) = (ahead.point.0 - back.point.0, ahead.point.1 - back.point.1);
+    let forward = east * dx + south * dy;
+    let on = if forward > 0.0 { ahead } else { back };
+    // An arrow square to the line moves it neither way.
+    if on.share == here || forward.abs() <= 1e-3 * east.hypot(south) {
         return true;
     }
     if let Some(to) = screen_to_lonlat(app, rect, rect.min + vec2(on.point.0 as f32, on.point.1 as f32)) {
@@ -4527,8 +4568,16 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             let replacement = layer_ref.replacement_revision();
             let rows = layer_ref.dataset.features.allocation_key();
             let of = layer_ref.labels.class(&class);
+            // Put short or spread to fit its line, it is in full once moved.
+            let mut l = l;
+            if let Some(of) = of.filter(|c| c.fit == rustgis_engine::map::symbology::LabelFit::Auto && !l.glyphs.is_empty())
+                && let Some(row) = layer_ref.dataset.features.rows().position(|f| f.id() == feature)
+                && let Some(text) = rustgis_engine::cmd::labels::label_text(&layer_ref.dataset, of, row, app.session.map().scale())
+            {
+                l.text = text;
+            }
             app.map.moving_label = Some(MovingLabel {
-                along: label_line(app, rect, layer, feature, &class).is_some(),
+                along: labelled_line(app, layer, feature, &class),
                 slides: false,
                 free: of.is_some_and(|c| c.move_freely),
                 place: of.and_then(|c| c.moved_label(feature)?.line),
@@ -4652,27 +4701,33 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             }
             m.alt = alt;
             let alt = alt || (resp.drag_stopped() && time - m.alt_off <= ALT_GRACE);
-            m.slides = m.along && !m.free && !alt;
+            m.slides = m.along.is_some() && !m.free && !alt;
         }
         let mut moved = app.map.moving_label.as_ref().zip(end).map(|(m, end)| {
-            let level = (m.along && !m.slides).then(|| level_label(app, m));
+            let level = (m.along.is_some() && !m.slides).then(|| level_label(app, m));
             moved_label(level.as_ref().unwrap_or(&m.label), end - origin)
         });
         // Along its line: at the place on it nearest where the label would be.
         let mut slid = None;
         if let Some(m) = app.map.moving_label.as_ref().filter(|m| m.slides) {
-            slid = moved.as_ref().zip(label_line(app, rect, m.layer, m.feature, &m.class)).and_then(|(l, (parts, how))| {
-                rustgis_engine::render::slide_label(l, &parts, how, m.place, (f64::from(l.x), f64::from(l.y)))
+            slid = moved.as_ref().zip(m.along.as_ref()).and_then(|(l, line)| {
+                let parts = line.on_screen(app, rect);
+                rustgis_engine::render::slide_label(l, &parts, line.how, m.place, (f64::from(l.x), f64::from(l.y)))
             });
-            moved = slid.as_ref().map(|s| s.label.clone());
+            // (With none of its line in sight, it is shown where it was, and stays there.)
+            moved = moved.map(|_| slid.as_ref().map_or_else(|| m.label.clone(), |s| s.label.clone()));
         }
+        let slides = app.map.moving_label.as_ref().is_some_and(|m| m.slides);
         // (Off its line it forgets its side: back on it, it takes the one it is then on.)
         if let Some(m) = app.map.moving_label.as_mut() {
             m.place = slid.as_ref().map(|s| s.line);
         }
         if resp.drag_stopped() {
             app.map.drag = None;
-            let at = slid.as_ref().map(|s| vec2(s.point.0 as f32, s.point.1 as f32)).or(moved.as_ref().map(|l| vec2(l.x, l.y)));
+            let at = slid
+                .as_ref()
+                .map(|s| vec2(s.point.0 as f32, s.point.1 as f32))
+                .or(moved.as_ref().filter(|_| !slides).map(|l| vec2(l.x, l.y)));
             let to = at.and_then(|at| screen_to_lonlat(app, rect, rect.min + at));
             // Over a tilted map's sky or past the globe's edge there is no place to keep it at.
             if moved.is_some() && to.is_none() {
@@ -4683,7 +4738,8 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 let (along, side) = (line.map(|l| l.along), line.map(|l| l.side));
                 let to = json!({"layer": m.layer, "class": m.class, "feature": m.feature, "to": [c.x, c.y], "along": along, "side": side});
                 let _ = app.run_said("labels.move", to);
-                app.map.slid_label = line.map(|_| ((m.project, m.map), m.layer, m.feature, m.class));
+                let map = app.session.map().instance_id();
+                app.map.slid_label = line.map(|_| ((m.project, map), m.layer, m.feature, m.class));
             }
             app.map.moving_label = None;
             return;
@@ -5767,7 +5823,7 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
         Tool::Circle => Some("Drag centre to edge · radius handle resizes · Space or middle-drag pans · Alt-click cycles overlaps"),
         Tool::RotatedBox => Some("Drag a box · paddle rotates · Shift snaps · Space or middle-drag pans · Alt-click cycles overlaps"),
         Tool::ZoomIn => Some("Drag a box or click to zoom in"),
-        Tool::MoveLabel => Some(match app.map.moving_label.as_ref().filter(|m| m.along && !m.free) {
+        Tool::MoveLabel => Some(match app.map.moving_label.as_ref().filter(|m| m.along.is_some() && !m.free) {
             Some(m) if m.slides => "Sliding along the line · hold Alt to move it anywhere",
             Some(_) => "Moving freely · let go of Alt to slide it along its line",
             None => "Drag a label to where it should be · drag the map to pan · Esc to stop",
@@ -10633,7 +10689,7 @@ mod tests {
             let settled = !h.state().map.drawing()
                 && !h.state().map.tilt_settle.busy()
                 && h.state().map.key.is_some_and(|k| k.rev == h.state().session.revision);
-            if let Some(l) = h.state().map.labels.iter().find(|l| l.text == "Ridge").filter(|_| settled) {
+            if let Some(l) = h.state().map.labels.iter().find(|l| ["Ridge", "Rg"].contains(&l.text.as_str())).filter(|_| settled) {
                 return h.state().map.view_rect.unwrap().0.min + vec2(l.x, l.y);
             }
             assert!(std::time::Instant::now() < end, "the name is never drawn");
@@ -10725,7 +10781,7 @@ mod tests {
             h.state_mut().run("labels.placement", json!({"layer": "Trails", "slide": slide})).unwrap();
             let at = hold_ridge(&mut h, vec2(30.0, -20.0), keys);
             let m = h.state().map.moving_label.as_ref().unwrap();
-            assert_eq!((m.along, m.slides), (true, slides), "as it is dragged: {case}");
+            assert_eq!((m.along.is_some(), m.slides), (true, slides), "as it is dragged: {case}");
             selection_pointer(&mut h, at, Some(false), keys);
             assert_eq!(ridge_moved(&h).unwrap().line.is_some(), slides, "{case}");
             ridge(&mut h);
@@ -10767,9 +10823,11 @@ mod tests {
             let at = hold_ridge(&mut h, by, keys);
             selection_pointer(&mut h, at, None, NONE);
             assert_eq!(h.state().map.moving_label.as_ref().unwrap().place.unwrap().side, side, "{keys:?}");
+            let was = ridge_moved(&h);
             h.key_press(egui::Key::Escape);
             h.step();
             selection_pointer(&mut h, at, Some(false), NONE);
+            assert_eq!(ridge_moved(&h), was, "Esc leaves it");
             h.state_mut().run("tool.set", json!({"tool": "moveLabel"})).unwrap();
         }
     }
@@ -10867,6 +10925,146 @@ mod tests {
         h.key_press(egui::Key::ArrowLeft);
         h.step();
         assert_eq!(ridge_moved(&h).unwrap(), was);
+    }
+
+    /// An arrow square to the line moves its label neither way, and not the map.
+    #[test]
+    fn an_arrow_square_to_a_line_leaves_its_label() {
+        let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+        drag_ridge(&mut h, vec2(40.0, 0.0), egui::Modifiers::NONE);
+        for (key, moves) in [(egui::Key::ArrowUp, false), (egui::Key::ArrowDown, false), (egui::Key::ArrowRight, true)] {
+            ridge(&mut h);
+            let (was, camera) = (ridge_moved(&h), h.state().session.map().camera);
+            h.key_press(key);
+            h.step();
+            assert_eq!((ridge_moved(&h) != was, h.state().session.map().camera), (moves, camera), "{key:?}");
+        }
+    }
+
+    /// The label slid is the arrows' still once its map is moved among the project's maps.
+    #[test]
+    fn the_arrow_keys_keep_their_label_when_maps_are_reordered() {
+        let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+        h.state_mut().run("map.duplicate", json!({})).unwrap();
+        h.state_mut().run("tool.set", json!({"tool": "moveLabel"})).unwrap();
+        drag_ridge(&mut h, vec2(40.0, 0.0), egui::Modifiers::NONE);
+        let (name, from) = (h.state().session.map().name.clone(), h.state().session.project.active_map);
+        h.state_mut().run("map.move", json!({"name": name, "to": 0})).unwrap();
+        assert_ne!(h.state().session.project.active_map, from);
+        ridge(&mut h);
+        let (was, camera) = (ridge_moved(&h).unwrap(), h.state().session.map().camera);
+        h.key_press(egui::Key::ArrowLeft);
+        h.step();
+        assert_ne!(ridge_moved(&h).unwrap(), was);
+        assert_eq!(h.state().session.map().camera, camera);
+    }
+
+    /// An arrow moves a label a quarter of its text's height as it is drawn, its size by an expression.
+    #[test]
+    fn an_arrow_steps_by_the_size_drawn() {
+        let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+        h.state_mut().run("labels.by", json!({"layer": "Trails", "size": "24"})).unwrap();
+        drag_ridge(&mut h, vec2(20.0, 0.0), egui::Modifiers::NONE);
+        let was = ridge(&mut h);
+        h.key_press(egui::Key::ArrowRight);
+        h.step();
+        let step = ridge(&mut h).x - was.x;
+        assert!((step - 24.0 * 1.33 / 4.0).abs() < 1.0, "{step}");
+    }
+
+    /// The arrows are the attribute table's while it is in use, though a label was just slid.
+    #[test]
+    fn the_arrow_keys_are_the_tables_while_it_is_in_use() {
+        let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+        h.state_mut().run("table.open", json!({"layer": "Trails"})).unwrap();
+        h.run_steps(3);
+        drag_ridge(&mut h, vec2(20.0, 0.0), egui::Modifiers::NONE);
+        ridge(&mut h);
+        let moved = |h: &mut TestUi<'_>| {
+            let was = ridge_moved(h);
+            h.key_press(egui::Key::ArrowRight);
+            h.step();
+            ridge_moved(h) != was
+        };
+        assert!(moved(&mut h), "the map's");
+        ridge(&mut h);
+        crate::inuse::use_for_tests(h.state_mut(), crate::inuse::Pane::Table);
+        assert_eq!(h.state().session.tool, Tool::MoveLabel);
+        assert!(!moved(&mut h), "the table's");
+    }
+
+    /// On the globe, where a long line is drawn bent, a label stays where it is dropped on it and the
+    /// arrow keys move it their way.
+    #[test]
+    fn a_label_slides_along_a_line_bent_on_the_globe() {
+        let mut h = trail_harness(&[[-60.0, 50.0], [60.0, 50.0]]);
+        h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+        h.state_mut().run("map.zoomToExtent", json!({"extent": [-60, 20, 60, 80]})).unwrap();
+        let from = ridge(&mut h);
+        let by = vec2(70.0, 0.0);
+        drag_ridge(&mut h, by, egui::Modifiers::NONE);
+        let on_arc = |h: &TestUi<'_>, p: Pos2| {
+            let rect = h.state().map.view_rect.unwrap().0;
+            let line = [Coord::new(-60.0, 50.0), Coord::new(60.0, 50.0)];
+            let runs = rustgis_engine::render::globe_line_on_screen(&globe(h.state(), rect).unwrap(), &line);
+            let p = p - rect.min;
+            nearest_on_line(&runs, (f64::from(p.x), f64::from(p.y)), None, 0.0).unwrap().point
+        };
+        let dropped = ridge(&mut h);
+        let (want, got) = (on_arc(&h, from + by), on_arc(&h, dropped));
+        assert!((want.0 - got.0).hypot(want.1 - got.1) < 2.0, "{want:?} {got:?}");
+        h.key_press(egui::Key::ArrowLeft);
+        h.step();
+        let nudged = ridge(&mut h);
+        assert!(nudged.x < dropped.x && nudged.x > dropped.x - 10.0, "{dropped:?} {nudged:?}");
+    }
+
+    /// In a tilted view a label slides along a line that runs on behind the camera.
+    #[test]
+    fn a_label_slides_along_a_line_that_passes_the_camera() {
+        let mut h = trail_harness(&[[2.0, -60.0], [2.0, 30.0]]);
+        h.state_mut().run("map.setPitch", json!({"pitch": 60})).unwrap();
+        ridge(&mut h);
+        let rect = h.state().map.view_rect.unwrap().0;
+        assert!(lonlat_to_screen(h.state(), rect, Coord::new(2.0, -60.0)).is_none(), "behind the camera");
+        for (along, by) in [(None, 30.0), (Some(egui::Key::ArrowUp), 0.0)] {
+            let was = ridge(&mut h);
+            match along {
+                None => drag_ridge(&mut h, vec2(0.0, by), egui::Modifiers::NONE),
+                Some(key) => {
+                    h.key_press(key);
+                    h.step();
+                }
+            }
+            assert!(ridge_moved(&h).expect("kept").line.is_some(), "{along:?}");
+            let now = ridge(&mut h);
+            assert!((now.y > was.y) == along.is_none() && now.y != was.y, "{along:?}: {was:?} {now:?}");
+        }
+    }
+
+    /// A name its class puts short to fit is dragged as it is drawn once moved: in full.
+    #[test]
+    fn a_name_put_short_to_fit_is_dragged_in_full() {
+        let scale = {
+            let h = selection_harness();
+            f64::from(selection_screen(&h, [1.0, 2.0]).x - selection_screen(&h, [0.0, 2.0]).x)
+        };
+        let mut h = trail_harness(&[[2.0, 2.0], [2.0 + 24.0 / scale, 2.0]]);
+        let fit = json!({"layer": "Trails", "overrun": 0, "fit": "auto", "abbreviations": {"Ridge": "Rg"}});
+        h.state_mut().run("labels.placement", fit).unwrap();
+        let at = ridge(&mut h);
+        let drawn = |h: &TestUi<'_>| h.state().map.labels.iter().map(|l| l.text.clone()).find(|t| t.starts_with('R'));
+        assert_eq!(drawn(&h).as_deref(), Some("Rg"));
+        for keys in [egui::Modifiers::NONE, egui::Modifiers::ALT] {
+            let to = hold_ridge(&mut h, vec2(4.0, -8.0), keys);
+            assert_eq!(h.state().map.moving_label.as_ref().unwrap().label.text, "Ridge", "{keys:?}");
+            selection_pointer(&mut h, to, Some(false), keys);
+            ridge(&mut h);
+            assert_eq!(drawn(&h).as_deref(), Some("Ridge"), "{keys:?}");
+            h.state_mut().run("edit.undo", json!({})).unwrap();
+            ridge(&mut h);
+        }
+        assert!(at.is_finite());
     }
 
     /// The arrow keys are the map's but while a label just slid is in view: none pressed, with Shift,
