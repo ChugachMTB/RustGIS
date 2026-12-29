@@ -200,6 +200,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         // Every band in one file, from a raster of several bands that isn't a colour one.
         ("share.exportRaster", json!({"layer": "bands", "path": out("bands.tif"), "band": "all"})),
         ("share.exportMap", json!({"path": out("map.png"), "width": 64, "height": 48})),
+        ("share.exportMap", json!({"path": out("map.pdf"), "width": 64, "height": 48})),
         ("map.exportOrbit", json!({"path": out("orbit.zip"), "frames": 3, "width": 64, "height": 64, "dpi": 48})),
         ("map.exportBlock", json!({"path": out("block.glb"), "texture": 256})),
         ("animation.export", json!({"path": out("animation.zip"), "fps": 2, "width": 64, "height": 64})),
@@ -1112,7 +1113,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     let exempt = [
         (
             "layer.addDatabase",
-            "it reads a PostGIS server, which CI doesn't run, or converts a DuckDB file, which this sweep's fixtures don't hold (making one needs the duckdb program); both look at Cancel between tables (postgis_live tests in rustgis-engine, convert_file_tables)",
+            "it reads a PostGIS, MySQL or SQL Server database, which CI doesn't run, or converts a DuckDB file, which this sweep's fixtures don't hold (making one needs the duckdb program); both look at Cancel between tables (postgis_live tests in rustgis-engine, convert_file_tables)",
         ),
         (
             "ee.add",

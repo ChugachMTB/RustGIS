@@ -6627,7 +6627,7 @@ fn every_drawing_of_the_map_says_a_layer_drawn_without_its_cast_shadows() {
     let path = |name: &str| dir.0.join(name).display().to_string();
     let draws: Vec<(&str, Box<dyn Fn(&mut Session)>)> = vec![
         ("map image", Box::new(|s| drop(crate::cmd::share::map_png(s, Some(200.0), Some(150.0), None).unwrap()))),
-        ("map PDF", Box::new(|s| drop(crate::cmd::share::map_pdf(s, 72.0).unwrap()))),
+        ("map PDF", Box::new(|s| drop(s.run("share.exportMap", &json!({"path": path("map.pdf"), "dpi": 72})).unwrap()))),
         (
             "map export",
             Box::new(|s| drop(s.run("share.exportMap", &json!({"path": path("map.png"), "width": 200, "height": 150})).unwrap())),
@@ -14011,6 +14011,105 @@ fn a_task_or_notebook_changed_or_cancelled_while_worked_out_adds_nothing() {
     }
 }
 
+/// One cell's run lands though another cell changed meanwhile, as Shift+Enter moves on to the
+/// next; not when the cell itself changed or another took its place (#1056).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_cell_worked_out_lands_after_another_cell_changed() {
+    use rustgis_analysis::control::Control;
+    let p = json!({"notebook": "Dots", "cell": 2});
+    for (change, edit, lands) in [
+        ("notebook.addCell", json!({"source": "map.zoomIn {}"}), true),
+        ("notebook.editCell", json!({"cell": 1, "source": "# nothing"}), true),
+        ("notebook.editCell", json!({"cell": 2, "source": "# nothing"}), false),
+        ("notebook.moveCell", json!({"cell": 2, "to": 0}), false),
+    ] {
+        let mut s = world_with_items();
+        let layers = s.map().layers.len();
+        let read = crate::cmd::reads::read_ahead(&mut s, "notebook.run", &p).unwrap().run(&Control::stoppable()).unwrap();
+        s.run(change, &edit).unwrap();
+        let landed = crate::cmd::reads::read_land(&mut s, read);
+        assert_eq!(landed.is_ok(), lands, "{change} {edit}: {landed:?}");
+        assert_eq!(s.map().layers.len() > layers, lands, "{change} {edit}");
+    }
+    // Another cell with its source isn't taken for it once it moved.
+    let mut s = world_with_items();
+    let source = s.project.notebooks.iter().find(|nb| nb.name == "Dots").unwrap().cells[2].source.clone();
+    s.run("notebook.addCell", &json!({"notebook": "Dots", "source": source, "at": 2})).unwrap();
+    let p = json!({"notebook": "Dots", "cell": 3});
+    let read = crate::cmd::reads::read_ahead(&mut s, "notebook.run", &p).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("notebook.moveCell", &json!({"notebook": "Dots", "cell": 3, "to": 0})).unwrap();
+    let landed = crate::cmd::reads::read_land(&mut s, read);
+    assert!(landed.is_err_and(|e| e.contains("changed since it was prepared")));
+}
+
+/// Cells move, count their runs and forget their outputs; a Jupyter file keeps the counts (#1056).
+#[test]
+fn notebook_cells_move_count_their_runs_and_clear() {
+    let mut s = world();
+    s.run("notebook.new", &json!({"name": "Cells"})).unwrap();
+    s.run("notebook.editCell", &json!({"cell": 1, "source": "map.zoomIn {}"})).unwrap();
+    s.run("notebook.addCell", &json!({"source": "no.such.command"})).unwrap();
+    s.run("notebook.run", &Value::Null).unwrap();
+    s.run("notebook.run", &json!({"cell": 1})).unwrap();
+    let counts = |s: &Session| s.project.notebooks[0].cells.iter().map(|c| c.run_count()).collect::<Vec<_>>();
+    assert_eq!(counts(&s), [None, Some(3), Some(2)]);
+
+    // The counts are in the .ipynb file, and carry on from it.
+    let bytes = crate::cmd::notebook::notebook_file(&mut s, 0, true).unwrap();
+    let file: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!((&file["cells"][1]["execution_count"], &file["cells"][2]["execution_count"]), (&json!(3), &json!(2)));
+    let mut other = world();
+    other.run("notebook.open", &json!({"text": String::from_utf8(bytes).unwrap()})).unwrap();
+    assert_eq!(counts(&other), [None, Some(3), Some(2)]);
+    other.run("notebook.run", &json!({"cell": 1})).unwrap();
+    assert_eq!(counts(&other), [None, Some(4), Some(2)]);
+
+    // A moved cell takes its output along, and the notebook stays the user's own.
+    s.run("notebook.moveCell", &json!({"cell": 2, "to": 0})).unwrap();
+    assert_eq!(counts(&s), [Some(2), None, Some(3)]);
+    assert!(s.item_trusted("notebook", "Cells"));
+    assert!(s.run("notebook.moveCell", &json!({"cell": 0, "to": 3})).unwrap_err().contains("0 to 2"));
+    assert!(s.run("notebook.moveCell", &json!({"cell": 0})).is_err());
+
+    assert_eq!(s.run("notebook.clearOutputs", &json!({"cell": 0})).unwrap()["cleared"], 1);
+    assert_eq!(counts(&s), [None, None, Some(3)]);
+    assert_eq!(s.run("notebook.clearOutputs", &Value::Null).unwrap()["cleared"], 1);
+    assert!(s.project.notebooks[0].cells.iter().all(|c| c.output.is_none() && !c.error && c.run_count().is_none()));
+    assert_eq!(s.run("notebook.clearOutputs", &Value::Null).unwrap()["cleared"], 0);
+    s.run("edit.undo", &Value::Null).unwrap();
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert!(s.project.notebooks[0].cells[2].output.is_some(), "clearing can be undone");
+
+    // A Python notebook's images are outputs too.
+    let text = json!({"nbformat": 4, "metadata": {"kernelspec": {"name": "python3"}}, "cells": [{"cell_type": "code", "source": "1", "execution_count": 7,
+        "outputs": [{"output_type": "display_data", "data": {"image/png": "AAAA"}}]}]});
+    s.run("notebook.open", &json!({"text": text.to_string()})).unwrap();
+    assert_eq!(s.run("notebook.clearOutputs", &Value::Null).unwrap()["cleared"], 1);
+    let nb = s.project.notebooks.last().unwrap();
+    assert!(nb.cells[0].images().is_empty() && nb.cells[0].run_count().is_none());
+}
+
+/// Results read as `key: value` with every value there; what isn't a whole result is as it was.
+#[test]
+fn notebook_results_read_as_text() {
+    use crate::cmd::notebook::readable_output as read;
+    assert_eq!(
+        read("map.zoomIn: done\nselect.all: {\"selected\":2,\"layer\":\"Cities\"}"),
+        "map.zoomIn: done\nselect.all: layer: Cities, selected: 2"
+    );
+    assert_eq!(read("a.b: [1,2.5,null,true]\na.b: {}\na.b: []"), "a.b: 1, 2.5, none, true\na.b: none\na.b: none");
+    assert_eq!(
+        read(r#"a.b: {"fields":["name","pop"],"rows":[{"n":1},{"n":[2,[3]]}],"text":"x\ny"}"#),
+        "a.b:\n  fields: name, pop\n  rows:\n    1: n: 1\n    2:\n      n:\n        1: 2\n        2: 3\n  text: \"x\\ny\""
+    );
+    for whole in ["a.b: {\"cut\":", "no command: {\"a\":1}", "Traceback: failed", "plain"] {
+        assert_eq!(read(whole), whole);
+    }
+    let deep = format!("a.b: {}1{}", "[".repeat(100), "]".repeat(100));
+    assert_eq!(read(&deep).matches('[').count(), 100 - 6, "deeper levels stay JSON");
+}
+
 /// The copy knows a task or notebook is the user's own: a step that reads a file runs there too,
 /// and the run here takes its tool's result.
 #[cfg(not(target_arch = "wasm32"))]
@@ -18634,7 +18733,7 @@ fn jupyter_python_notebooks_survive_open_and_save() {
     let saved: Value = serde_json::from_slice(&crate::cmd::notebook::notebook_file(&mut s, i, true).unwrap()).unwrap();
     let cell = &saved["cells"][0];
     assert_eq!(cell["id"], "go");
-    assert_eq!(cell["execution_count"], Value::Null);
+    assert_eq!(cell["execution_count"], 8, "the run after the file's 7");
     let text = crate::cmd::notebook::jupyter_text(&cell["outputs"][0]["text"]);
     assert!(text.starts_with("map.goToXY") && !text.contains("old"), "{text}");
     s.run("notebook.remove", &json!({"notebook": i})).unwrap();
@@ -42714,7 +42813,8 @@ fn a_duckdb_files_tables_converted_ahead_land_as_the_inline_add() {
     use rustgis_data::source::{Family, duckdb};
     assert!(reads_database_ahead(&json!({"database": "/tmp/a.duckdb"})));
     assert!(reads_database_ahead(&json!({"database": "postgres:host=db dbname=gis"})));
-    assert!(!reads_database_ahead(&json!({"database": "mysql://me@db:3306/gis"})));
+    assert!(reads_database_ahead(&json!({"database": "mysql://me@db:3306/gis"})));
+    assert!(reads_database_ahead(&json!({"database": "mssql://me@db:1433/gis"})));
     assert!(!reads_database_ahead(&json!({"database": " "})));
     let dir = std::env::temp_dir().join(format!("rustgis-duckdb-ahead-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -45929,6 +46029,42 @@ fn a_pdf_says_which_faces_it_sets_in_outlines() {
     assert!(eleven[0].contains("Face 10 (") && !eleven[0].contains("Face 11") && eleven[0].ends_with(", and 1 more"), "{eleven:?}");
 }
 
+/// A map's PDF holds the whole view: one too large for its dpi is drawn at the most that fits,
+/// said with its code, as is a map too large to keep as vectors, drawn as one picture. One within
+/// both limits says nothing (#2008).
+#[test]
+fn a_map_pdf_past_its_limits_holds_the_whole_view_and_says_so() {
+    use rustgis_data::loss::LossCode::{ApproximatedPictured, ApproximatedResolution};
+    let mut s = world();
+    let path = std::env::temp_dir().join(format!("rustgis-map-limits-{}.pdf", std::process::id()));
+    let mut export = |width: u32, bytes: Option<usize>| {
+        let p = json!({"path": path, "width": width, "height": 100, "dpi": 300});
+        let mark = s.notice_mark();
+        match bytes {
+            Some(bytes) => rustgis_render::testing::with_drawing_limit(bytes, || s.run("share.exportMap", &p)),
+            None => s.run("share.exportMap", &p),
+        }
+        .unwrap();
+        let said = s.notices_since(mark).iter().filter(|n| matches!(n.loss(), Some(ApproximatedPictured | ApproximatedResolution)));
+        let said: Vec<_> = said.map(|n| (n.loss().unwrap(), n.text.clone())).collect();
+        (said, String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned())
+    };
+    assert_eq!(export(1000, None).0, []);
+
+    // 3000 points at 300 dpi would be 9375 pixels, past what a side holds: 262 dpi is within it.
+    let (said, _) = export(3000, None);
+    assert!(matches!(&said[..], [(ApproximatedResolution, text)] if text.contains("at 262 dpi, not 300")), "{said:?}");
+    // As a picture it has as many pixels, both sides at one scale.
+    let (said, pdf) = export(3000, Some(200));
+    assert!(
+        matches!(&said[..], [(ApproximatedResolution, _), (ApproximatedPictured, text)] if text.contains("one picture at 262 dpi")),
+        "{said:?}"
+    );
+    let side = |key: &str| pdf.split(key).nth(1).and_then(|t| t.split_whitespace().next()?.parse::<u32>().ok()).unwrap();
+    assert_eq!((side("/Width "), side("/Height ")), (8188, 273));
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn a_pdf_says_which_frames_and_pages_it_draws_as_pictures() {
     let mut s = Session::new(Project::default());
@@ -45938,6 +46074,8 @@ fn a_pdf_says_which_frames_and_pages_it_draws_as_pictures() {
     // "Main" pictured on two pages is one element; another element named "Main" is a second.
     let frames = [(3, "Inset".to_string()), (1, "Main".to_string()), (1, "Main".to_string()), (7, "Main".to_string())];
     crate::cmd::layout::pictured_notices(&mut s, &frames, &[2, 5]);
+    let coded = |n: &crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedPictured);
+    assert!(s.notices_since(mark).iter().all(coded));
     let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
     assert_eq!(said.len(), 2, "one notice for each kind: {said:?}");
     // Each frame once, however many pages it was pictured on.
@@ -55303,25 +55441,33 @@ fn an_animation_says_when_its_frames_cant_fit_the_view() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// The desktop app connects to a PostGIS database and probes its tables on a thread of its own
-/// before `layer.addDatabase` runs: what fails there is the command's failure, said as it would
-/// be, without the password. Other databases are read where the command runs.
+/// The desktop app connects to a database on a server and probes its tables on a thread of its own
+/// before `layer.addDatabase` runs (#4605): what fails there is the command's failure, said as it
+/// would be, without the password.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn add_database_reads_postgis_ahead() {
+fn add_database_reads_servers_ahead() {
     use rustgis_analysis::control::Control;
     let mut s = Session::new(Project::default());
-    let p = json!({"database": "postgresql://u:s3cret@127.0.0.1:1/gis", "password": "pw"});
-    let read = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &p).unwrap();
-    assert!(read.reads());
-    let read = read.run(&Control::new()).unwrap();
-    let ahead = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
-    let here = s.run("layer.addDatabase", &p).unwrap_err();
-    assert_eq!(ahead, here);
-    assert!(ahead.starts_with("gis: ") && !ahead.contains("s3cret") && !ahead.contains(":pw"), "{ahead}");
-    assert!(s.map().layers.is_empty());
-    let mysql = json!({"database": "mysql://me@127.0.0.1:1/gis"});
-    assert!(!crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &mysql).unwrap().reads());
+    for scheme in ["postgresql", "mysql", "mariadb", "mssql"] {
+        let p = json!({"database": format!("{scheme}://u:s3cret@127.0.0.1:1/gis"), "password": "pw"});
+        let read = crate::cmd::reads::read_ahead(&mut s, "layer.addDatabase", &p).unwrap();
+        assert!(read.reads(), "{scheme}");
+        let read = read.run(&Control::new()).unwrap();
+        // The password goes with the read, and isn't remembered before the command runs.
+        use rustgis_data::source::duckdb::{Database, has_explicit_password};
+        let (Database::Postgres(stored) | Database::Mysql(stored) | Database::Sqlserver(stored)) =
+            Database::parse_secret(p["database"].as_str().unwrap()).0
+        else {
+            panic!("a database on a server")
+        };
+        assert!(!has_explicit_password(&stored), "{scheme}");
+        let ahead = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+        let here = s.run("layer.addDatabase", &p).unwrap_err();
+        assert_eq!(ahead, here);
+        assert!(ahead.starts_with("gis: ") && !ahead.contains("s3cret") && !ahead.contains(":pw"), "{ahead}");
+        assert!(s.map().layers.is_empty());
+    }
 }
 
 /// A live PostGIS database added through the read the desktop app makes ahead: the same layers
