@@ -17618,6 +17618,43 @@ fn a_slid_label_at_a_moved_corner_stays_on_its_side() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Reshape can draw a loop the other way and leave the rest of the line as it ran. Only a label on what it turned
+/// round changes sides, not one on a stem it cut on the way. (On a leg it gave a vertex too, nothing tells for
+/// certain, and the label keeps its side as the line runs.)
+#[test]
+fn reshaping_a_loop_the_other_way_turns_only_the_labels_on_it() {
+    let trail = json!([[0, 0], [10, 0], [14, 6], [18, 0], [10, 0], [10, -10]]);
+    let from_the_stem = json!([[8, 0], [10, 0], [18, 0], [14, 6], [10, 0], [10, -5]]);
+    let one_more_vertex = json!([[10, 0], [18, 0], [14, 6], [12, 3], [10, 0], [10, -5]]);
+    let zigzag = json!([[0, 0], [20, 0], [10, 5], [30, 5]]);
+    let mut wrong = Vec::new();
+    for (line, drawn, at, turned) in [
+        (&trail, &from_the_stem, [4.0, 0.0], false),
+        (&trail, &from_the_stem, [9.0, 0.0], false),
+        (&trail, &from_the_stem, [12.0, 3.0], true),
+        (&trail, &from_the_stem, [16.0, 3.0], true),
+        (&trail, &from_the_stem, [10.0, -2.0], false),
+        (&trail, &from_the_stem, [10.0, -8.0], false),
+        (&trail, &one_more_vertex, [4.0, 0.0], false),
+        (&trail, &one_more_vertex, [16.0, 3.0], true),
+        (&trail, &one_more_vertex, [13.0, 4.5], false),
+        (&zigzag, &json!([[0, 0], [10, 5], [20, 0], [30, 5]]), [3.0, 0.0], false),
+        (&zigzag, &json!([[0, 0], [10, 5], [20, 0], [30, 5]]), [27.0, 5.0], false),
+    ] {
+        for (side, other) in [("left", "right"), ("right", "left")] {
+            let mut s = slid_labels(std::slice::from_ref(line));
+            s.run("labels.move", &json!({"layer": "Trails", "row": 0, "to": at, "along": 0.5, "side": side})).unwrap();
+            s.run("select.rows", &json!({"layer": "Trails", "rows": [0]})).unwrap();
+            s.run("edit.reshape", &json!({"line": {"type": "LineString", "coordinates": drawn}})).unwrap();
+            let now = slid_sides(s.map().layer_by_name("Trails").unwrap());
+            if now != [if turned { other } else { side }] {
+                wrong.push(format!("{line} drawn again by {drawn}: {side} at {at:?} is {now:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
 /// Every command that changes a line's shape leaves a slid label on the side it was, as the line runs, but for
 /// one that draws the line the other way, which has it on the other: on straight and bent lines, loops, lines
 /// that go back along themselves and lines of parts that meet, with the label at each bend and between them.
