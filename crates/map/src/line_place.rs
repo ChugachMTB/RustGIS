@@ -258,6 +258,9 @@ mod tests {
         let each = |l: &Line, f: &dyn Fn(Point) -> Point| -> Line { l.iter().map(|p| f(*p)).collect() };
         let moved = |l: &Line, i: usize, to: Point| -> Line { l.iter().enumerate().map(|(k, p)| if k == i { to } else { *p }).collect() };
         let (mut same, mut turned): (Vec<(&str, Vec<Line>, Vec<Line>)>, Vec<_>) = (Vec::new(), Vec::new());
+        // Turned round in part, or edited in the same step: whether a label at each of these places changes sides.
+        type Places = Vec<(Point, bool)>;
+        let mut partly: Vec<(&str, Vec<Line>, Vec<Line>, Places)> = Vec::new();
         for line in [&bend, &trail, &ring] {
             let one = vec![line.clone()];
             same.push(("cut in its first segment", one.clone(), vec![vec![a, (4.0, 0.0)]]));
@@ -268,12 +271,15 @@ mod tests {
             for to in [(10.0, -4.0), (14.0, 0.0), (7.0, 3.0), (10.0, 9.0)] {
                 let bent = moved(line, 1, to);
                 same.push(("a corner moved", one.clone(), vec![bent.clone()]));
+                let beside = vec![((5.0, 0.0), false), ((5.0, 2.5), false)];
+                let past = if line == &trail { vec![((6.0, 7.0), true), ((7.5, 11.5), true)] } else { Vec::new() };
                 if line != &ring {
-                    turned.push(("a corner moved and turned round", one.clone(), vec![back(&bent)]));
+                    partly.push(("a corner moved and turned round", one.clone(), vec![back(&bent)], [beside, past].concat()));
                 }
             }
         }
-        turned.push(("a ring cut open and turned round", vec![ring.clone()], vec![back(&ring[1..4])]));
+        let of_ring = vec![((5.0, 0.0), false), ((10.0, 5.0), true), ((5.0, 7.5), true), ((0.0, 2.5), false)];
+        partly.push(("a ring cut open and turned round", vec![ring.clone()], vec![back(&ring[1..4])], of_ring));
         // Parts that meet: a vertex they share says nothing of the way either runs.
         let (to_b, on) = (vec![a, (4.0, 0.0), b], vec![b, (20.0, 0.0)]);
         same.push(("its part taken out", vec![on.clone(), to_b.clone()], vec![to_b.clone()]));
@@ -307,36 +313,43 @@ mod tests {
         let past_loop = [(10.0, -5.0), (10.0, -10.0)];
         let looped = [with_stem(&around), vec![past_loop[1]]].concat();
         let drawn = |stem: &[Point], around: &[Point]| vec![[stem, around, &past_loop].concat()];
-        turned.push(("two vertices put in order", vec![vec![a, (20.0, 0.0), (10.0, 5.0)]], vec![vec![a, (10.0, 5.0), (20.0, 0.0)]]));
-        turned.push(("its stem cut and the loop past it turned round", vec![looped.clone()], drawn(&[a, (8.0, 0.0)], &back(&around))));
+        let (zigzag, straight) = (vec![vec![a, (20.0, 0.0), (10.0, 5.0)]], vec![vec![a, (10.0, 5.0), (20.0, 0.0)]]);
+        partly.push(("two vertices put in order", zigzag, straight, vec![((5.0, 0.0), false), ((15.0, 2.5), true)]));
+        let on_loop = [((16.0, 3.0), true), ((14.0, 0.0), true), ((10.0, -2.0), false), ((10.0, -8.0), false)];
+        let cut = drawn(&[a, (8.0, 0.0)], &back(&around));
+        let places = [vec![((4.0, 0.0), false), ((9.0, 0.0), false), ((12.0, 3.0), true)], on_loop.to_vec()].concat();
+        partly.push(("its stem cut and the loop past it turned round", vec![looped.clone()], cut, places));
         let bent = [b, (18.0, 0.0), (14.0, 6.0), (12.0, 3.0), b];
-        turned.push(("a loop turned round, with a vertex more", vec![looped], drawn(&[a], &bent)));
+        let places = [vec![((5.0, 0.0), false), ((12.0, 3.0), false)], on_loop.to_vec()].concat();
+        partly.push(("a loop turned round, with a vertex more", vec![looped], drawn(&[a], &bent), places));
         // Out and back along itself.
         let out_and_back = vec![a, b, c, b, (2.0, -3.0)];
         same.push(("out and back, cut in the middle", vec![out_and_back.clone()], vec![out_and_back[..3].to_vec()]));
         same.push(("the same both ways", vec![vec![a, b, a]], vec![vec![a, b, a]]));
 
         let mut wrong = Vec::new();
-        for (cases, kept) in [(&same, true), (&turned, false)] {
+        let mut check = |what: &str, was: &[Line], now: &[Line], along: f64, changes: bool| {
+            let at = share_on_line(was, along).unwrap().point;
+            for (side, other) in [(LineSide::Left, LineSide::Right), (LineSide::Right, LineSide::Left)] {
+                let expected = if changes { other } else { side };
+                if (LinePlace { along, side }).followed(at, was, now).map(|p| p.side) != Some(expected) {
+                    wrong.push(format!("{what}: {side:?} at {at:?}"));
+                }
+            }
+        };
+        for (cases, changes) in [(&same, false), (&turned, true)] {
             for (what, was, now) in cases {
-                let first: f64 =
-                    share_on_line(was, 1.0).map(|_| was[0].windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum()).unwrap();
-                let all: f64 = was.iter().flat_map(|l| l.windows(2)).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+                let long =
+                    |l: &[Line]| -> f64 { l.iter().flat_map(|l| l.windows(2)).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum() };
                 for k in 0..=10 {
                     // Along the first part, short of where the next begins.
-                    let along = f64::from(k) / 10.0 * first / all * 0.999;
-                    let on = share_on_line(was, along).unwrap();
-                    let at = on.point;
-                    // Of a line turned round and edited in one step, a segment that was edited itself says nothing.
-                    let [from, to] = on.ends;
-                    let there = now.iter().any(|l| l.windows(2).any(|s| s == [to, from]));
-                    for (side, other) in [(LineSide::Left, LineSide::Right), (LineSide::Right, LineSide::Left)] {
-                        let expected = if kept || !there { side } else { other };
-                        if (LinePlace { along, side }).followed(at, was, now).map(|p| p.side) != Some(expected) {
-                            wrong.push(format!("{what}: {side:?} at {along:.3}"));
-                        }
-                    }
+                    check(what, was, now, f64::from(k) / 10.0 * long(&was[..1]) / long(was) * 0.999, changes);
                 }
+            }
+        }
+        for (what, was, now, places) in &partly {
+            for (at, changes) in places {
+                check(what, was, now, nearest_on_line(was, *at, None, 0.0).unwrap().share, *changes);
             }
         }
         assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());

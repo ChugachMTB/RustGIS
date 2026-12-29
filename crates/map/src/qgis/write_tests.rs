@@ -1766,7 +1766,8 @@ fn label_settings_left_out_are_said() {
     assert!(has(LossCode::DroppedQgisExport, "its label settings QGIS has no setting for (viewing distances, two lines"), "{said:?}");
     assert!(has(LossCode::DroppedQgisExport, "its label settings other places tried round a point, every label drawn"), "{said:?}");
     assert!(has(LossCode::DroppedQgisExport, "its labels moved by hand"), "{said:?}");
-    assert!(said.iter().any(|(_, t)| t.contains("moved freely by hand")), "{said:?}");
+    let none = said.iter().find(|(_, t)| t.starts_with("its label settings QGIS has no setting for")).unwrap();
+    assert!(none.1.contains("labels moved freely by hand"), "{said:?}");
     assert!(has(LossCode::ApproximatedQgisExport, "how much its labels keep off its features"), "{said:?}");
     assert!(has(LossCode::ApproximatedQgisExport, "its label text by the expression"), "{said:?}");
     assert!(has(LossCode::ApproximatedQgisExport, "label offsets of labels QGIS doesn't offset"), "{said:?}");
