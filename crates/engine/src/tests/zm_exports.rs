@@ -1250,7 +1250,10 @@ fn discarded_flips_leave_labels_on_their_side() {
     let bent = Geometry::Line(vec![vec![Coord::new(10.0, 1.0), Coord::new(4.0, 0.0), Coord::new(0.0, 0.0)]]);
     s.map_mut().layer_mut(id).unwrap().dataset.features.set_geometry(0, Some(bent), &mut ZmDrops::default());
     s.run("gpkg.discardEdits", &json!({"layer": "T"})).unwrap();
-    assert_eq!(lines(&s), was);
+    for (now, was) in lines(&s).iter().zip(&was) {
+        assert_eq!(now["side"], was["side"]);
+        assert!((now["along"].as_f64().unwrap() - was["along"].as_f64().unwrap()).abs() < 1e-9, "{now} {was}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 

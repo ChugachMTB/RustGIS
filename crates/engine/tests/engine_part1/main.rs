@@ -17392,6 +17392,47 @@ fn flip_line_leaves_a_label_moved_along_it_where_it_is() {
     assert_eq!(moved(&s), before);
 }
 
+/// Whatever command draws a line the other way or edits it, its label stays on its side on the ground;
+/// one the same step then moved is where that put it.
+#[test]
+fn a_line_changed_by_any_command_keeps_its_slid_label() {
+    let mut s = Session::new(Project::default());
+    s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
+    let line = |c: Value| json!({"type": "LineString", "coordinates": c});
+    s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line(json!([[0, 0], [10, 0]])), "attributes": {"name": "Ridge"}}))
+        .unwrap();
+    s.run("labels.placement", &json!({"layer": "Trails", "position": "curved"})).unwrap();
+    s.run("labels.move", &json!({"layer": "Trails", "row": 0, "along": 0.25, "side": "left"})).unwrap();
+    let kept = |s: &Session| {
+        let m = s.map().layer_by_name("Trails").unwrap().labels.default.moved[0];
+        assert!((m.at[0] - 2.5).abs() < 1e-9, "{m:?}");
+        let line = json!(m.line);
+        ((line["along"].as_f64().unwrap() * 1e6).round() / 1e6, line["side"].as_str().unwrap().to_owned())
+    };
+    let was = |along: f64, side: &str| (along, side.to_owned());
+    s.run("data.archive", &json!({"layer": "Trails"})).unwrap();
+    let before = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs_f64() - 0.001;
+    s.run("select.rows", &json!({"layer": "Trails", "rows": [0]})).unwrap();
+    s.run("edit.flip", &Value::Null).unwrap();
+    assert_eq!(kept(&s), was(0.75, "right"));
+    s.run("data.archiveRestore", &json!({"layer": "Trails", "time": before})).unwrap();
+    assert_eq!(kept(&s), was(0.25, "left"), "restored");
+    for (shape, place) in [
+        (json!([[10, 0], [0, 0]]), was(0.75, "right")),
+        (json!([[0, 0], [10, 0]]), was(0.25, "left")),
+        (json!([[0, 0], [50, 0]]), was(0.05, "left")),
+    ] {
+        s.run("edit.setGeometry", &json!({"layer": "Trails", "row": 0, "geometry": line(shape.clone())})).unwrap();
+        assert_eq!(kept(&s), place, "{shape}");
+    }
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(kept(&s), was(0.25, "left"), "undone");
+    let script = "edit.flip {}\nlabels.move {\"layer\": \"Trails\", \"row\": 0, \"along\": 0.75, \"side\": \"left\"}\n";
+    s.run("select.rows", &json!({"layer": "Trails", "rows": [0]})).unwrap();
+    s.run("script.run", &json!({"script": script})).unwrap();
+    assert_eq!(kept(&s), was(0.75, "left"), "moved by the script");
+}
+
 /// A label moved along its line becomes an annotation beside the line, where the map drew it, and
 /// says so; while its class places labels otherwise, its place on the line isn't used.
 #[test]
@@ -17408,7 +17449,7 @@ fn a_label_moved_along_its_line_converts_where_it_is_drawn() {
         s.run("layer.zoomTo", &json!({"layer": "Trails"})).unwrap();
         let mark = s.notice_mark();
         s.run("labels.convert", &json!({"layer": "Trails"})).unwrap();
-        let said = s.notices_since(mark).iter().any(|n| n.text.contains("moved along their lines"));
+        let said = s.notices_since(mark).iter().any(|n| n.text.contains("moved along their lines are now upright points where they were"));
         assert_eq!(said, beside, "{position}");
         let l = s.map().layer_by_name("Trails Annotation").unwrap();
         let g = l.dataset.features.row(0).unwrap().geometry().unwrap().into_owned();
@@ -17443,7 +17484,11 @@ fn a_label_moved_along_an_edited_line_converts_onto_the_line() {
     layer.dataset.features.set_geometry(0, Some(north), &mut rustgis_data::ZmDrops::default());
     layer.touch_geometry();
     s.run("labels.pause", &json!({"on": true})).unwrap();
+    let mark = s.notice_mark();
     s.run("labels.convert", &json!({"layer": "Trails"})).unwrap();
+    let said: Vec<String> =
+        s.notices_since(mark).iter().map(|n| n.text.to_string()).filter(|n| n.contains("moved along their lines")).collect();
+    assert!(said.len() == 1 && said[0].contains("on those lines, not beside them"), "{said:?}");
     let l = s.map().layer_by_name("Trails Annotation").unwrap();
     let g = l.dataset.features.row(0).unwrap().geometry().unwrap().into_owned();
     let rustgis_data::Geometry::Point(at) = l.dataset.geometry_to_lonlat(&g).unwrap().into_owned() else { panic!("a point") };

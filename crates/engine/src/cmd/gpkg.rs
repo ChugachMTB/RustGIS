@@ -594,8 +594,7 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
         notes.extend(l.removed_source_fields_note(&dataset.fields).map(rustgis_data::loss::Note::plain));
         l.keep_field_settings(&mut dataset.fields);
         dataset.crs_block = rustgis_data::crs_block::CrsBlock::read_again(l.dataset.crs_block.as_ref(), dataset.crs_block.take());
-        let was = std::mem::replace(&mut l.dataset, dataset);
-        super::labels::follow_reversed_lines(l, &was);
+        l.dataset = dataset;
         l.gpkg = Some(baseline);
         l.selection.clear();
         l.touch_geometry();

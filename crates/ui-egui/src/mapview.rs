@@ -13,8 +13,9 @@ use rustgis_engine::geom::{
     Coord, Extent, geodesic_length_m, geodesic_ring_area_m2, geodesic_ring_perimeter_m, wgs84_length_m, wgs84_ring_perimeter_area_m2,
 };
 use rustgis_engine::map::layout::TextAlign;
-use rustgis_engine::map::line_place::{LinePlace, nearest_on_line, share_on_line};
+use rustgis_engine::map::line_place::{LinePlace, OnLine, leg_there, share_on_line};
 use rustgis_engine::map::projection::Flat;
+use rustgis_engine::map::symbology::MovedLabel;
 use rustgis_engine::map::{Camera, Globe, Projection};
 use rustgis_engine::render::rustgis_tiles::Unfinished;
 use rustgis_engine::render::rustgis_tiles::{address::Reach, cache};
@@ -574,6 +575,8 @@ pub struct MapView {
     /// The label last slid along its line, which the arrow keys then move: the project and the map
     /// it was in, and its layer, feature and class.
     slid_label: Option<((u64, u64), u32, u64, String)>,
+    /// Its text's size as last drawn (points), for an arrow pressed while the map is being drawn again.
+    slid_size: f32,
     sketch: Vec<Coord>,
     sketch_class: Option<crate::annotation_classes::SketchClass>,
     selection_gesture: Option<SelectionGesture>,
@@ -777,6 +780,7 @@ impl Default for MapView {
             drag: None,
             moving_label: None,
             slid_label: None,
+            slid_size: 0.0,
             sketch: Vec::new(),
             sketch_class: None,
             selection_gesture: None,
@@ -3080,6 +3084,22 @@ fn labelled_line(app: &RustGisApp, layer: u32, feature: u64, class: &str) -> Opt
 }
 
 impl LabelledLine {
+    /// Where label `m`, kept on it, is on `runs` ([`LabelledLine::on_screen`]).
+    fn place_of(&self, app: &RustGisApp, rect: Rect, runs: &[Vec<(f64, f64)>], m: &MovedLabel) -> Option<OnLine> {
+        let screen = |c: Coord| lonlat_to_screen(app, rect, c).map(|p| p - rect.min).map(|p| (f64::from(p.x), f64::from(p.y)));
+        let way = || rustgis_engine::render::way_on_screen(&self.parts, m, screen);
+        leg_there(runs, screen(Coord::new(m.at[0], m.at[1]))?, m.line?.along, 0.5, way)
+    }
+
+    /// The longitude and latitude at `point` of its runs on the screen, where they run `way`, and the share
+    /// of the whole line there.
+    fn on_ground(&self, app: &RustGisApp, rect: Rect, point: (f64, f64), way: (f64, f64), along: f64) -> Option<(Coord, f64)> {
+        let ground = |x: f64, y: f64| screen_to_lonlat(app, rect, rect.min + vec2(x as f32, y as f32));
+        let at = ground(point.0, point.1)?;
+        let ahead = ground(point.0 + way.0, point.1 + way.1).unwrap_or(at);
+        Some((at, rustgis_engine::render::share_on_ground(&self.parts, at, ahead, along).unwrap_or(along)))
+    }
+
     /// Its runs as the map shows them (from the view's corner), cut where they go out of sight: over
     /// the globe's edge, or behind a tilted view's camera.
     fn on_screen(&self, app: &RustGisApp, rect: Rect) -> Vec<Vec<(f64, f64)>> {
@@ -3142,10 +3162,17 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
         return false;
     }
     let drawn = |(l, id, c)| (l, id) == (layer, feature) && label_class_name(app, l, c).is_some_and(|c| c == class);
-    let Some(size) = app.map.labels.iter().find(|l| l.collide.source.is_some_and(drawn)).map(|l| l.size) else { return false };
+    // (Drawn before the last change, the labels name their classes by the places those had then.)
+    if app.map.key.is_some_and(|key| key.rev == app.session.revision) {
+        let Some(size) = app.map.labels.iter().find(|l| l.collide.source.is_some_and(drawn)).map(|l| l.size) else { return false };
+        app.map.slid_size = size;
+    }
+    let size = app.map.slid_size;
     let of = app.session.map().layer(layer).and_then(|l| l.labels.class(&class)).filter(|c| c.placement.along_line());
-    let Some(([x, y], line)) = of.and_then(|c| c.moved_label(feature)).and_then(|m| Some((m.at, m.line?))) else { return false };
-    let Some(at) = lonlat_to_screen(app, rect, Coord::new(x, y)).filter(|p| rect.contains(*p)) else { return false };
+    let Some((kept, line)) = of.and_then(|c| c.moved_label(feature)).and_then(|m| Some((*m, m.line?))) else { return false };
+    if lonlat_to_screen(app, rect, Coord::new(kept.at[0], kept.at[1])).is_none_or(|p| !rect.contains(p)) {
+        return false;
+    }
     let pressed = |key| mine(key) && ui.input(|i| i.key_pressed(key));
     let way = |less, more| f64::from(i8::from(pressed(more)) - i8::from(pressed(less)));
     let (dx, dy) = (way(egui::Key::ArrowLeft, egui::Key::ArrowRight), way(egui::Key::ArrowUp, egui::Key::ArrowDown));
@@ -3153,14 +3180,14 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
         return true;
     }
     // (Its row is looked for only as a key goes down or repeats, not on every frame one is held.)
-    let Some(parts) = labelled_line(app, layer, feature, &class).map(|l| l.on_screen(app, rect)) else { return false };
+    let Some(labelled) = labelled_line(app, layer, feature, &class) else { return false };
+    let parts = labelled.on_screen(app, rect);
     let length: f64 = parts.iter().flat_map(|p| p.iter().zip(p.iter().skip(1))).map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1)).sum();
     let step = f64::from(size) * 1.33 / 4.0 / length;
     // Round a loop's start; any other line's label stops at its ends.
     let looped = matches!(parts.as_slice(), [part] if part.first() == part.last());
     let there = |share: f64| share_on_line(&parts, if looped && !(0.0..=1.0).contains(&share) { share.rem_euclid(1.0) } else { share });
-    let at = at - rect.min;
-    let on = nearest_on_line(&parts, (f64::from(at.x), f64::from(at.y)), Some(line.along), 0.5);
+    let on = labelled.place_of(app, rect, &parts, &kept);
     let Some((here, (back, ahead))) = on.and_then(|on| Some((on.share, there(on.share - step).zip(there(on.share + step))?))) else {
         return true;
     };
@@ -3171,8 +3198,8 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     if on.share == here || forward.abs() <= 1e-3 * east.hypot(south) {
         return true;
     }
-    if let Some(to) = screen_to_lonlat(app, rect, rect.min + vec2(on.point.0 as f32, on.point.1 as f32)) {
-        let p = json!({"layer": layer, "class": class, "feature": feature, "to": [to.x, to.y], "along": on.share, "side": line.side});
+    if let Some((to, along)) = labelled.on_ground(app, rect, on.point, on.way, on.share) {
+        let p = json!({"layer": layer, "class": class, "feature": feature, "to": [to.x, to.y], "along": along, "side": line.side});
         let _ = app.run_said("labels.move", p);
     }
     true
@@ -4576,11 +4603,17 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             {
                 l.text = text;
             }
+            let along = labelled_line(app, layer, feature, &class);
+            // Its place as the map shows its line now, by which the drag keeps to its leg.
+            let place = of.and_then(|c| c.moved_label(feature)).zip(along.as_ref()).and_then(|(m, line)| {
+                let on = line.place_of(app, rect, &line.on_screen(app, rect), m)?;
+                Some(LinePlace { along: on.share, side: m.line?.side })
+            });
             app.map.moving_label = Some(MovingLabel {
-                along: labelled_line(app, layer, feature, &class),
+                along,
                 slides: false,
                 free: of.is_some_and(|c| c.move_freely),
-                place: of.and_then(|c| c.moved_label(feature)?.line),
+                place,
                 alt: false,
                 alt_off: f64::NEG_INFINITY,
                 label: l,
@@ -4728,12 +4761,20 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 .as_ref()
                 .map(|s| vec2(s.point.0 as f32, s.point.1 as f32))
                 .or(moved.as_ref().filter(|_| !slides).map(|l| vec2(l.x, l.y)));
-            let to = at.and_then(|at| screen_to_lonlat(app, rect, rect.min + at));
+            let mut to = at.and_then(|at| screen_to_lonlat(app, rect, rect.min + at));
+            // On its line, that place's share of the line on the ground, not of what is in view.
+            let held = app.map.moving_label.as_ref().and_then(|m| m.along.as_ref());
+            if let Some((s, line)) = slid.as_mut().zip(held)
+                && let Some((there, along)) = line.on_ground(app, rect, s.point, s.way, s.line.along)
+            {
+                (to, s.line.along) = (Some(there), along);
+            }
             // Over a tilted map's sky or past the globe's edge there is no place to keep it at.
             if moved.is_some() && to.is_none() {
                 app.session.notify(tl!("No place there to move the label to; it stays where it was."), true);
             }
             if let (Some(c), Some(m)) = (to, app.map.moving_label.take()) {
+                app.map.slid_size = slid.as_ref().map_or(0.0, |s| s.label.size);
                 let line = slid.map(|s| s.line);
                 let (along, side) = (line.map(|l| l.along), line.map(|l| l.side));
                 let to = json!({"layer": m.layer, "class": m.class, "feature": m.feature, "to": [c.x, c.y], "along": along, "side": side});
@@ -11168,7 +11209,7 @@ mod tests {
             let line = [Coord::new(-60.0, 50.0), Coord::new(60.0, 50.0)];
             let runs = rustgis_engine::render::globe_line_on_screen(&globe(h.state(), rect).unwrap(), &line);
             let p = p - rect.min;
-            nearest_on_line(&runs, (f64::from(p.x), f64::from(p.y)), None, 0.0).unwrap().point
+            rustgis_engine::map::line_place::nearest_on_line(&runs, (f64::from(p.x), f64::from(p.y)), None, 0.0).unwrap().point
         };
         let dropped = ridge(&mut h);
         let (want, got) = (on_arc(&h, from + by), on_arc(&h, dropped));
@@ -11177,6 +11218,98 @@ mod tests {
         h.step();
         let nudged = ridge(&mut h);
         assert!(nudged.x < dropped.x && nudged.x > dropped.x - 10.0, "{dropped:?} {nudged:?}");
+    }
+
+    /// On a line that goes out and comes back, a label keeps its leg and its side, and that share of the
+    /// whole line, where the globe hides the line's start or a tilted view stretches its near part.
+    #[test]
+    fn a_slid_label_keeps_its_leg_where_the_view_changes_the_lines_lengths() {
+        let globe: (&[[f64; 2]], _, _, _) =
+            (&[[-150.0, 0.0], [-60.0, 0.0], [40.0, 0.0], [0.0, 0.0]], "map.projection", json!({"type": "globe"}), 230.0);
+        let tilted: (&[[f64; 2]], _, _, _) = (&[[2.0, -8.0], [2.0, 6.0], [2.0, 0.0]], "map.setPitch", json!({"pitch": 60}), 20.0);
+        for (i, (line, view, how, _)) in [globe, tilted].into_iter().enumerate() {
+            let along = [0.739, 0.5][i];
+            let mut h = trail_harness(line);
+            h.state_mut().run(view, how).unwrap();
+            let extent = [json!([-60, -50, 60, 50]), json!([-4, -4, 8, 8])][i].clone();
+            h.state_mut().run("map.zoomToExtent", json!({"extent": extent})).unwrap();
+            h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
+            let on_left = |h: &mut TestUi<'_>| {
+                let at = ridge(h);
+                let kept = ridge_moved(h).unwrap();
+                let on = lonlat_to_screen(h.state(), h.state().map.view_rect.unwrap().0, Coord::new(kept.at[0], kept.at[1])).unwrap();
+                // (Out east on the globe, out north on the tilted map: left of the way out is up, or west.)
+                (if i == 0 { at.y < on.y } else { at.x < on.x }, kept.line.unwrap())
+            };
+            assert!(on_left(&mut h).0, "placed");
+            let (by, key) = [(vec2(12.0, 0.0), egui::Key::ArrowLeft), (vec2(0.0, -12.0), egui::Key::ArrowDown)][i];
+            drag_ridge(&mut h, by, egui::Modifiers::NONE);
+            let (left, dragged) = on_left(&mut h);
+            assert!(
+                left && dragged.side == LineSide::Left && dragged.along > along && dragged.along < along + 0.08,
+                "dragged: {dragged:?}"
+            );
+            h.key_press(key);
+            h.step();
+            let (left, nudged) = on_left(&mut h);
+            assert!(
+                left && nudged.side == LineSide::Left && nudged.along < dragged.along && nudged.along > along - 0.03,
+                "nudged: {nudged:?}"
+            );
+        }
+    }
+
+    /// Dropped in a tilted view, a label is drawn where the drag showed it.
+    #[test]
+    fn a_label_dropped_in_a_tilted_view_is_where_it_was_shown() {
+        for pitch in [60, 80] {
+            for position in ["curved", "parallel"] {
+                let mut h = trail_harness(&[[-2.0, 2.0], [6.0, 2.0]]);
+                h.state_mut().run("labels.placement", json!({"layer": "Trails", "position": position, "lineOffset": 8})).unwrap();
+                h.state_mut().run("map.setPitch", json!({"pitch": pitch})).unwrap();
+                let from = ridge(&mut h);
+                drag_ridge(&mut h, vec2(50.0, 0.0), egui::Modifiers::NONE);
+                let to = ridge(&mut h);
+                assert!((to.x - from.x - 50.0).abs() < 2.0 && (to.y - from.y).abs() < 2.0, "{pitch} {position}: {from:?} {to:?}");
+            }
+        }
+    }
+
+    /// An arrow pressed as soon as the label classes are put in another order still steps by its own label's size.
+    #[test]
+    fn an_arrow_steps_by_its_own_labels_size_as_classes_are_reordered() {
+        let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+        h.state_mut().run("labels.class.add", json!({"layer": "Trails", "name": "Small", "where": "name = 'Ridge'"})).unwrap();
+        h.state_mut().run("labels.placement", json!({"layer": "Trails", "class": "Small", "position": "curved"})).unwrap();
+        h.state_mut().run("labels.class.add", json!({"layer": "Trails", "name": "Large", "where": "name = 'Ridge'"})).unwrap();
+        h.state_mut().run("labels.placement", json!({"layer": "Trails", "class": "Large", "position": "above"})).unwrap();
+        let id = h.state().session.map().layer_by_name("Trails").unwrap().id;
+        for c in &mut h.state_mut().session.map_mut().layer_mut(id).unwrap().labels.classes {
+            c.field = "name".into();
+            c.show_all = true;
+            c.size = if c.name == "Small" { 8.0 } else { 40.0 };
+        }
+        let at = |h: &TestUi<'_>| {
+            let m = h.state().session.map().layer(id).unwrap().labels.class("Small").unwrap().moved_label(1).copied().unwrap();
+            lonlat_to_screen(h.state(), h.state().map.view_rect.unwrap().0, Coord::new(m.at[0], m.at[1])).unwrap().x
+        };
+        h.state_mut().run("labels.move", json!({"layer": id, "class": "Small", "row": 0, "along": 0.5, "side": "right"})).unwrap();
+        ridge(&mut h);
+        let small = h.state().map.labels.iter().find(|l| (l.size - 8.0).abs() < 0.1).cloned().expect("drawn");
+        let from = h.state().map.view_rect.unwrap().0.min + vec2(small.x, small.y);
+        selection_pointer(&mut h, from, None, egui::Modifiers::NONE);
+        selection_pointer(&mut h, from, Some(true), egui::Modifiers::NONE);
+        for i in 1..=6 {
+            selection_pointer(&mut h, from + vec2(i as f32 * 3.0, 0.0), None, egui::Modifiers::NONE);
+        }
+        selection_pointer(&mut h, from + vec2(18.0, 0.0), Some(false), egui::Modifiers::NONE);
+        ridge(&mut h);
+        let was = at(&h);
+        h.state_mut().run("labels.class.move", json!({"layer": id, "class": "Large", "to": 0})).unwrap();
+        h.key_press(egui::Key::ArrowRight);
+        h.step();
+        let step = at(&h) - was;
+        assert!((step - 8.0 * 1.33 / 4.0).abs() < 0.3, "{step}");
     }
 
     /// In a tilted view a label slides along a line that runs on behind the camera.

@@ -574,8 +574,10 @@ struct Built {
     view_size: (f64, f64),
     cut: usize,
     flattened: usize,
-    /// Labels moved along their lines, made upright beside them.
+    /// Labels moved along their lines, made upright beside them; and of those, the ones the view didn't
+    /// place, on their lines instead.
     unslid: usize,
+    unslid_onto: usize,
     repeated: usize,
     not_placed: usize,
     kept_callouts: usize,
@@ -1750,24 +1752,32 @@ fn on_plane(c: Coord) -> (f64, f64) {
     (m.x, m.y)
 }
 
-/// Keeps each label moved along one of `l`'s lines on its side where that line runs the other way than
-/// in `was`: its edits discarded, a flip among them.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn follow_reversed_lines(l: &mut Layer, was: &Dataset) {
+/// Keeps each label moved along one of `l`'s lines where it is when a command changed that line in the
+/// layer as it `was`, whatever command it is: a line now drawn the other way (a flip taken back by
+/// Restore From Archive or a discard, or come home with an offline copy) has it on its other side. A label
+/// the command moved or turned itself is as that left it.
+pub(crate) fn keep_on_edited_lines(was: &Layer, l: &mut Layer) {
+    let as_it_was = |class: &str, m: &rustgis_map::symbology::MovedLabel| {
+        m.line.is_some() && was.labels.class(class).and_then(|c| c.moved_label(m.id)) == Some(m)
+    };
     let slid: std::collections::HashSet<u64> =
-        l.labels.in_order().flat_map(|c| &c.moved).filter(|m| m.line.is_some()).map(|m| m.id).collect();
+        l.labels.in_order().flat_map(|c| c.moved.iter().filter(|m| as_it_was(&c.name, m)).map(|m| m.id)).collect();
     if slid.is_empty() {
         return;
     }
     let lines = |ds: &Dataset| -> std::collections::HashMap<u64, Vec<Vec<(f64, f64)>>> {
-        let rows = ds.features.rows().filter(|f| slid.contains(&f.id()));
+        let rows = ds.features.rows().filter(|f| slid.contains(&f.id())).take(slid.len());
         rows.filter_map(|f| Some((f.id(), line_on_plane(ds, f.geometry()?.as_ref())?))).collect()
     };
-    let old = lines(was);
-    for (id, now) in lines(&l.dataset) {
-        if old.get(&id).is_some_and(|was| rustgis_map::line_place::runs_back(was, &now)) {
-            for c in l.labels.classes.iter_mut().chain(std::iter::once(&mut l.labels.default)) {
-                c.flip_moved_label(id);
+    let (old, now) = (lines(&was.dataset), lines(&l.dataset));
+    for c in l.labels.classes.iter_mut().chain(std::iter::once(&mut l.labels.default)) {
+        let name = c.name.clone();
+        for m in c.moved.iter_mut().filter(|m| as_it_was(&name, m)) {
+            if let (Some(old), Some(now), Some(line)) = (old.get(&m.id), now.get(&m.id), m.line)
+                && old != now
+                && let Some(line) = line.followed(on_plane(Coord::new(m.at[0], m.at[1])), old, now)
+            {
+                m.line = Some(line);
             }
         }
     }
@@ -2393,8 +2403,8 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
     // Labels along lines made upright points on them (not those moved by hand), and of them those
     // whose class repeats along lines (each converted once), said once each.
     let (mut flattened, mut repeated) = (0usize, 0usize);
-    // And labels moved along their lines, made upright where they were.
-    let mut unslid = 0usize;
+    // And labels moved along their lines, made upright where they were, or not drawn, on their lines.
+    let (mut unslid, mut unslid_onto) = (0usize, 0usize);
     for (on, name, kind) in
         [(size_field, "SIZE", FieldType::Double), (by_color, "COLOR", FieldType::Text), (by_angle, "ANGLE", FieldType::Double)]
     {
@@ -2580,6 +2590,7 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
             let flat = moved_to.is_none() && along_line;
             flattened += usize::from(flat && slid.is_none());
             unslid += usize::from(slid.is_some());
+            unslid_onto += usize::from(slid.is_some() && !sites.contains_key(&(ft.id(), i)));
             repeated += usize::from(flat && slid.is_none() && class.repeat.is_some());
             if let (Some(put), Some(new)) = (put, ds.features.rows().next_back()) {
                 moved.push((i, new.id(), put));
@@ -2674,6 +2685,7 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         cut,
         flattened,
         unslid,
+        unslid_onto,
         repeated,
         not_placed,
         kept_callouts,
@@ -2703,6 +2715,7 @@ fn land(s: &mut Session, id: u32, built: Built) -> Result<(Value, u32), String> 
         cut,
         flattened,
         unslid,
+        unslid_onto,
         repeated,
         not_placed,
         kept_callouts,
@@ -2727,10 +2740,16 @@ fn land(s: &mut Session, id: u32, built: Built) -> Result<(Value, u32), String> 
             [("name", ds.name.clone().into()), ("n", flattened.to_string().into())],
         )
     });
-    let unslid_note = (unslid > 0).then(|| {
+    let unslid_note = (unslid > unslid_onto).then(|| {
         NoticeText::format(
-            "{name}: {n} label(s) moved along their lines made upright points where they were, no longer laid along the line",
-            [("name", ds.name.clone().into()), ("n", unslid.to_string().into())],
+            "{name}: {n} label(s) moved along their lines are now upright points where they were, no longer laid along the line",
+            [("name", ds.name.clone().into()), ("n", (unslid - unslid_onto).to_string().into())],
+        )
+    });
+    let unslid_onto_note = (unslid_onto > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} label(s) moved along their lines weren't drawn (outside the view, or labels not placed) and are now upright points on those lines, not beside them",
+            [("name", ds.name.clone().into()), ("n", unslid_onto.to_string().into())],
         )
     });
     let repeated_note = (repeated > 0).then(|| {
@@ -2836,7 +2855,7 @@ fn land(s: &mut Session, id: u32, built: Built) -> Result<(Value, u32), String> 
     if let Some(note) = callouts_kept_note {
         s.notify_text(note, false);
     }
-    for note in [flattened_note, unslid_note, repeated_note].into_iter().flatten() {
+    for note in [flattened_note, unslid_note, unslid_onto_note, repeated_note].into_iter().flatten() {
         s.notify_text(note, false);
     }
     if let Some(note) = astray_note {

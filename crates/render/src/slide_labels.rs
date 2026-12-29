@@ -1,7 +1,9 @@
 //! A line's label (Curved or Parallel) moved along it by hand (the Move Label tool): beside the line at the place
 //! chosen, on the side chosen, drawn whatever the line does there.
 use crate::{LabelGlyph, PlacedLabel, line_labels, text};
-use rustgis_map::line_place::{LinePlace, LineSide, OnLine, nearest_on_line};
+use rustgis_geom::{Coord, lonlat_to_merc_unclamped, merc_to_lonlat};
+use rustgis_map::line_place::{LinePlace, LineSide, OnLine, leg_there, nearest_on_line};
+use rustgis_map::symbology::MovedLabel;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// How far past the line (points) the pointer goes before the name changes sides.
@@ -18,8 +20,9 @@ pub struct SlidLabel {
     /// As the map draws it there.
     pub label: PlacedLabel,
     pub line: LinePlace,
-    /// The place on the line it is beside, in the units its line was given in.
+    /// The place on the line it is beside, in the units its line was given in, and the way it runs there.
     pub point: (f64, f64),
+    pub way: (f64, f64),
     /// Beside its first and its last letter: the place on the line, and whether that end is about
     /// as far from the line as it should be.
     pub ends: Vec<((f64, f64), bool)>,
@@ -65,8 +68,33 @@ pub(crate) fn beside(
         let glyph = |(c, (dx, dy, angle)): (&str, _)| LabelGlyph { text: c.into(), dx, dy, angle };
         return Some((centre, None, chars.into_iter().zip(turns).map(glyph).collect()));
     }
-    let (x, y, angle) = line_labels::parallel_off(line.parallel(len, len, Some(at))?, off);
+    let (x, y, angle) = line.beside(len, at, off)?;
     Some(((x, y), Some(angle), Vec::new()))
+}
+
+/// A line's parts in longitude and latitude, on the web map's plane, where a label's place is kept.
+fn on_ground(parts: &[Vec<Coord>]) -> Vec<Vec<(f64, f64)>> {
+    parts.iter().map(|part| part.iter().map(|c| lonlat_to_merc_unclamped(*c)).map(|m| (m.x, m.y)).collect()).collect()
+}
+
+/// The way its line (`parts`, in longitude and latitude) runs on the screen where label `m` was kept
+/// on it: which leg it is on, where another passes ([`leg_there`]).
+pub fn way_on_screen(parts: &[Vec<Coord>], m: &MovedLabel, screen: impl Fn(Coord) -> Option<(f64, f64)>) -> Option<(f64, f64)> {
+    let at = lonlat_to_merc_unclamped(Coord::new(m.at[0], m.at[1]));
+    let on = nearest_on_line(&on_ground(parts), (at.x, at.y), Some(m.line?.along), 1.0)?;
+    let step = |d: f64| screen(merc_to_lonlat(Coord::new(on.point.0 + d * on.way.0, on.point.1 + d * on.way.1)));
+    let (a, b) = (step(-1.0)?, step(1.0)?);
+    let l = (b.0 - a.0).hypot(b.1 - a.1);
+    (l.is_finite() && l > 0.0).then(|| ((b.0 - a.0) / l, (b.1 - a.1) / l))
+}
+
+/// The share of the whole line on the ground at `at`, a place found on it as a view draws it: on the leg
+/// that runs on towards `ahead`. `along` is the share of the line in that view.
+pub fn share_on_ground(parts: &[Vec<Coord>], at: Coord, ahead: Coord, along: f64) -> Option<f64> {
+    let (a, b) = (lonlat_to_merc_unclamped(at), lonlat_to_merc_unclamped(ahead));
+    let l = (b.x - a.x).hypot(b.y - a.y);
+    let way = (l.is_finite() && l > 0.0).then(|| ((b.x - a.x) / l, (b.y - a.y) / l));
+    leg_there(&on_ground(parts), (a.x, a.y), along, 1.0, || way).map(|on| on.share)
 }
 
 /// `label` slid along its line to the place nearest `to`, `offset` points off it. `parts` are the
@@ -104,7 +132,7 @@ pub fn slide_label(
     let ends = letters.into_iter().filter_map(end).collect();
     let mut label = PlacedLabel { x, y, angle, glyphs, ..label.clone() };
     (label.collide.callout, label.collide.underline, label.collide.callout_anchor) = (None, None, None);
-    Some(SlidLabel { label, line: LinePlace { along: on.share, side }, point: on.point, ends })
+    Some(SlidLabel { label, line: LinePlace { along: on.share, side }, point: on.point, way: on.way, ends })
 }
 
 #[cfg(test)]
@@ -188,6 +216,14 @@ mod tests {
         assert!((right.label.angle.unwrap().abs() - std::f32::consts::FRAC_PI_2).abs() < 1e-3 && right.label.x > 200.0 + OFF);
         assert!(at(LineSide::Right, (100.0, 0.0)).label.y > OFF);
         assert!(above.ends.iter().chain(&right.ends).all(|(_, even)| *even), "{:?} {:?}", above.ends, right.ends);
+    }
+
+    /// A straight name outside a bend sharper than it is long is beside the bend, not back along its legs.
+    #[test]
+    fn a_straight_name_clears_a_sharp_bend() {
+        let bend = [(0.0, 0.0), (200.0, 0.0), (200.0, 8.0), (0.0, 8.0)];
+        let s = slide_label(&label("Newton", 260.0, 4.0), &[bend.to_vec()], (OFF, false), None, (260.0, 4.0)).unwrap();
+        assert!(s.label.x > 203.0 && s.label.x < 225.0 && (s.label.y - 4.0).abs() < 1.0, "{:?}", s.label);
     }
 
     /// A loop has no ends: a name slides across the place it was drawn from as anywhere else.

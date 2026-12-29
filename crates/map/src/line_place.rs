@@ -27,6 +27,15 @@ impl LinePlace {
         };
         LinePlace { along: 1.0 - self.along, side }
     }
+
+    /// The same place, kept at `at`, once its line, which `was`, is `now`: on the leg there that runs the
+    /// way its own did, or where the line now runs back, on the other side as it runs.
+    pub fn followed(self, at: (f64, f64), was: &[Vec<(f64, f64)>], now: &[Vec<(f64, f64)>]) -> Option<LinePlace> {
+        let old = nearest_on_line(was, at, Some(self.along), 1.0)?;
+        let on = leg_there(now, at, self.along, 1.0, || Some(old.way))?;
+        let back = on.way.0 * old.way.0 + on.way.1 * old.way.1 < 0.0;
+        Some(LinePlace { along: on.share, side: if back { self.reversed().side } else { self.side } })
+    }
 }
 
 /// A place on a line of one or more parts, in whatever plane its points are given.
@@ -38,8 +47,10 @@ pub struct OnLine {
     /// How far along all the parts, as a share.
     pub share: f64,
     pub point: (f64, f64),
-    /// How far to the line's left the point looked for is (y down, as on a screen).
+    /// How far the point looked for is to the line's left (y down, as on a screen).
     pub left: f64,
+    /// The way the line runs there, of length 1.
+    pub way: (f64, f64),
 }
 
 type Point = (f64, f64);
@@ -61,9 +72,8 @@ fn segments(parts: &[Vec<Point>]) -> Option<(Vec<(usize, f64, f64, Point, Point)
     (total.is_finite() && total > 0.0).then_some((out, total))
 }
 
-/// The place on the line nearest `to`. With `along`, of its legs no more than `same` further off
-/// than that, the one nearest that share of the line.
-pub fn nearest_on_line(parts: &[Vec<Point>], to: Point, along: Option<f64>, same: f64) -> Option<OnLine> {
+/// The nearest place to `to` on each of the line's segments, and how far off it is.
+fn places_near(parts: &[Vec<Point>], to: Point) -> Option<Vec<(f64, OnLine)>> {
     let (segments, total) = segments(parts)?;
     let near = segments.into_iter().map(|(part, start, before, a, b)| {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -71,27 +81,38 @@ pub fn nearest_on_line(parts: &[Vec<Point>], to: Point, along: Option<f64>, same
         let t = (((to.0 - a.0) * dx + (to.1 - a.1) * dy) / (l * l)).clamp(0.0, 1.0);
         let point = (a.0 + t * dx, a.1 + t * dy);
         let left = ((to.0 - a.0) * dy - (to.1 - a.1) * dx) / l;
-        let on = OnLine { part, at: start + t * l, share: ((before + t * l) / total).min(1.0), point, left };
+        let on = OnLine { part, at: start + t * l, share: ((before + t * l) / total).min(1.0), point, left, way: (dx / l, dy / l) };
         ((to.0 - point.0).hypot(to.1 - point.1), on)
     });
-    let near: Vec<(f64, OnLine)> = near.filter(|n| n.0.is_finite()).collect();
-    let least = near.iter().map(|n| n.0).fold(f64::INFINITY, f64::min);
-    let far = |n: &(f64, OnLine)| along.map_or(n.0, |along| (n.1.share - along).abs());
-    near.into_iter().filter(|n| along.is_none() || n.0 <= least + same).min_by(|a, b| far(a).total_cmp(&far(b))).map(|n| n.1)
+    Some(near.filter(|n| n.0.is_finite()).collect())
 }
 
-/// Whether the line `now` runs the other way than it `was`: its places lie nearer the old ones counted
-/// from its other end. (False where they say neither, as for a line out and back.)
-pub fn runs_back(was: &[Vec<Point>], now: &[Vec<Point>]) -> bool {
-    let apart = |back: bool| -> Option<f64> {
-        let places = (0..=8).map(|k| {
-            let share = f64::from(k) / 8.0;
-            let (a, b) = (share_on_line(was, share)?.point, share_on_line(now, if back { 1.0 - share } else { share })?.point);
-            Some((a.0 - b.0).hypot(a.1 - b.1))
-        });
-        places.sum()
-    };
-    apart(true).zip(apart(false)).is_some_and(|(back, same)| back < same)
+/// The place on the line nearest `to`. With `along`, of its legs no more than `same` further off
+/// than that, the one nearest that share of the line.
+pub fn nearest_on_line(parts: &[Vec<Point>], to: Point, along: Option<f64>, same: f64) -> Option<OnLine> {
+    match along {
+        Some(along) => leg_there(parts, to, along, same, || None),
+        None => places_near(parts, to)?.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|n| n.1),
+    }
+}
+
+/// The place on the line nearest `to`, where legs that run different ways may pass it (one crossing
+/// itself, or going back beside itself): of those no more than `same` further off, the one that runs
+/// most nearly `way`, which is asked for only then. Else, or with no way known, the one nearest that
+/// share `along` the line, which a view that hides or stretches part of the line measures otherwise.
+pub fn leg_there(parts: &[Vec<Point>], to: Point, along: f64, same: f64, way: impl FnOnce() -> Option<Point>) -> Option<OnLine> {
+    let mut near = places_near(parts, to)?;
+    let least = near.iter().map(|n| n.0).fold(f64::INFINITY, f64::min);
+    near.retain(|n| n.0 <= least + same);
+    let turn = |on: &OnLine, way: Point| on.way.0 * way.0 + on.way.1 * way.1;
+    let first = near.first()?.1.way;
+    if near.iter().any(|n| turn(&n.1, first) < 0.9)
+        && let Some(way) = way()
+    {
+        let most = near.iter().map(|n| turn(&n.1, way)).fold(f64::NEG_INFINITY, f64::max);
+        return near.into_iter().filter(|n| turn(&n.1, way) >= most - 0.1).min_by(|a, b| a.0.total_cmp(&b.0)).map(|n| n.1);
+    }
+    near.into_iter().min_by(|a, b| (a.1.share - along).abs().total_cmp(&(b.1.share - along).abs())).map(|n| n.1)
 }
 
 /// The place a share `along` the line (0 its start, 1 its end).
@@ -101,7 +122,8 @@ pub fn share_on_line(parts: &[Vec<Point>], along: f64) -> Option<OnLine> {
     let (part, start, before, a, b) = segments.into_iter().rev().find(|s| s.2 <= share * total)?;
     let l = (b.0 - a.0).hypot(b.1 - a.1);
     let t = ((share * total - before) / l).min(1.0);
-    Some(OnLine { part, at: start + t * l, share, point: (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)), left: 0.0 })
+    let way = ((b.0 - a.0) / l, (b.1 - a.1) / l);
+    Some(OnLine { part, at: start + t * l, share, point: (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)), left: 0.0, way })
 }
 
 #[cfg(test)]
@@ -124,19 +146,44 @@ mod tests {
         assert!(nearest_on_line(&parts, (f64::NAN, 0.0), None, 0.0).is_none());
     }
 
-    /// A line drawn the other way is told from one that isn't, edited or not, and a loop too.
+    /// Its line edited or drawn the other way, a label stays on its side of it on the ground, a loop's too.
     #[test]
-    fn a_line_drawn_the_other_way_is_told() {
+    fn a_place_follows_its_line_drawn_the_other_way() {
         let line = vec![vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], vec![(50.0, 0.0), (50.0, 20.0)]];
-        let ring = vec![(0..=12).map(|k| (f64::from(k) / 12.0 * std::f64::consts::TAU).sin_cos()).collect::<Vec<_>>()];
+        let ring =
+            vec![(0..=12).map(|k| (f64::from(k) / 12.0 * std::f64::consts::TAU).sin_cos()).map(|(x, y)| (99.0 * x, 99.0 * y)).collect()];
         let back = |l: &[Vec<Point>]| l.iter().rev().map(|p| p.iter().rev().copied().collect()).collect::<Vec<Vec<_>>>();
-        for l in [&line, &ring] {
-            assert!(runs_back(l, &back(l)) && !runs_back(l, l));
+        let kept = LinePlace { along: 0.2, side: LineSide::Left };
+        for was in [&line, &ring] {
+            let at = share_on_line(was, 0.2).unwrap().point;
+            let mut edited = was.clone();
+            *edited.last_mut().unwrap().last_mut().unwrap() = (53.0, 24.0);
+            for (now, side) in [
+                (was.clone(), LineSide::Left),
+                (edited.clone(), LineSide::Left),
+                (back(was), LineSide::Right),
+                (back(&edited), LineSide::Right),
+            ] {
+                let f = kept.followed(at, was, &now).unwrap();
+                assert_eq!(f.side, side, "{now:?}");
+                let there = share_on_line(&now, f.along).unwrap().point;
+                assert!((there.0 - at.0).hypot(there.1 - at.1) < 1e-6, "{there:?} {at:?}");
+            }
         }
-        let mut edited = line.clone();
-        edited[0][0] = (-3.0, 4.0);
-        assert!(runs_back(&line, &back(&edited)) && !runs_back(&line, &edited));
-        assert!(!runs_back(&line, &[]) && !runs_back(&[], &line));
+        assert!(kept.followed((1.0, 0.0), &line, &[]).is_none() && kept.followed((1.0, 0.0), &[], &line).is_none());
+    }
+
+    /// Where a line passes one place both ways, the way it ran there says which leg, not a share that no
+    /// longer fits: its start moved far off, or part of it out of sight.
+    #[test]
+    fn the_way_a_line_runs_tells_its_legs_apart() {
+        let there_and_back = vec![vec![(-900.0, 0.0), (100.0, 0.0), (0.0, 0.0)]];
+        let leg = |way| leg_there(&there_and_back, (50.0, 0.0), 0.9, 0.5, || way).unwrap();
+        assert!((leg(Some((1.0, 0.0))).share - 950.0 / 1100.0).abs() < 1e-9);
+        assert!((leg(Some((-1.0, 0.0))).share - 1050.0 / 1100.0).abs() < 1e-9);
+        assert_eq!(leg(None), nearest_on_line(&there_and_back, (50.0, 0.0), Some(0.9), 0.5).unwrap());
+        // (One leg there, or two that run one way: not asked for.)
+        assert!(leg_there(&there_and_back, (-50.0, 0.0), 0.9, 0.5, || unreachable!()).is_some());
     }
 
     /// Two legs beside one another: the share says which. A start moved elsewhere leaves the place.

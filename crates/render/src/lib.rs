@@ -59,7 +59,7 @@ mod text;
 mod value_mask;
 pub use label_census::{CensusLeftOut, CensusPlaced, LabelCensus, label_census};
 pub use label_line::CALLOUT_DOT;
-pub use slide_labels::{SlidLabel, slide_label};
+pub use slide_labels::{SlidLabel, share_on_ground, slide_label, way_on_screen};
 pub use text::CALLOUT_WIDTH;
 mod frame_cache;
 mod layer_meshes;
@@ -9673,7 +9673,7 @@ fn draw_frame_attempt(
                         // Whether a lock of this label needs a saved map anchor ([`LockCandidate`]).
                         let mut needs_anchor = false;
                         // Moved along its line, beside its place on that.
-                        let slid = moved.and(fid).and_then(|id| class.moved_label(id)?.line);
+                        let slid = moved.and(fid).and_then(|id| class.moved_label(id)).filter(|m| m.line.is_some());
                         if let (Some(at), Some(kept), Geometry::Line(parts)) = (moved, slid, g) {
                             // (Of a tilted view's bands, the one whose ground it is on, at its scale.)
                             if let Labels::Tilted(to, _) = &labels_to
@@ -9682,7 +9682,15 @@ fn draw_frame_attempt(
                                 continue;
                             }
                             let how = (class.line_offset * 1.33 * label_factor, class.placement == LabelPlacement::Curved);
-                            let beside = label_beside(ctx, parts, at, kept, &text, (size, spacing, face), how);
+                            let Some(line) = kept.line else { continue };
+                            let way = || {
+                                let shape = ds_ptr.features.row(row)?.geometry()?;
+                                let shape = ds_ptr.geometry_to_lonlat(&shape).ok()?;
+                                let Geometry::Line(parts) = shape.as_ref() else { return None };
+                                let there = |c| if globe.is_some() { Some(c) } else { flat.forward_checked(c) };
+                                slide_labels::way_on_screen(parts, kept, |c| ctx.screen(there(c)?))
+                            };
+                            let beside = label_beside(ctx, parts, (at, way), line, &text, (size, spacing, face), how);
                             let Some(((x, y), angle, glyphs)) = beside else { continue };
                             places.push((0, x, y, angle, glyphs));
                         } else if let Some((mx, my)) = moved {
@@ -12437,11 +12445,12 @@ fn on_bands_ground(to: &View, band: &View, at: (f64, f64)) -> bool {
 }
 
 /// A label kept beside its line by hand ([`rustgis_map::line_place`]), its place on the line drawn at
-/// `at`: on the whole line, as the view's edge isn't the line's.
+/// `at`: on the whole line, as the view's edge isn't the line's. Of legs that pass there, on the one that
+/// runs the `way` its own does.
 fn label_beside(
     ctx: &Ctx<'_>,
     parts: &[Vec<Coord>],
-    at: (f64, f64),
+    (at, way): ((f64, f64), impl FnOnce() -> Option<(f64, f64)>),
     kept: rustgis_map::line_place::LinePlace,
     name: &str,
     text: (f32, f32, text::Face),
@@ -12456,7 +12465,7 @@ fn label_beside(
         let points: Vec<_> = part.iter().map(|p| ctx.screen(*p).filter(|(x, y)| x.is_finite() && y.is_finite())).collect();
         runs.extend(points.split(Option::is_none).map(|run| run.iter().flatten().copied().collect()));
     }
-    let on = rustgis_map::line_place::nearest_on_line(&runs, at, Some(kept.along), 0.5)?;
+    let on = rustgis_map::line_place::leg_there(&runs, at, kept.along, 0.5, way)?;
     slide_labels::beside(&runs, &on, kept.side, name, text, how)
 }
 

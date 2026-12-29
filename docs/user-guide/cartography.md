@@ -1103,10 +1103,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   is about as far from the line as it should be. The arrow keys then move the last one slid by small
   steps while it is in view; click the map or leave the tool for them to pan again. It keeps its
   place on the line as the map zooms, as other parts of the line are edited or it is flipped, and
-  when the position changes between Curved and Parallel; under any other position it goes where its class puts it, and
-  back to its place on the line when that is Curved or Parallel again, unless it was dragged
-  meanwhile
-  (`labels.move={"layer": "Trails", "feature": 12, "along": 0.35, "side": "left"}`: a share of the
+  when the position changes between Curved and Parallel; under any other position it goes where its
+  class puts it, and back to its place on the line when that is Curved or Parallel again, unless it
+  was dragged meanwhile (`labels.move={"layer": "Trails", "feature": 12, "along": 0.35, "side": "left"}`: a share of the
   line from its start, and the side as the line runs).
   The command names the feature by its id (`_id` in the assistant's `read_features`) or by its
   row (`"row": 230`, the `_row` it gives), not both, and answers with the id and the label's text
@@ -1320,7 +1319,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   and says so: convert again.
   While labels are paused, or with more features and vertices in the map's vector layers than the
   free memory can draw (about 100,000 simple features are always drawn), no label is placed: each
-  one not moved by hand is at its feature's label point, with its class's offset and guide,
+  one not moved by hand is at its feature's label point, with its class's offset and guide (one moved
+  along its line is on that line),
   and the conversion says so.
   The annotation layer is held in the labelled layer's system; for a layer in
   longitude/latitude, Web Mercator or another system in degrees, in the project's coordinate
@@ -1331,7 +1331,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   A label along a line becomes an upright point at its line's middle vertex (the end of a line
   of two), which can be some way from where the label was drawn: its angle, curve, repeats and
   distance from the line are left out, and the conversion says how many, and how many of them
-  belong to a class that repeats along lines (each becomes one point).
+  belong to a class that repeats along lines (each becomes one point). One moved along its line by
+  hand becomes an upright point where it was drawn beside the line, or on the line at its place there
+  when the view didn't draw it, and the conversion says how many of each.
   A label the map draws a line from back to its feature (one a callout moved, or one moved by hand
   in a class with callouts; not one along a line, which becomes a point at its line's middle
   vertex and gets none) keeps that line: the annotation gets two number fields,

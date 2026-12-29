@@ -995,6 +995,31 @@ fn a_slid_label_stays_beside_an_arc_whose_ends_are_out_of_sight() {
     assert!(away < 20.0, "{away} from the arc: {l:?}");
 }
 
+/// On a line that goes out and comes back, a name kept on the way out stays on its side of that where the
+/// globe hides the line's start, and so measures its share of the line in sight otherwise.
+#[test]
+fn a_slid_label_keeps_its_leg_with_its_lines_start_out_of_sight() {
+    use rustgis_map::line_place::{LinePlace, LineSide};
+    let (mut map, id, view) = map_with_line(false);
+    map.projection = rustgis_map::Projection::Globe;
+    let layer = map.layer_mut(id).unwrap();
+    let line = [-150.0, -60.0, 40.0, 0.0].map(|x| Coord::new(x, 0.0)).to_vec();
+    layer.dataset.features.set_geometry(0, Some(Geometry::Line(vec![line])), &mut rustgis_data::ZmDrops::default());
+    layer.touch_geometry();
+    let feature = layer.dataset.features.row(0).unwrap().id();
+    let camera = Camera::new(Coord::new(0.0, 0.0), rustgis_geom::MERCATOR_R / 400.0);
+    map.camera = camera;
+    let view = View { width: 800.0, height: 800.0, camera, ..view };
+    for (along, side, above) in [(170.0 / 230.0, LineSide::Left, true), (210.0 / 230.0, LineSide::Left, false)] {
+        let layer = map.layer_mut(id).unwrap();
+        layer.labels.default.line_offset = 5.0;
+        layer.labels.default.move_label_along(feature, Some([20.0, 0.0]), Some(LinePlace { along, side }));
+        let r = render(&mut map, &view).unwrap();
+        let l = r.labels.iter().find(|l| l.text == "road").expect("drawn");
+        assert!((l.y < 400.0) == above && (l.y - 400.0).abs() > 3.0, "{along}: {l:?}");
+    }
+}
+
 /// In a tilted view a label slid along its line is set as one never moved is there: its letters as far
 /// apart, near the top of the view as well as at its foot.
 #[test]

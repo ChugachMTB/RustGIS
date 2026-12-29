@@ -2214,8 +2214,11 @@ fn forget_label_state_of_removed_features(before: &Project, after: &mut Project)
     for (i, m) in after.maps.iter_mut().enumerate() {
         let was = before.maps.get(i).filter(|o| o.name == m.name);
         for l in m.layers.iter_mut().filter(|l| !l.is_streamed()) {
-            if was.and_then(|o| o.layers.iter().find(|o| o.id == l.id)).is_some_and(|o| o.dataset.features.shares(&l.dataset.features)) {
-                continue;
+            if let Some(o) = was.and_then(|o| o.layers.iter().find(|o| o.id == l.id)) {
+                if o.dataset.features.shares(&l.dataset.features) {
+                    continue;
+                }
+                cmd::labels::keep_on_edited_lines(o, l);
             }
             // Bound the lookup by saved label state, not the feature count. Off-window ids stay put.
             let mut gone: std::collections::HashSet<u64> = l.labels.in_order().flat_map(|c| c.moved.iter().map(|m| m.id)).collect();

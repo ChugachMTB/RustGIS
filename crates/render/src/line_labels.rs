@@ -398,6 +398,18 @@ impl Line {
         a_to_b.is_finite().then_some(((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0, a_to_b))
     }
 
+    /// Straight text `len` points long beside the line at `at` along it, moved `off` points above itself as
+    /// it reads (negative: below), and past the line where that bends round to its side.
+    pub(super) fn beside(&self, len: f32, at: f32, off: f32) -> Option<(f32, f32, f32)> {
+        let (path, d) = self.upright(len, len, Some(at))?;
+        let (x, y, angle) = self.parallel(len, len, Some(at))?;
+        let (ux, uy) = up(angle);
+        let on = path.at(d)?;
+        let bulge = (on.0 - x) * ux + (on.1 - y) * uy;
+        let bulge = if off < 0.0 { bulge.min(0.0) } else { bulge.max(0.0) };
+        Some(parallel_off((x, y, angle), off + bulge))
+    }
+
     /// Characters `advances` wide, `gap` apart (letter spacing; both in the label's units, points ×
     /// 1.33, as its text's `size`), in turn along the line, centred `at` points along it (its middle
     /// when `None`): the label's centre, and each character's centre relative to it and angle
