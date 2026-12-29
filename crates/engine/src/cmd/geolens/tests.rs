@@ -296,6 +296,17 @@ fn labels_carry_their_field_size_colours_and_place() {
     l.labels.classes.clear();
     (l.labels.default.bold, l.labels.default.font, l.labels.default.move_freely) = (false, None, true);
     assert_eq!(kinds(&styled(l).1), [("label_style", "not published: labels moved freely by hand")]);
+    // A label moved by hand, along its line or off it, however its class's labels move.
+    let line = Some(rustgis_map::line_place::LinePlace { along: 0.5, side: rustgis_map::line_place::LineSide::Left });
+    for line in [line, None] {
+        l.labels.default.moved = vec![rustgis_map::symbology::MovedLabel { id: 1, at: [8.0, 47.0], line }];
+        l.labels.default.move_freely = true;
+        let both = "not published: labels moved freely by hand, the places labels were moved to by hand";
+        assert_eq!(kinds(&styled(l).1), [("label_style", both)]);
+        l.labels.default.move_freely = false;
+        assert_eq!(kinds(&styled(l).1), [("label_style", "not published: the places labels were moved to by hand")]);
+    }
+    l.labels.default.moved.clear();
     l.labels.classes.push(rustgis_map::symbology::LabelClass { name: "Major".into(), ..l.labels.default.clone() });
     l.labels.default.field = "upper(street)".into();
     let (st, loss) = styled(l);
