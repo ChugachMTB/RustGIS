@@ -1249,36 +1249,42 @@ fn a_step_undone_leaves_slid_labels_compared_with_what_it_put_back() {
     assert!(s.slid_layers.is_empty(), "let go of once done");
 }
 
-/// A turn that a later layer refuses, as a plugin's step, leaves the layers it had turned: half a turn puts a
-/// straight line on itself, run the other way, and its label is still not taken for one on a line reversed.
+/// An edit that a later layer refuses, as a plugin's step, leaves the layers it had written, and their labels
+/// right for the steps after it: half a turn puts a straight line on itself, run the other way, and isn't taken
+/// for a flip; a flip is one, for a label then moved without saying its side.
 #[test]
-fn half_a_turn_refused_part_way_leaves_slid_labels_on_their_side() {
-    let mut s = Session::new(Project::default());
-    let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
-    for name in ["One", "Two"] {
-        s.run("layer.template", &json!({"template": "lines", "name": name})).unwrap();
-        s.run("edit.addFeature", &json!({"layer": name, "geometry": line})).unwrap();
+fn an_edit_refused_part_way_leaves_slid_labels_right_for_the_next_step() {
+    for (id, params, side) in [("edit.rotate", json!({"angle": 180}), "left"), ("edit.flip", json!({}), "right")] {
+        let mut s = Session::new(Project::default());
+        let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
+        for name in ["One", "Two"] {
+            s.run("layer.template", &json!({"template": "lines", "name": name})).unwrap();
+            s.run("edit.addFeature", &json!({"layer": name, "geometry": line})).unwrap();
+        }
+        let names: Vec<String> = s.map().layers.iter().filter(|l| !l.is_raster()).map(|l| l.name.clone()).collect();
+        let [written, refused] = names.as_slice() else { panic!("{names:?}") };
+        s.run("labels.placement", &json!({"layer": written, "position": "curved"})).unwrap();
+        s.run("labels.move", &json!({"layer": written, "row": 0, "along": 0.25, "side": "left"})).unwrap();
+        s.run("data.attributeRule", &json!({"layer": refused, "name": "short", "kind": "constraint", "expression": "$length < 1"}))
+            .unwrap();
+        for name in &names {
+            s.run("select.rows", &json!({"layer": name, "rows": [0], "mode": "add"})).unwrap();
+        }
+        let shape = |s: &Session| s.map().layer_by_name(written).unwrap().dataset.features.geometry(0).map(std::borrow::Cow::into_owned);
+        let now = |s: &Session| json!(s.map().layer_by_name(written).unwrap().labels.default.moved[0].line)["side"].clone();
+        let before = shape(&s);
+        s.guarded("Test", true, |s| {
+            let op = s.authorize(id, &params).unwrap();
+            let err = s.invoke(op, crate::policy::Txn::Shared).unwrap_err();
+            assert!(err.contains("short"), "{err}");
+            assert_eq!(now(s), side, "{id}, as the next step finds it");
+            let op = s.authorize("labels.move", &json!({"layer": written, "row": 0, "along": 0.4})).unwrap();
+            s.invoke(op, crate::policy::Txn::Shared)
+        })
+        .unwrap();
+        assert_ne!(shape(&s), before, "the step keeps its write");
+        assert_eq!(now(&s), side, "{id}");
     }
-    let names: Vec<String> = s.map().layers.iter().filter(|l| !l.is_raster()).map(|l| l.name.clone()).collect();
-    let [turned, refused] = names.as_slice() else { panic!("{names:?}") };
-    s.run("labels.placement", &json!({"layer": turned, "position": "curved"})).unwrap();
-    s.run("labels.move", &json!({"layer": turned, "row": 0, "along": 0.25, "side": "left"})).unwrap();
-    s.run("data.attributeRule", &json!({"layer": refused, "name": "short", "kind": "constraint", "expression": "$length < 1"})).unwrap();
-    for name in &names {
-        s.run("select.rows", &json!({"layer": name, "rows": [0], "mode": "add"})).unwrap();
-    }
-    let shape = |s: &Session| s.map().layer_by_name(turned).unwrap().dataset.features.geometry(0).map(std::borrow::Cow::into_owned);
-    let before = shape(&s);
-    s.guarded("Test", true, |s| {
-        let op = s.authorize("edit.rotate", &json!({"angle": 180})).unwrap();
-        let err = s.invoke(op, crate::policy::Txn::Shared).unwrap_err();
-        assert!(err.contains("short"), "{err}");
-        Ok(json!({}))
-    })
-    .unwrap();
-    assert_ne!(shape(&s), before, "the step keeps its write");
-    let line = json!(s.map().layer_by_name(turned).unwrap().labels.default.moved[0].line);
-    assert_eq!(line["side"], "left");
 }
 
 /// Discarding a flip of a GeoPackage's line turns the label moved along it back with it: on the side of

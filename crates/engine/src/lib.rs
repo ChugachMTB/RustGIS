@@ -4032,7 +4032,6 @@ impl Session {
         let run_checked = |s: &mut Session| {
             let res = run(s);
             if res.is_ok() && spec.mutates {
-                s.keep_slid_labels();
                 s.settle_frame_themes();
             }
             if res.is_ok() && !s.request_only && s.restores == restores && s.archive_restores == archive_restores && !high_before.is_empty()
@@ -4046,6 +4045,10 @@ impl Session {
         let unchanged = std::mem::replace(&mut self.request_only, outer);
         let moved = before.is_some_and(|before| self.restored() != before);
         let kept = !spec.atomic || matches!(res, Ok(Ok(_)));
+        // One that failed too, for what it wrote: the next step may look at the labels, or go on from them.
+        if spec.mutates && kept {
+            self.keep_slid_labels();
+        }
         let edited = moved || (spec.mutates && kept && !unchanged);
         self.shared_steps.requested |= unchanged;
         self.shared_steps.edited |= edited;

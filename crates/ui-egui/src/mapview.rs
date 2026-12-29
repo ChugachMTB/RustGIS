@@ -10890,7 +10890,10 @@ mod tests {
             h.step();
             let settled = !h.state().map.drawing()
                 && !h.state().map.tilt_settle.busy()
-                && h.state().map.key.is_some_and(|k| k.rev == h.state().session.revision);
+                && h.state()
+                    .map
+                    .key
+                    .is_some_and(|k| k.rev == h.state().session.revision && k.sources == rustgis_engine::map::source::generation());
             if let Some(l) = h.state().map.labels.iter().find(|l| ["Ridge", "Rg"].contains(&l.text.as_str())).filter(|_| settled) {
                 return h.state().map.view_rect.unwrap().0.min + vec2(l.x, l.y);
             }
@@ -10903,15 +10906,26 @@ mod tests {
         h.state().session.map().layer_by_name("Trails").unwrap().labels.default.moved.first().copied()
     }
 
-    /// Grabs Ridge and moves it by `by`, the button still down: where the pointer is.
+    /// Grabs Ridge and moves it by `by`, the button still down: where the pointer is. A background read that
+    /// lands since the map was drawn makes the grab a pan ([`label_at_where`]), and one of another test's
+    /// counts too: then, and only then, the view is put back and it is grabbed again, as a user would.
     fn hold_ridge(h: &mut TestUi<'_>, by: egui::Vec2, keys: egui::Modifiers) -> Pos2 {
-        let at = ridge(h);
-        selection_pointer(h, at, None, keys);
-        selection_pointer(h, at, Some(true), keys);
-        for i in 1..=6 {
-            selection_pointer(h, at + by * (i as f32 / 6.0), None, keys);
+        for _ in 0..100 {
+            let at = ridge(h);
+            let drawn = h.state().map.key.unwrap().sources;
+            let camera = h.state().session.map().camera;
+            selection_pointer(h, at, None, keys);
+            selection_pointer(h, at, Some(true), keys);
+            for i in 1..=6 {
+                selection_pointer(h, at + by * (i as f32 / 6.0), None, keys);
+            }
+            if h.state().map.moving_label.is_some() || rustgis_engine::map::source::generation() == drawn {
+                return at + by;
+            }
+            selection_pointer(h, at + by, Some(false), keys);
+            h.state_mut().session.map_mut().camera = camera;
         }
-        at + by
+        panic!("a read landed at each of 100 grabs");
     }
 
     fn drag_ridge(h: &mut TestUi<'_>, by: egui::Vec2, keys: egui::Modifiers) {

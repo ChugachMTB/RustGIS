@@ -17633,6 +17633,8 @@ fn every_edit_of_a_line_leaves_its_slid_label_on_its_side() {
         ("parts that meet", json!([[[0, 0], [4, 0], [10, 0]], [[10, 0], [20, 0]]])),
         ("out in one segment, home in another part", json!([[[0, 0], [10, 0]], [[10, 0], [5, 8], [0, 0]]])),
         ("a stem out in one part and home in another", json!([[[0, 0], [4, 0], [8, 0], [12, 6]], [[8, 0], [4, 0], [0, 0]]])),
+        ("a way home and on, and the way out", json!([[[10, 0], [5, 8], [0, 0], [-6, 0]], [[0, 0], [10, 0]]])),
+        ("a stem and its loop", json!([[[0, 0], [10, 0], [14, 6], [18, 0], [10, 0]]])),
         ("a part and its way back", json!([[[0, 0], [4, 0], [10, 0]], [[10, 0], [0, 0]]])),
     ];
     let vertex = |action: &str, index: u32, at: [f64; 2]| {
@@ -17667,10 +17669,8 @@ fn every_edit_of_a_line_leaves_its_slid_label_on_its_side() {
             (("edit.reshape", json!({"line": {"type": "LineString", "coordinates": [[1, -1], [1, 1], [3, 1], [3, -1]]}})), false),
             (("edit.split", json!({"lon": 2, "lat": 0})), false),
             (script("select.rows {\"layer\": \"Trails\", \"rows\": [0, 1]}\nedit.merge {}\n"), false),
-            (script("edit.flip {}\nedit.rotate {\"angle\": 180}\nedit.flip {}\n"), false),
             (set(cut), false),
             (("edit.flip", json!({})), true),
-            (script("edit.rotate {\"angle\": 180}\nedit.flip {}\n"), true),
             (set(back), true),
             (set(longer_back), true),
             (set(first_back), true),
@@ -17681,23 +17681,39 @@ fn every_edit_of_a_line_leaves_its_slid_label_on_its_side() {
         if parts.len() > 1 {
             edits.push((("edit.explode", json!({})), false));
         }
+        // Split at every vertex, but one that is an end too, where Split has nothing to cut.
+        for (k, part) in parts.iter().enumerate() {
+            let ends: Vec<&Value> = parts[..=k].iter().flat_map(|p| [&p[0], &p[p.len() - 1]]).collect();
+            for at in part.iter().filter(|at| !ends.contains(at)) {
+                edits.push((("edit.split", json!({"lon": at[0], "lat": at[1]})), false));
+            }
+        }
+        let ends = |w: &[Value]| [w[0].clone(), w[1].clone()];
+        let segments: Vec<[Value; 2]> = parts.iter().flat_map(|p| p.windows(2).map(ends)).collect();
+        let both_ways = |w: &[Value]| segments.contains(&[w[1].clone(), w[0].clone()]);
+        let doubled = segments.iter().any(|s| both_ways(s));
+        // (A turn leaves the label's place where it was, by whatever leg the line then has there: on a line that
+        // runs both ways, perhaps one of those.)
+        if !doubled {
+            edits.push((script("edit.flip {}\nedit.rotate {\"angle\": 180}\nedit.flip {}\n"), false));
+            edits.push((script("edit.rotate {\"angle\": 180}\nedit.flip {}\n"), true));
+        }
         // Labels on the first part, for every edit; and at three places on the later ones, for the edits that turn
-        // nothing round (where a line runs both ways, one drawn the other way may leave a label's leg as it was).
-        let first = parts[0].windows(2).map(|w| {
+        // nothing round. (Where a line runs both ways, one drawn the other way still has a leg that runs as the
+        // label's did, which it may keep: left to a test of its own.)
+        let first = parts[0].windows(2).flat_map(|w| {
             let at = |p: &Value, i: usize| p[i].as_f64().unwrap();
-            (at(&w[0], 0), at(&w[0], 1), at(&w[1], 0), at(&w[1], 1))
+            let (x, y, u, v) = (at(&w[0], 0), at(&w[0], 1), at(&w[1], 0), at(&w[1], 1));
+            [0.0, 0.3, 0.9].map(|t| ([x + (u - x) * t, y + (v - y) * t], !both_ways(w) && (t > 0.0 || !doubled)))
         });
-        let mut places: Vec<Value> = first
-            .flat_map(|(x, y, u, v)| [0.0, 0.3, 0.9].map(|t| [x + (u - x) * t, y + (v - y) * t]))
-            .chain([[10.0, 0.0]])
-            .map(|to| json!({"to": to, "along": 0.0}))
-            .collect();
-        let on_first = places.len();
+        let (mut places, mut one_way): (Vec<Value>, Vec<bool>) =
+            first.chain([([10.0, 0.0], !doubled)]).map(|(to, one_way)| (json!({"to": to, "along": 0.0}), one_way)).unzip();
         if parts.len() > 1 {
             places.extend([0.7, 0.85, 0.97].map(|along| json!({"along": along})));
+            one_way.extend([false; 3]);
         }
         for ((id, params), turned) in &edits {
-            for (i, place) in places.iter().enumerate().take(if *turned { on_first } else { places.len() }) {
+            for (i, place) in places.iter().enumerate().filter(|(i, _)| !*turned || one_way[*i]) {
                 let (side, other) = if i % 2 == 0 { ("left", "right") } else { ("right", "left") };
                 s.run("select.rows", &json!({"layer": "Trails", "rows": [0]})).unwrap();
                 let mut put = json!({"layer": "Trails", "row": 0, "side": side});
