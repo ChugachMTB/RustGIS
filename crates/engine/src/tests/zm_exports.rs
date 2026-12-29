@@ -1220,6 +1220,35 @@ fn heights_read_again_have_the_vertical_system_of_their_file() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A step undone inside a command, which goes on, leaves the labels moved along lines compared with the lines
+/// as that put them back.
+#[test]
+fn a_step_undone_leaves_slid_labels_compared_with_what_it_put_back() {
+    let mut s = Session::new(Project::default());
+    s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
+    let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
+    s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line})).unwrap();
+    s.run("labels.placement", &json!({"layer": "Trails", "position": "curved"})).unwrap();
+    s.run("labels.move", &json!({"layer": "Trails", "row": 0, "along": 0.25, "side": "left"})).unwrap();
+    s.run("select.rows", &json!({"layer": "Trails", "rows": [0]})).unwrap();
+    let side = |s: &Session| json!(s.map().layer_by_name("Trails").unwrap().labels.default.moved[0].line)["side"].clone();
+    s.guarded("Test", true, |s| {
+        s.run("edit.flip", &json!({}))?;
+        assert_eq!(side(s), "right");
+        let undone = s.savepoint("Undone", |s| {
+            s.run("edit.flip", &json!({}))?;
+            assert_eq!(side(s), "left");
+            Err("undone".into())
+        });
+        assert!(undone.is_err());
+        assert_eq!(side(s), "right");
+        s.run("edit.flip", &json!({}))
+    })
+    .unwrap();
+    assert_eq!(side(&s), "left");
+    assert!(s.slid_layers.is_empty(), "let go of once done");
+}
+
 /// Discarding a flip of a GeoPackage's line turns the label moved along it back with it: on the side of
 /// the line it was on, whatever else of the line was edited. A line not flipped keeps its label's side.
 #[test]

@@ -3198,6 +3198,9 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     let Some((_, on)) = steps.filter(|s| s.0 > 1e-3 * step).max_by(|a, b| a.0.total_cmp(&b.0)) else { return true };
     if let Some((to, along)) = labelled.on_ground(app, rect, on.point, on.way, on.share) {
         let p = json!({"layer": layer, "class": class, "feature": feature, "to": [to.x, to.y], "along": along, "side": line.side});
+        // (Held, one step to undo, as a layout's elements are nudged.)
+        let key = app.layout.nudge_key(app.session.map().instance_id(), layer, ui.input(|i| i.time));
+        app.session.merge_undo(format!("{key} label {feature} {class}"));
         let _ = app.run_said("labels.move", p);
     }
     true
@@ -11169,6 +11172,23 @@ mod tests {
         h.step();
         let step = ridge(&mut h).x - was.x;
         assert!((step - 24.0 * 1.33 / 4.0).abs() < 1.0, "{step}");
+    }
+
+    /// A held arrow is one step to undo, back to where the label was dropped.
+    #[test]
+    fn a_held_arrow_is_one_step_to_undo() {
+        let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+        drag_ridge(&mut h, vec2(20.0, 0.0), egui::Modifiers::NONE);
+        ridge(&mut h);
+        let dropped = ridge_moved(&h).unwrap();
+        for _ in 0..4 {
+            let was = ridge_moved(&h);
+            h.key_press(egui::Key::ArrowRight);
+            h.step();
+            assert_ne!(ridge_moved(&h), was);
+        }
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(ridge_moved(&h).unwrap(), dropped);
     }
 
     /// The arrows are the attribute table's while it is in use, though a label was just slid.

@@ -1590,7 +1590,9 @@ pub struct Session {
     /// the command fails ([`PutAside`]); and how deep commands run within commands now.
     put_aside: Option<Box<PutAside>>,
     pub(crate) depth: u32,
-    pub(crate) slid_ways: cmd::labels::SlidWays,
+    /// What the labels moved along lines are kept by ([`Session::keep_slid_labels`]), while a command that
+    /// mutates runs.
+    pub(crate) slid_layers: cmd::labels::SlidLayers,
     /// The maps there when the outermost mutating transaction started, or when it replaced the
     /// project: only one of them follows the first layer's coordinate system, not one a step inside
     /// the transaction made ([`cmd::project::first_layer_watch`]).
@@ -2541,7 +2543,7 @@ impl Session {
             merged: None,
             put_aside: None,
             depth: 0,
-            slid_ways: Default::default(),
+            slid_layers: Vec::new(),
             first_layer_maps: None,
             diagnostic_source: None,
             run: None,
@@ -3124,9 +3126,6 @@ impl Session {
     /// Trims history once after both the command and its maintenance have recorded their steps.
     pub(crate) fn command_epilogue(&mut self, id: &str, params: &Value, run: impl FnOnce(&mut Self) -> CmdResult) -> CmdResult {
         let outermost = self.depth == 0;
-        if outermost {
-            self.slid_ways.clear();
-        }
         #[cfg(not(target_arch = "wasm32"))]
         let journal = outermost
             .then(|| {
@@ -4029,6 +4028,7 @@ impl Session {
         let run_checked = |s: &mut Session| {
             let res = run(s);
             if res.is_ok() && spec.mutates {
+                s.keep_slid_labels();
                 s.settle_frame_themes();
             }
             if res.is_ok() && !s.request_only && s.restores == restores && s.archive_restores == archive_restores && !high_before.is_empty()
@@ -4083,6 +4083,11 @@ impl Session {
         record_undo: bool,
         f: impl FnOnce(&mut Session) -> CmdResult,
     ) -> CmdResult {
+        if mutates && self.restorable == 0 {
+            self.remember_slid_labels();
+        }
+        // They roll back with the project.
+        let slid_layers = mutates.then(|| self.slid_layers.clone());
         let snapshot = mutates.then(|| self.project.clone());
         let layers_at_start = self.layers_at_start.len();
         self.layers_at_start.extend(snapshot.iter().flat_map(checkpoints::Started::of));
@@ -4142,6 +4147,7 @@ impl Session {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let res = f(self);
             if res.is_ok() && mutates {
+                self.keep_slid_labels();
                 self.settle_frame_themes();
             }
             res
@@ -4189,7 +4195,6 @@ impl Session {
                 // snapshot still needs the committed file record, even without a live layer
                 // from which undo could carry that record forward.
                 self.keep_published_syncs(&mut snap);
-                cmd::labels::keep_on_changed_lines(&snap, &mut self.project, &self.slid_ways);
                 forget_label_state_of_removed_features(&snap, &mut self.project);
                 // An edit may change the dates the time slider's window filters on: bound layers
                 // whose features or fields the command changed (features are shared with the
@@ -4257,6 +4262,7 @@ impl Session {
                 // The project as it was before the command, so the layout open then, whatever
                 // the command opened on the way (a task's steps).
                 let committed = std::mem::replace(&mut self.project, snap);
+                self.slid_layers = slid_layers.unwrap_or_default();
                 self.keep_read_notes(&committed);
                 let sync_changed = self.keep_synced(&committed);
                 // Not into another project's: one opened during the command keeps its own items.
@@ -4353,6 +4359,9 @@ impl Session {
             _ => {}
         }
         self.request_only = outer_request_only;
+        if mutates && self.restorable == 0 {
+            self.slid_layers = Vec::new();
+        }
         if self.depth == 0 {
             self.attempt.rolled_back = res.is_err() && mutates;
         }

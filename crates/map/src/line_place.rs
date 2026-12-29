@@ -19,10 +19,12 @@ pub struct LinePlace {
 }
 
 impl LinePlace {
-    /// The same place, kept at `at`, once its line, which ran `way` there, is `now`: on the leg there that
-    /// runs that way, or where the line now runs back, on the other side as it runs.
-    pub fn followed(self, at: Point, way: Point, now: &[Vec<Point>]) -> Option<LinePlace> {
-        let on = leg_there(now, at, self.along, 1.0, || Some(way))?;
+    /// The same place, kept at `at`, once its line, which `was`, is `now`: on the leg there that was its
+    /// own, on the other side where that now runs back.
+    pub fn followed(self, at: Point, was: &[Vec<Point>], now: &[Vec<Point>]) -> Option<LinePlace> {
+        let way = nearest_on_line(was, at, Some(self.along), 1.0)?.way;
+        // (At a corner another leg of a line drawn the other way may run more nearly as this one did.)
+        let on = leg_there(now, at, self.along, 1.0, || Some(if runs_back(was, now) { (-way.0, -way.1) } else { way }))?;
         let side = match self.side {
             _ if on.way.0 * way.0 + on.way.1 * way.1 >= 0.0 => self.side,
             LineSide::Left => LineSide::Right,
@@ -30,6 +32,16 @@ impl LinePlace {
         };
         Some(LinePlace { along: on.share, side })
     }
+}
+
+/// Whether the line `now` runs, on the whole, against the way it `was` at the same places.
+fn runs_back(was: &[Vec<Point>], now: &[Vec<Point>]) -> bool {
+    let turns = (0..8).filter_map(|k| {
+        let old = share_on_line(was, (f64::from(k) + 0.5) / 8.0)?;
+        let new = nearest_on_line(now, old.point, None, 0.0)?;
+        Some(old.way.0 * new.way.0 + old.way.1 * new.way.1)
+    });
+    turns.sum::<f64>() < 0.0
 }
 
 /// A place on a line of one or more parts, in whatever plane its points are given.
@@ -149,7 +161,7 @@ mod tests {
         let back = |l: &[Vec<Point>]| l.iter().rev().map(|p| p.iter().rev().copied().collect()).collect::<Vec<Vec<_>>>();
         let kept = LinePlace { along: 0.2, side: LineSide::Left };
         for was in [&line, &ring] {
-            let OnLine { point: at, way, .. } = share_on_line(was, 0.2).unwrap();
+            let at = share_on_line(was, 0.2).unwrap().point;
             let mut edited = was.clone();
             *edited.last_mut().unwrap().last_mut().unwrap() = (53.0, 24.0);
             for (now, side) in [
@@ -158,13 +170,41 @@ mod tests {
                 (back(was), LineSide::Right),
                 (back(&edited), LineSide::Right),
             ] {
-                let f = kept.followed(at, way, &now).unwrap();
+                let f = kept.followed(at, was, &now).unwrap();
                 assert_eq!(f.side, side, "{now:?}");
                 let there = share_on_line(&now, f.along).unwrap().point;
                 assert!((there.0 - at.0).hypot(there.1 - at.1) < 1e-6, "{there:?} {at:?}");
             }
         }
-        assert!(kept.followed((1.0, 0.0), (1.0, 0.0), &[]).is_none());
+        assert!(kept.followed((1.0, 0.0), &line, &[]).is_none() && kept.followed((1.0, 0.0), &[], &line).is_none());
+    }
+
+    /// At a sharp corner, a loop's start or where it crosses itself, a line drawn the other way has another
+    /// leg that runs more nearly as the label's own did: the label stays on its own.
+    #[test]
+    fn a_place_at_a_corner_keeps_its_leg_when_its_line_is_drawn_the_other_way() {
+        let corner = vec![(0.0, 0.0), (10.0, 0.0), (0.0, 5.0)];
+        let ring = vec![(0.0, 0.0), (10.0, 0.0), (0.0, 5.0), (0.0, 0.0)];
+        let crossing = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 5.0), (5.0, 5.0), (5.0, -5.0)];
+        for (line, along) in [(&corner, 10.0 / (10.0 + 125f64.sqrt())), (&ring, 0.0), (&crossing, 5.0 / 30.0), (&crossing, 25.0 / 30.0)] {
+            let was = vec![line.clone()];
+            let old = share_on_line(&was, along).unwrap();
+            let mut edited = line.clone();
+            edited.push(edited.last().map(|p| (p.0 - 0.5, p.1)).unwrap());
+            for side in [LineSide::Left, LineSide::Right] {
+                for line in [line, &edited] {
+                    let back = vec![line.iter().rev().copied().collect::<Vec<_>>()];
+                    let f = LinePlace { along, side }.followed(old.point, &was, &back).unwrap();
+                    assert!(f.side != side, "{along} of {line:?}, {side:?}: {f:?}");
+                    // (A loop's start is its end too.)
+                    if along > 0.0 && line.len() == was[0].len() {
+                        assert!((f.along - (1.0 - along)).abs() < 1e-9, "{along}: {f:?}");
+                    }
+                    let f = LinePlace { along, side }.followed(old.point, &was, std::slice::from_ref(line)).unwrap();
+                    assert_eq!(f.side, side, "{along} of {line:?}");
+                }
+            }
+        }
     }
 
     /// Where a line passes one place both ways, the way it ran there says which leg, not a share that no

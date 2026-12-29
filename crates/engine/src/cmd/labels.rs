@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::layer::s_req;
 use super::{b, f, need_feature_layer, ps};
 use crate::notice_text::NoticeText;
-use crate::{CmdResult, CommandSpec as C, Project, Session};
+use crate::{CmdResult, CommandSpec as C, Session};
 
 /// A number, or a number written as text (as `f` reads a parameter).
 pub(crate) fn number(v: &Value) -> Option<f64> {
@@ -1359,10 +1359,6 @@ pub fn commands() -> Vec<C> {
                     Err(format!("a label class keeps at most {} labels moved", rustgis_map::symbology::MAX_MOVED_LABELS))
                 }
             })?;
-            if let Some((at, place, way)) = line {
-                let on = (s.map().instance_id(), s.layer_id(p)?, feature);
-                s.slid_ways.entry(on).or_default().push((MovedLabel { id: feature, at, line: Some(place) }, way));
-            }
             if pruned > 0 {
                 s.notify(format!("{pruned} saved label move(s) of features no longer in the layer dropped to make room"), false);
             }
@@ -1387,7 +1383,7 @@ pub fn commands() -> Vec<C> {
             // Locked, the labels are locked again where they are placed next (`with_labels`: the
             // moves changed), as the one moved may not have been placed when the lock was taken.
             let mut said = json!({"feature": feature, "label": label});
-            if let (Some((at, line, _)), Some(said)) = (line, said.as_object_mut()) {
+            if let (Some((at, line)), Some(said)) = (line, said.as_object_mut()) {
                 said.insert("at".into(), json!(at));
                 said.insert("line".into(), json!(line));
             }
@@ -1756,64 +1752,65 @@ fn on_plane(c: Coord) -> (f64, f64) {
     (m.x, m.y)
 }
 
-/// Which way the line ran under each label `labels.move` has put along one since the command running now
-/// began, by map, layer and feature: a later step of a script may draw it the other way.
-pub(crate) type SlidWays = std::collections::HashMap<(u64, u32, u64), Vec<(MovedLabel, (f64, f64))>>;
+/// The layers with labels moved along their lines, each with its map, as the last command or step of one
+/// left them ([`Session::keep_slid_labels`]): shared with the project but for what has changed since.
+pub(crate) type SlidLayers = Vec<(u64, Layer)>;
 
-/// Keeps each label moved along a line where it is when a command, whatever it is, changed that line: one
-/// now drawn the other way (Flip Line, that taken back by Restore From Archive or a discard, or a line come
-/// home with an offline copy) has it on its other side. `ways` are of those the command moved itself; the
-/// rest are as they were `before` it, in their own layer or the one theirs is a copy of.
-pub(crate) fn keep_on_changed_lines(before: &Project, after: &mut Project, ways: &SlidWays) {
-    for m in &mut after.maps {
-        let map = m.instance_id();
-        for l in m.layers.iter_mut().filter(|l| !l.is_streamed()) {
-            let slid: Vec<MovedLabel> = l.labels.in_order().flat_map(|c| &c.moved).filter(|m| m.line.is_some()).copied().collect();
-            if slid.is_empty() {
-                continue;
+fn slid(l: &Layer) -> bool {
+    !l.is_streamed() && l.labels.in_order().any(|c| c.moved.iter().any(|m| m.line.is_some()))
+}
+
+impl Session {
+    /// Keeps each label moved along a line where it is once that line has changed, whatever changed it: one
+    /// now drawn the other way (Flip Line, that taken back by Restore From Archive or a discard, or a line
+    /// come home with an offline copy) has it on its other side. Done around every command and every step
+    /// of one, so that the next to look finds the label right; one moved in that step stays as put.
+    pub(crate) fn keep_slid_labels(&mut self) {
+        for (map, was) in std::mem::take(&mut self.slid_layers) {
+            let map = self.project.maps.iter_mut().find(|m| m.instance_id() == map);
+            if let Some(l) = map.and_then(|m| m.layers.iter_mut().find(|l| l.id == was.id)) {
+                keep_on_changed_lines(&was, l);
             }
-            let has = |o: &Layer| slid.iter().any(|m| o.labels.in_order().any(|c| c.moved_label(m.id) == Some(m)));
-            let own = before.maps.iter().filter(|o| o.instance_id() == map).flat_map(|o| &o.layers).find(|o| o.id == l.id);
-            let was = own.or_else(|| before.maps.iter().flat_map(|o| &o.layers).find(|o| has(o)));
-            if was.is_some_and(|o| o.dataset.features.shares(&l.dataset.features)) {
-                continue;
-            }
-            let ids = slid.iter().map(|m| m.id).collect();
-            let (old, now) = (was.map(|o| lines_on_plane(&o.dataset, &ids)).unwrap_or_default(), lines_on_plane(&l.dataset, &ids));
-            // Each as it was, then along its line as that is now.
-            let mut kept: std::collections::HashMap<u64, Vec<(MovedLabel, LinePlace)>> = Default::default();
-            for m in slid {
-                let (Some(line), Some(now)) = (m.line, now.get(&m.id)) else { continue };
-                let at = on_plane(Coord::new(m.at[0], m.at[1]));
-                let moved = ways.get(&(map, l.id, m.id)).and_then(|w| w.iter().rev().find(|w| w.0 == m)).map(|w| w.1);
-                let as_it_was = || {
-                    was.filter(|o| o.labels.in_order().any(|c| c.moved_label(m.id) == Some(&m)))?;
-                    let old = old.get(&m.id).filter(|old| *old != now)?;
-                    Some(nearest_on_line(old, at, Some(line.along), 1.0)?.way)
-                };
-                if let Some(line) = moved.or_else(as_it_was).and_then(|way| line.followed(at, way, now)) {
-                    kept.entry(m.id).or_default().push((m, line));
-                }
-            }
-            for c in l.labels.classes.iter_mut().chain(std::iter::once(&mut l.labels.default)) {
-                for m in &mut c.moved {
-                    if let Some((_, line)) = kept.get(&m.id).and_then(|k| k.iter().find(|k| k.0 == *m)) {
-                        m.line = Some(*line);
-                    }
-                }
-            }
+        }
+        self.remember_slid_labels();
+    }
+
+    pub(crate) fn remember_slid_labels(&mut self) {
+        let layers = self.project.maps.iter().flat_map(|m| m.layers.iter().map(|l| (m.instance_id(), l)));
+        self.slid_layers = layers.filter(|(_, l)| slid(l)).map(|(map, l)| (map, l.clone())).collect();
+    }
+}
+
+/// [`Session::keep_slid_labels`] for one layer, which `was` so. On the command's thread with no Cancel, as
+/// it ends an edit already made, and looks only at the rows stored with those that changed: at their
+/// ids, and at the lines of their slid labels.
+fn keep_on_changed_lines(was: &Layer, l: &mut Layer) {
+    if !slid(l) || was.dataset.features.shares_geometry(&l.dataset.features) {
+        return;
+    }
+    let as_it_was = |m: &MovedLabel| m.line.is_some() && was.labels.in_order().any(|c| c.moved_label(m.id) == Some(m));
+    let ids: std::collections::HashSet<u64> =
+        l.labels.in_order().flat_map(|c| c.moved.iter().filter(|m| as_it_was(m)).map(|m| m.id)).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let lines = |ds: &Dataset, other: &Dataset| -> std::collections::HashMap<u64, Vec<Vec<(f64, f64)>>> {
+        let rows = ds.features.rows_apart_from(&other.features).filter(|f| ids.contains(&f.id()));
+        rows.filter_map(|f| Some((f.id(), line_on_plane(ds, f.geometry()?.as_ref())?))).collect()
+    };
+    let (old, now) = (lines(&was.dataset, &l.dataset), lines(&l.dataset, &was.dataset));
+    for m in l.labels.classes.iter_mut().chain(std::iter::once(&mut l.labels.default)).flat_map(|c| &mut c.moved) {
+        if let (true, Some(old), Some(now), Some(line)) = (as_it_was(m), old.get(&m.id), now.get(&m.id), m.line)
+            && old != now
+            && let Some(line) = line.followed(on_plane(Coord::new(m.at[0], m.at[1])), old, now)
+        {
+            m.line = Some(line);
         }
     }
 }
 
-/// The lines of those features, as [`line_on_plane`] gives them.
-fn lines_on_plane(ds: &Dataset, ids: &std::collections::HashSet<u64>) -> std::collections::HashMap<u64, Vec<Vec<(f64, f64)>>> {
-    let rows = ds.features.rows().filter(|f| ids.contains(&f.id())).take(ids.len());
-    rows.filter_map(|f| Some((f.id(), line_on_plane(ds, f.geometry()?.as_ref())?))).collect()
-}
-
 /// Where on its line `labels.move` keeps feature `feature`'s label: nearest `to`, or that share
-/// `along` it; and which way the line runs there.
+/// `along` it.
 fn place_on_line(
     s: &Session,
     p: &Value,
@@ -1821,7 +1818,7 @@ fn place_on_line(
     to: Option<[f64; 2]>,
     along: Option<f64>,
     side: Option<LineSide>,
-) -> Result<([f64; 2], LinePlace, (f64, f64)), String> {
+) -> Result<([f64; 2], LinePlace), String> {
     let layer = s.map().layer(s.layer_id(p)?).ok_or("the layer no longer exists")?;
     let class = match class_param(p, "class")? {
         None => &layer.labels.default,
@@ -1848,7 +1845,7 @@ fn place_on_line(
         _ => rustgis_geom::merc_to_lonlat(Coord::new(on.point.0, on.point.1)),
     };
     let side = side.or_else(|| class.moved_label(feature)?.line.map(|l| l.side)).unwrap_or(LineSide::Left);
-    Ok(([at.x, at.y], LinePlace { along: on.share, side }, on.way))
+    Ok(([at.x, at.y], LinePlace { along: on.share, side }))
 }
 
 /// The class name `p` gives as `key`: none when it's missing or null (the Default class), and a
