@@ -234,6 +234,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layer-credit",
     ATTENTION_EXCLUSIONS,
     "unique-keep-order",
+    UNIQUE_HEADING,
     CLASSES_OFF,
     FILL_LEVELS,
     LINE_ARROWS,
@@ -354,6 +355,8 @@ pub(crate) const POLYGONS_INVERTED: &str = "polygons-inverted";
 /// displacement renderer, #882 piece 8c), left out of the layer's groups: an older reader would
 /// group them, and save the project without them.
 pub(crate) const CLASSES_OFF: &str = "classes-switched-off";
+/// A heading set by hand over Unique Values' classes (#2549).
+pub(crate) const UNIQUE_HEADING: &str = "unique-heading";
 /// A layer keeps exclusions from Needs attention (`layers[].exclusions`): an older reader would
 /// drop them on saving, and the features they covered would need attention again.
 pub(crate) const ATTENTION_EXCLUSIONS: &str = "attention-exclusions";
