@@ -25,7 +25,9 @@ impl LinePlace {
         let old = nearest_on_line(was, at, Some(self.along), 1.0)?;
         let back = runs_back(was, &old, now);
         let way = if back { (-old.way.0, -old.way.1) } else { old.way };
-        let on = leg_there(now, at, self.along, 1.0, || Some(way))?;
+        // (Turned round, a line is measured from its other end.)
+        let along = if back { 1.0 - self.along } else { self.along };
+        let on = leg_there(now, at, along, 1.0, || Some(way))?;
         let side = match self.side {
             _ if !back => self.side,
             LineSide::Left => LineSide::Right,
@@ -126,18 +128,21 @@ pub fn nearest_on_line(parts: &[Vec<Point>], to: Point, along: Option<f64>, same
 
 /// The place on the line nearest `to`, where legs that run different ways may pass it (one crossing
 /// itself, or going back beside itself): of those no more than `same` further off, the one that runs
-/// most nearly `way`, which is asked for only then. Else, or with no way known, the one nearest that
-/// share `along` the line, which a view that hides or stretches part of the line measures otherwise.
+/// most nearly `way`, which is asked for only then, and is nearest `to`. Where legs over one another do,
+/// or with no way known, the one nearest that share `along` the line, which a view that hides or stretches
+/// part of the line measures otherwise.
 pub fn leg_there(parts: &[Vec<Point>], to: Point, along: f64, same: f64, way: impl FnOnce() -> Option<Point>) -> Option<OnLine> {
     let least = places_near(parts, to)?.map(|n| n.0).fold(f64::INFINITY, f64::min);
-    let near: Vec<_> = places_near(parts, to)?.filter(|n| n.0 <= least + same).collect();
+    let mut near: Vec<_> = places_near(parts, to)?.filter(|n| n.0 <= least + same).collect();
     let turn = |on: &OnLine, way: Point| on.way.0 * way.0 + on.way.1 * way.1;
     let first = near.first()?.1.way;
     if near.iter().any(|n| turn(&n.1, first) < 0.9)
         && let Some(way) = way()
     {
         let most = near.iter().map(|n| turn(&n.1, way)).fold(f64::NEG_INFINITY, f64::max);
-        return near.into_iter().filter(|n| turn(&n.1, way) >= most - 0.1).min_by(|a, b| a.0.total_cmp(&b.0)).map(|n| n.1);
+        near.retain(|n| turn(&n.1, way) >= most - 0.1);
+        let least = near.iter().map(|n| n.0).fold(f64::INFINITY, f64::min);
+        near.retain(|n| n.0 <= least + 0.001);
     }
     near.into_iter().min_by(|a, b| (a.1.share - along).abs().total_cmp(&(b.1.share - along).abs())).map(|n| n.1)
 }
@@ -353,6 +358,27 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    }
+
+    /// Two legs that run one way over the same ground, beside one that runs back: a label keeps its own when its
+    /// line changes elsewhere, and when it is drawn the other way.
+    #[test]
+    fn a_place_keeps_its_leg_among_those_that_run_its_way() {
+        let (a, b, c) = ((0.0, 0.0), (10.0, 0.0), (0.0, 7.0));
+        let was = vec![vec![a, b, a], vec![b, a, (-10.0, 0.0)]];
+        let mut now = was.clone();
+        now[1][2] = (-20.0, 0.0);
+        for (along, there) in [(5.0 / 40.0, 5.0 / 50.0), (15.0 / 40.0, 15.0 / 50.0), (25.0 / 40.0, 25.0 / 50.0)] {
+            let f = LinePlace { along, side: LineSide::Left }.followed((5.0, 0.0), &was, &now).unwrap();
+            assert!((f.along - there).abs() < 1e-9 && f.side == LineSide::Left, "{along}: {f:?}, not {there}");
+        }
+        let was = vec![vec![a, b], vec![a, b, c]];
+        let now: Vec<Vec<Point>> = was.iter().rev().map(|p| p.iter().rev().copied().collect()).collect();
+        let long = 20.0 + 149f64.sqrt();
+        for along in [5.0 / long, 15.0 / long] {
+            let f = LinePlace { along, side: LineSide::Left }.followed((5.0, 0.0), &was, &now).unwrap();
+            assert!((f.along - (1.0 - along)).abs() < 1e-9 && f.side == LineSide::Right, "{along} turned round: {f:?}");
+        }
     }
 
     /// Where a line passes one place both ways, the way it ran there says which leg, not a share that no
