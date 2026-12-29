@@ -1592,7 +1592,7 @@ pub struct Session {
     pub(crate) depth: u32,
     /// What the labels moved along lines are kept by ([`Session::keep_slid_labels`]), while a command that
     /// mutates runs.
-    pub(crate) slid_layers: cmd::labels::SlidLayers,
+    pub(crate) slid_layers: std::sync::Arc<[cmd::labels::SlidLayer]>,
     /// The maps there when the outermost mutating transaction started, or when it replaced the
     /// project: only one of them follows the first layer's coordinate system, not one a step inside
     /// the transaction made ([`cmd::project::first_layer_watch`]).
@@ -2543,7 +2543,7 @@ impl Session {
             merged: None,
             put_aside: None,
             depth: 0,
-            slid_layers: Vec::new(),
+            slid_layers: Default::default(),
             first_layer_maps: None,
             diagnostic_source: None,
             run: None,
@@ -4360,7 +4360,7 @@ impl Session {
         }
         self.request_only = outer_request_only;
         if mutates && self.restorable == 0 {
-            self.slid_layers = Vec::new();
+            self.slid_layers = Default::default();
         }
         if self.depth == 0 {
             self.attempt.rolled_back = res.is_err() && mutates;
@@ -6315,6 +6315,9 @@ impl Session {
         }
         if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
             self.mark_unsaved();
+        }
+        if self.restorable > 0 {
+            self.remember_slid_labels();
         }
         (cur, was, old_trust, old_constructions)
     }

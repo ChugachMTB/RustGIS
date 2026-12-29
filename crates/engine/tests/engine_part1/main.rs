@@ -17462,6 +17462,7 @@ fn a_script_keeps_a_slid_label_on_its_side() {
     let copy = "layer.copy {\"layer\": \"Trails\"}\nlayer.paste {}\nselect.rows {\"layer\": \"Trails copy\", \"rows\": [0]}\n";
     let again = "map.duplicate {\"name\": \"Copy\"}\nselect.rows {\"layer\": \"Trails\", \"rows\": [0]}\n";
     let class = "labels.class.rename {\"layer\": \"Trails\", \"class\": \"Default\", \"name\": \"Names\"}\n";
+    let mut wrong = Vec::new();
     for (script, at, along, side) in [
         (format!("{flip}{there}"), 2.5, 0.25, "left"),
         (format!("{back}{flip}"), 2.5, 0.25, "left"),
@@ -17492,9 +17493,11 @@ fn a_script_keeps_a_slid_label_on_its_side() {
         let l = s.map().layer_by_name(if script.contains("layer.paste") { "Trails copy" } else { "Trails" }).unwrap();
         let m = l.labels.default.moved[0];
         let kept = json!(m.line);
-        assert!((m.at[0] - at).abs() < 1e-9 && (kept["along"].as_f64().unwrap() - along).abs() < 1e-9, "{script}: {m:?}");
-        assert_eq!(kept["side"], side, "{script}");
+        if (m.at[0] - at).abs() > 1e-9 || (kept["along"].as_f64().unwrap() - along).abs() > 1e-9 || kept["side"] != side {
+            wrong.push(format!("{script}: {m:?}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A layer of these lines, each named, with their labels on the line and the first line selected.
@@ -17520,6 +17523,7 @@ fn slid_sides(l: &rustgis_map::Layer) -> Vec<Value> {
 /// a sharp corner, at a loop's start, and where it crosses itself.
 #[test]
 fn a_slid_label_at_a_corner_stays_on_its_side() {
+    let mut wrong = Vec::new();
     for (line, x) in [
         (json!([[0, 0], [10, 0], [0, 5]]), 10.0),
         (json!([[0, 0], [10, 0], [0, 5], [0, 0]]), 0.0),
@@ -17532,10 +17536,13 @@ fn a_slid_label_at_a_corner_stays_on_its_side() {
                 let mut s = slid_labels(std::slice::from_ref(&line));
                 s.run("labels.move", &json!({"layer": "Trails", "row": 0, "to": [x, 0], "side": side})).unwrap();
                 s.run(id, &params).unwrap();
-                assert_eq!(slid_sides(s.map().layer_by_name("Trails").unwrap()), [other], "{id} of {line}, {side}");
+                if slid_sides(s.map().layer_by_name("Trails").unwrap()) != [other] {
+                    wrong.push(format!("{id} of {line}, {side}"));
+                }
             }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// What a script does after a line was drawn the other way finds its label already on its side: a project
@@ -17549,14 +17556,19 @@ fn a_script_reads_slid_labels_on_their_side() {
     };
     let turned = "edit.setGeometry {\"layer\": \"Trails\", \"row\": 0, \"geometry\": {\"type\": \"LineString\", \"coordinates\": [[10, 0], [0, 0]]}}";
     let file = std::env::temp_dir().join(format!("rustgis-slid-{}.rgis", std::process::id()));
+    let mut wrong = Vec::new();
     for turn in ["edit.flip {}", turned] {
         let mut s = start();
         let save = json!({"path": file.display().to_string()});
         s.run("script.run", &json!({"script": format!("{turn}\nproject.save {save}\nlayer.copy {{\"layer\": \"Trails\"}}\n")})).unwrap();
         let saved = Project::from_json(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(slid_sides(saved.map().layer_by_name("Trails").unwrap()), ["right"], "saved after {turn}");
+        if slid_sides(saved.map().layer_by_name("Trails").unwrap()) != ["right"] {
+            wrong.push(format!("saved after {turn}"));
+        }
         s.run("layer.paste", &json!({})).unwrap();
-        assert_eq!(slid_sides(s.map().layer_by_name("Trails copy").unwrap()), ["right"], "pasted after {turn}");
+        if slid_sides(s.map().layer_by_name("Trails copy").unwrap()) != ["right"] {
+            wrong.push(format!("pasted after {turn}"));
+        }
 
         let mut s = start();
         s.run("layer.zoomTo", &json!({"layer": "Trails"})).unwrap();
@@ -17564,15 +17576,17 @@ fn a_script_reads_slid_labels_on_their_side() {
         let l = s.map().layer_by_name("Trails Annotation").unwrap();
         let g = l.dataset.features.row(0).unwrap().geometry().unwrap().into_owned();
         let rustgis_data::Geometry::Point(at) = l.dataset.geometry_to_lonlat(&g).unwrap().into_owned() else { panic!("a point") };
-        assert!((at.x - 2.5).abs() < 0.2 && at.y > 0.02, "converted after {turn}: {at:?}");
+        if (at.x - 2.5).abs() > 0.2 || at.y < 0.02 {
+            wrong.push(format!("converted after {turn}: {at:?}"));
+        }
     }
     let _ = std::fs::remove_file(&file);
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Each label is compared with itself: of several in a copied layer, of two classes with the same place, and
-/// of a layer the script itself added.
+/// Several labels of a layer copied in a script are each kept by the layer copied, not by another copy.
 #[test]
-fn slid_labels_are_told_apart_in_a_script() {
+fn slid_labels_of_a_copied_layer_are_told_apart() {
     let put = |row: u32, along: f64| json!({"layer": "Trails", "row": row, "along": along, "side": "left"});
     let mut s = slid_labels(&[json!([[0, 0], [10, 0]]), json!([[0, 5], [10, 5]])]);
     s.run("labels.move", &put(0, 0.25)).unwrap();
@@ -17581,20 +17595,96 @@ fn slid_labels_are_told_apart_in_a_script() {
     s.run("layer.paste", &json!({})).unwrap();
     s.run("layer.rename", &json!({"layer": "Trails copy", "name": "First"})).unwrap();
     s.run("labels.move", &put(1, 0.4)).unwrap();
-    let copy = "layer.copy {\"layer\": \"Trails\"}\nlayer.paste {}\nselect.rows {\"layer\": \"Trails copy\", \"rows\": [1]}\n";
     s.run("select.clear", &json!({})).unwrap();
+    let copy = "layer.copy {\"layer\": \"Trails\"}\nlayer.paste {}\nselect.rows {\"layer\": \"Trails copy\", \"rows\": [1]}\n";
     s.run("script.run", &json!({"script": format!("{copy}edit.flip {{}}\n")})).unwrap();
     assert_eq!(slid_sides(s.map().layer_by_name("Trails copy").unwrap()), ["left", "right"]);
+}
 
+/// Moving the vertex of a sharp corner beside a slid label leaves it on its side of the line, though the leg
+/// after the corner is now the nearer.
+#[test]
+fn a_slid_label_at_a_moved_corner_stays_on_its_side() {
+    let mut wrong = Vec::new();
+    for (side, to) in [("left", [10, -1]), ("right", [10, -1]), ("left", [11, 0]), ("left", [8, 3])] {
+        let mut s = slid_labels(&[json!([[0, 0], [10, 0], [0, 5]])]);
+        s.run("labels.move", &json!({"layer": "Trails", "row": 0, "to": [10, 0], "side": side})).unwrap();
+        let vertex = json!({"layer": "Trails", "row": 0, "action": "move", "index": 1, "lon": to[0], "lat": to[1]});
+        s.run("edit.vertex", &vertex).unwrap();
+        if slid_sides(s.map().layer_by_name("Trails").unwrap()) != [side] {
+            wrong.push(format!("{side}, corner moved to {to:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A script that takes a flip back puts back the label the line had before it, not one on the other side; and
+/// what the script does next to the line put back is followed.
+#[test]
+fn a_flip_taken_back_by_a_script_brings_back_its_slid_label() {
+    let put = json!({"layer": "Trails", "row": 0, "along": 0.5, "side": "left"});
+    let mut wrong = Vec::new();
+    for (back, then, side) in [
+        ("edit.undo {}", "", "left"),
+        ("edit.undo {}", "edit.flip {}\n", "right"),
+        ("edit.undo {}\nedit.redo {}", "", "left"),
+        ("project.restore {\"name\": \"before\"}", "", "left"),
+        ("project.restore {\"name\": \"before\"}", "edit.flip {}\n", "right"),
+    ] {
+        let mut s = slid_labels(&[json!([[0, 0], [10, 0]])]);
+        s.run("labels.move", &put).unwrap();
+        s.run("project.checkpoint", &json!({"name": "before"})).unwrap();
+        s.run("script.run", &json!({"script": format!("edit.flip {{}}\nlabels.move {put}\n")})).unwrap();
+        s.run("script.run", &json!({"script": format!("{back}\n{then}")})).unwrap();
+        if slid_sides(s.map().layer_by_name("Trails").unwrap()) != [side] {
+            wrong.push(format!("{back}, then '{then}'"));
+        }
+    }
+    let mut s = slid_labels(&[json!([[0, 0], [10, 0]])]);
+    s.run("labels.move", &put).unwrap();
+    s.run("project.checkpoint", &json!({"name": "before"})).unwrap();
+    s.run("script.run", &json!({"script": format!("edit.flip {{}}\nlabels.move {put}\n")})).unwrap();
+    s.run("project.restore", &json!({"name": "before"})).unwrap();
+    if slid_sides(s.map().layer_by_name("Trails").unwrap()) != ["left"] {
+        wrong.push("project.restore by itself".into());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A line deleted and brought back by one script has its label where labels go by themselves, as when they
+/// are two commands, not on the side it had on the line as it was deleted.
+#[test]
+fn a_line_deleted_and_restored_by_a_script_has_no_slid_label() {
+    let mut s = slid_labels(&[json!([[0, 0], [10, 0]]), json!([[0, 5], [10, 5]])]);
+    s.run("data.archive", &json!({"layer": "Trails"})).unwrap();
+    for row in [0, 1] {
+        s.run("labels.move", &json!({"layer": "Trails", "row": row, "along": 0.25, "side": "left"})).unwrap();
+    }
+    let before = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs_f64() - 0.001;
+    s.run("edit.flip", &json!({})).unwrap();
+    let script = format!("edit.delete {{}}\ndata.archiveRestore {{\"layer\": \"Trails\", \"time\": {before}}}\n");
+    s.run("script.run", &json!({"script": script})).unwrap();
+    let trails = s.map().layer_by_name("Trails").unwrap();
+    assert_eq!(trails.dataset.features.len(), 2);
+    assert_eq!(slid_sides(trails), ["left"], "the other line's");
+}
+
+/// Two classes' labels at the same place on a line are told apart, one of them moved there by the script.
+#[test]
+fn slid_labels_of_two_classes_are_told_apart() {
     let mut s = slid_labels(&[json!([[0, 0], [10, 0]])]);
     s.run("labels.class.add", &json!({"layer": "Trails", "name": "Big"})).unwrap();
-    s.run("labels.move", &put(0, 0.5)).unwrap();
+    s.run("labels.move", &json!({"layer": "Trails", "row": 0, "along": 0.5, "side": "left"})).unwrap();
     let big = json!({"layer": "Trails", "class": "Big", "row": 0, "along": 0.5, "side": "left"});
     s.run("script.run", &json!({"script": format!("edit.flip {{}}\nlabels.move {big}\n")})).unwrap();
     assert_eq!(slid_sides(s.map().layer_by_name("Trails").unwrap()), ["left", "right"], "Big, then Default");
+}
 
+/// A layer the script added itself, from a layer file.
+#[test]
+fn a_slid_label_of_a_layer_added_by_the_script_stays_on_its_side() {
     let mut s = slid_labels(&[json!([[0, 0], [10, 0]])]);
-    s.run("labels.move", &put(0, 0.25)).unwrap();
+    s.run("labels.move", &json!({"layer": "Trails", "row": 0, "along": 0.25, "side": "left"})).unwrap();
     let file = std::env::temp_dir().join(format!("rustgis-slid-{}.rgislyr", std::process::id()));
     let path = json!({"path": file.display().to_string()});
     s.run("layer.save", &json!({"layer": "Trails", "path": path["path"]})).unwrap();
@@ -17603,6 +17693,43 @@ fn slid_labels_are_told_apart_in_a_script() {
     s.run("script.run", &json!({"script": script})).unwrap();
     assert_eq!(slid_sides(s.map().layer_by_name("Trails").unwrap()), ["right"]);
     let _ = std::fs::remove_file(&file);
+}
+
+/// A layer read a part at a time, with the label's line outside the view, that the script loads whole and then
+/// draws the other way.
+#[test]
+fn a_slid_label_of_a_layer_loaded_whole_by_the_script_stays_on_its_side() {
+    use rustgis_data::{Dataset, Geometry, GeometryType};
+    let mut ds = Dataset::new("trails", GeometryType::Polyline, vec![]);
+    for y in [0.0, 60.0] {
+        ds.push(Some(Geometry::Line(vec![vec![rustgis_geom::Coord::new(0.0, y), rustgis_geom::Coord::new(10.0, y)]])), vec![]);
+    }
+    let dir = std::env::temp_dir().join(format!("rustgis-slid-streamed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let shp = dir.join("trails.shp");
+    rustgis_data::io::write_path(&ds, &shp).unwrap();
+    rustgis_data::source::shp::use_temporary_index_dir();
+    let mut s = Session::new(Project::default());
+    let id = s.run("layer.addData", &json!({"path": shp.display().to_string(), "stream": true})).unwrap()["layer"].clone();
+    let view = |s: &mut Session, south: f64, north: f64| {
+        let id = id.as_u64().unwrap() as u32;
+        s.map_mut().layer_mut(id).unwrap().source.as_mut().unwrap().reset();
+        s.map_mut().sync_sources(&rustgis_geom::Extent::new(-1.0, south, 11.0, north), 1000.0, true);
+        s.map().layer(id).unwrap().dataset.features.len()
+    };
+    assert_eq!(view(&mut s, -1.0, 1.0), 1);
+    s.run("labels.placement", &json!({"layer": id, "position": "curved"})).unwrap();
+    s.run("labels.move", &json!({"layer": id, "row": 0, "along": 0.25, "side": "left"})).unwrap();
+    let moved = s.map().layer(id.as_u64().unwrap() as u32).unwrap().labels.default.moved[0];
+    assert_eq!(view(&mut s, 59.0, 61.0), 1);
+    assert!(s.map().layers[0].dataset.features.rows().all(|f| f.id() != moved.id), "its line is out of view");
+    let script = format!("layer.loadAll {{\"layer\": {id}}}\nselect.rows {{\"layer\": {id}, \"rows\": [0]}}\nedit.flip {{}}\n");
+    s.run("script.run", &json!({"script": script})).unwrap();
+    let l = s.map().layer(id.as_u64().unwrap() as u32).unwrap();
+    assert!(!l.is_streamed() && l.dataset.features.len() == 2);
+    assert_eq!(slid_sides(l), ["right"]);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A line drawn the other way in an offline map keeps its label on its side in all three once synced: the
