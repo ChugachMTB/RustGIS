@@ -17620,7 +17620,7 @@ fn a_slid_label_at_a_moved_corner_stays_on_its_side() {
 
 /// Every command that changes a line's shape leaves a slid label on the side it was, as the line runs, but for
 /// one that draws the line the other way, which has it on the other: on straight and bent lines, loops, lines
-/// that go back along themselves and lines of parts that meet, wherever along them the label is.
+/// that go back along themselves and lines of parts that meet, with the label at each bend and between them.
 #[test]
 fn every_edit_of_a_line_leaves_its_slid_label_on_its_side() {
     let shapes = [
@@ -17631,6 +17631,8 @@ fn every_edit_of_a_line_leaves_its_slid_label_on_its_side() {
         ("loop", json!([[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]])),
         ("out and back", json!([[[0, 0], [10, 0], [14, 6], [10, 0], [2, -3]]])),
         ("parts that meet", json!([[[0, 0], [4, 0], [10, 0]], [[10, 0], [20, 0]]])),
+        ("out in one segment, home in another part", json!([[[0, 0], [10, 0]], [[10, 0], [5, 8], [0, 0]]])),
+        ("a stem out in one part and home in another", json!([[[0, 0], [4, 0], [8, 0], [12, 6]], [[8, 0], [4, 0], [0, 0]]])),
         ("a part and its way back", json!([[[0, 0], [4, 0], [10, 0]], [[10, 0], [0, 0]]])),
     ];
     let vertex = |action: &str, index: u32, at: [f64; 2]| {
@@ -17679,24 +17681,34 @@ fn every_edit_of_a_line_leaves_its_slid_label_on_its_side() {
         if parts.len() > 1 {
             edits.push((("edit.explode", json!({})), false));
         }
-        // (Labels are put on the first part, the only one all the edits leave.)
+        // Labels on the first part, for every edit; and at three places on the later ones, for the edits that turn
+        // nothing round (where a line runs both ways, one drawn the other way may leave a label's leg as it was).
         let first = parts[0].windows(2).map(|w| {
             let at = |p: &Value, i: usize| p[i].as_f64().unwrap();
             (at(&w[0], 0), at(&w[0], 1), at(&w[1], 0), at(&w[1], 1))
         });
-        let places: Vec<[f64; 2]> =
-            first.flat_map(|(x, y, u, v)| [0.0, 0.3, 0.9].map(|t| [x + (u - x) * t, y + (v - y) * t])).chain([[10.0, 0.0]]).collect();
+        let mut places: Vec<Value> = first
+            .flat_map(|(x, y, u, v)| [0.0, 0.3, 0.9].map(|t| [x + (u - x) * t, y + (v - y) * t]))
+            .chain([[10.0, 0.0]])
+            .map(|to| json!({"to": to, "along": 0.0}))
+            .collect();
+        let on_first = places.len();
+        if parts.len() > 1 {
+            places.extend([0.7, 0.85, 0.97].map(|along| json!({"along": along})));
+        }
         for ((id, params), turned) in &edits {
-            for (i, to) in places.iter().enumerate() {
+            for (i, place) in places.iter().enumerate().take(if *turned { on_first } else { places.len() }) {
                 let (side, other) = if i % 2 == 0 { ("left", "right") } else { ("right", "left") };
                 s.run("select.rows", &json!({"layer": "Trails", "rows": [0]})).unwrap();
-                s.run("labels.move", &json!({"layer": "Trails", "row": 0, "to": to, "along": 0.0, "side": side})).unwrap();
+                let mut put = json!({"layer": "Trails", "row": 0, "side": side});
+                put.as_object_mut().unwrap().extend(place.as_object().unwrap().clone());
+                s.run("labels.move", &put).unwrap();
                 match s.run(id, params) {
                     Err(e) => wrong.push(format!("{shape}: {id} {params}: {e}")),
                     Ok(_) => {
                         let now = slid_sides(s.map().layer_by_name("Trails").unwrap());
                         if now != [if *turned { other } else { side }] {
-                            wrong.push(format!("{shape}: {id} {params}: {side} at {to:?} is {now:?}"));
+                            wrong.push(format!("{shape}: {id} {params}: {side} at {place} is {now:?}"));
                         }
                         s.run("edit.undo", &json!({})).unwrap();
                     }

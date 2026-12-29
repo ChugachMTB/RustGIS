@@ -1707,8 +1707,10 @@ fn move_features(
             missing += usize::from(has);
         }
         Ok(moved)
-    })?;
+    });
+    // (A plugin's step that fails keeps the layers it had turned.)
     s.remember_slid_labels();
+    let done = done?;
     if missing > 0 {
         s.warn(format!("{missing} feature(s) have a vertex missing a coordinate or with an infinite one, which was left where it was"));
     }

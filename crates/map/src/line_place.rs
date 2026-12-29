@@ -23,7 +23,7 @@ impl LinePlace {
     /// own, and on the other side as the line runs only if it was drawn the other way.
     pub fn followed(self, at: Point, was: &[Vec<Point>], now: &[Vec<Point>]) -> Option<LinePlace> {
         let old = nearest_on_line(was, at, Some(self.along), 1.0)?;
-        let back = runs_back(was.get(old.part)?, now);
+        let back = runs_back(was, old.part, now);
         let way = if back { (-old.way.0, -old.way.1) } else { old.way };
         let on = leg_there(now, at, self.along, 1.0, || Some(way))?;
         let side = match self.side {
@@ -35,33 +35,53 @@ impl LinePlace {
     }
 }
 
-/// Whether the part `was` of a line certainly runs the other way in the line `now`: more of the segments it
-/// kept, end for end, run back than on, or it kept none and what ran from one place to another runs from that
-/// to the first. Nothing else tells: an edit can move, turn, cut or bend a line into any likeness of its
-/// reverse.
-fn runs_back(was: &[Point], now: &[Vec<Point>]) -> bool {
-    // (Adding 0 makes -0 the same as 0.)
-    let bits = |p: &Point| [(p.0 + 0.0).to_bits(), (p.1 + 0.0).to_bits()];
-    let segments = |line: &[Point]| -> Vec<_> {
-        line.iter().zip(line.iter().skip(1)).filter(|(a, b)| a != b).map(|(a, b)| (bits(a), bits(b))).collect()
+/// Whether part `part` of the line `was` certainly runs the other way in the line `now`: of its segments still
+/// there end for end, more only run back than still run on; or none is there, and what ran from one place to
+/// another now runs only from that to the first. What some part of the line ran both ways before says nothing,
+/// as it may be another part, left as it was. Nothing else tells: an edit can move, turn, cut or bend a line
+/// into any likeness of its reverse.
+fn runs_back(was: &[Vec<Point>], part: usize, now: &[Vec<Point>]) -> bool {
+    let Some(own) = was.get(part) else { return false };
+    // A segment and whether it runs from the lower of its ends. (Adding 0 makes -0 the same as 0.)
+    let segment = |a: &Point, b: &Point| {
+        let bits = |p: &Point| [(p.0 + 0.0).to_bits(), (p.1 + 0.0).to_bits()];
+        let (a, b) = (bits(a), bits(b));
+        if a <= b { ((a, b), true) } else { ((b, a), false) }
     };
-    let old = segments(was);
-    let mut there = std::collections::HashMap::<_, usize>::new();
-    for s in now.iter().flat_map(|part| segments(part)) {
-        *there.entry(s).or_default() += 1;
+    let own_at = |i: usize| Some(segment(own.get(i)?, own.get(i + 1)?)).filter(|((a, b), _)| a != b);
+    // Its own segments in order, each with the ways it was run, and is: 5 to 9 bytes a vertex, not a copy.
+    let mut order: Vec<usize> = (0..own.len()).filter(|i| own_at(*i).is_some()).collect();
+    order.sort_unstable_by_key(|i| own_at(*i));
+    let first_of = |key| order.partition_point(|i| own_at(*i).is_some_and(|(k, _)| k < key));
+    let mut ways = vec![0u8; order.len()];
+    for (line, [on, back]) in [(was, [1, 2]), (now, [4, 8])] {
+        for (a, b) in line.iter().flat_map(|l| l.iter().zip(l.iter().skip(1))) {
+            let (key, up) = segment(a, b);
+            let at = first_of(key);
+            if order.get(at).and_then(|i| own_at(*i)).is_some_and(|(k, _)| k == key)
+                && let Some(w) = ways.get_mut(at)
+            {
+                *w |= if up { on } else { back };
+            }
+        }
     }
-    let kept = |old: &mut dyn Iterator<Item = ([u64; 2], [u64; 2])>| {
-        let mut left = there.clone();
-        old.filter(|s| left.get_mut(s).filter(|n| **n > 0).map(|n| *n -= 1).is_some()).count()
-    };
-    let (on, back) = (kept(&mut old.iter().copied()), kept(&mut old.iter().map(|(a, b)| (*b, *a))));
+    let (mut on, mut back) = (0usize, 0usize);
+    for (key, up) in order.iter().filter_map(|i| own_at(*i)) {
+        let w = ways.get(first_of(key)).copied().unwrap_or(0);
+        let (same, other) = if up { (4, 8) } else { (8, 4) };
+        if w & 3 != 3 {
+            on += usize::from(w & same != 0);
+            back += usize::from(w & same == 0 && w & other != 0);
+        }
+    }
     if on + back > 0 {
         return back > on;
     }
-    let runs =
-        |from: Option<&Point>, to: Option<&Point>| now.iter().any(|part| part.len() > 1 && part.first() == from && part.last() == to);
-    let (first, last) = (was.first(), was.last());
-    first != last && runs(last, first) && !runs(first, last)
+    let runs = |line: &[Vec<Point>], from: Option<&Point>, to: Option<&Point>| {
+        line.iter().any(|l| l.len() > 1 && l.first() == from && l.last() == to)
+    };
+    let (first, last) = (own.first(), own.last());
+    first != last && runs(now, last, first) && !runs(now, first, last) && !runs(was, last, first)
 }
 
 /// A place on a line of one or more parts, in whatever plane its points are given.
@@ -81,27 +101,38 @@ pub struct OnLine {
 
 type Point = (f64, f64);
 
-/// Each segment with a length: its part, how far along that and along all it starts, and its ends;
-/// and the line's length. `None` for a line of no length.
-fn segments(parts: &[Vec<Point>]) -> Option<(Vec<(usize, f64, f64, Point, Point)>, f64)> {
-    let (mut out, mut total) = (Vec::new(), 0.0);
-    for (i, part) in parts.iter().enumerate() {
-        let before = total;
-        for (a, b) in part.iter().zip(part.iter().skip(1)) {
-            let l = (b.0 - a.0).hypot(b.1 - a.1);
-            if l.is_finite() && l > 0.0 {
-                out.push((i, total - before, total, *a, *b));
+/// Each segment with a length: its part, how far along that and along all it starts, and its ends. Walked,
+/// not listed: a line may have millions.
+fn segments(parts: &[Vec<Point>]) -> impl Iterator<Item = (usize, f64, f64, Point, Point)> {
+    let mut total = 0.0;
+    parts
+        .iter()
+        .enumerate()
+        .flat_map(|(i, part)| part.iter().zip(part.iter().skip(1)).enumerate().map(move |(k, s)| (i, k == 0, s)))
+        .scan(0.0, move |before, (i, starts, (a, b))| {
+            if starts {
+                *before = total;
+            }
+            let (l, at) = ((b.0 - a.0).hypot(b.1 - a.1), total);
+            let counts = l.is_finite() && l > 0.0;
+            if counts {
                 total += l;
             }
-        }
-    }
-    (total.is_finite() && total > 0.0).then_some((out, total))
+            Some(counts.then_some((i, at - *before, at, *a, *b)))
+        })
+        .flatten()
+}
+
+/// The length of all the parts; `None` for a line of no length.
+fn length(parts: &[Vec<Point>]) -> Option<f64> {
+    let total = segments(parts).last().map(|(_, _, before, a, b)| before + (b.0 - a.0).hypot(b.1 - a.1))?;
+    (total.is_finite() && total > 0.0).then_some(total)
 }
 
 /// The nearest place to `to` on each of the line's segments, and how far off it is.
-fn places_near(parts: &[Vec<Point>], to: Point) -> Option<Vec<(f64, OnLine)>> {
-    let (segments, total) = segments(parts)?;
-    let near = segments.into_iter().map(|(part, start, before, a, b)| {
+fn places_near(parts: &[Vec<Point>], to: Point) -> Option<impl Iterator<Item = (f64, OnLine)>> {
+    let total = length(parts)?;
+    let near = segments(parts).map(move |(part, start, before, a, b)| {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let l = dx.hypot(dy);
         let t = (((to.0 - a.0) * dx + (to.1 - a.1) * dy) / (l * l)).clamp(0.0, 1.0);
@@ -110,7 +141,7 @@ fn places_near(parts: &[Vec<Point>], to: Point) -> Option<Vec<(f64, OnLine)>> {
         let on = OnLine { part, at: start + t * l, share: ((before + t * l) / total).min(1.0), point, left, way: (dx / l, dy / l) };
         ((to.0 - point.0).hypot(to.1 - point.1), on)
     });
-    Some(near.filter(|n| n.0.is_finite()).collect())
+    Some(near.filter(|n| n.0.is_finite()))
 }
 
 /// The place on the line nearest `to`. With `along`, of its legs no more than `same` further off
@@ -118,7 +149,7 @@ fn places_near(parts: &[Vec<Point>], to: Point) -> Option<Vec<(f64, OnLine)>> {
 pub fn nearest_on_line(parts: &[Vec<Point>], to: Point, along: Option<f64>, same: f64) -> Option<OnLine> {
     match along {
         Some(along) => leg_there(parts, to, along, same, || None),
-        None => places_near(parts, to)?.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|n| n.1),
+        None => places_near(parts, to)?.min_by(|a, b| a.0.total_cmp(&b.0)).map(|n| n.1),
     }
 }
 
@@ -127,9 +158,8 @@ pub fn nearest_on_line(parts: &[Vec<Point>], to: Point, along: Option<f64>, same
 /// most nearly `way`, which is asked for only then. Else, or with no way known, the one nearest that
 /// share `along` the line, which a view that hides or stretches part of the line measures otherwise.
 pub fn leg_there(parts: &[Vec<Point>], to: Point, along: f64, same: f64, way: impl FnOnce() -> Option<Point>) -> Option<OnLine> {
-    let mut near = places_near(parts, to)?;
-    let least = near.iter().map(|n| n.0).fold(f64::INFINITY, f64::min);
-    near.retain(|n| n.0 <= least + same);
+    let least = places_near(parts, to)?.map(|n| n.0).fold(f64::INFINITY, f64::min);
+    let near: Vec<_> = places_near(parts, to)?.filter(|n| n.0 <= least + same).collect();
     let turn = |on: &OnLine, way: Point| on.way.0 * way.0 + on.way.1 * way.1;
     let first = near.first()?.1.way;
     if near.iter().any(|n| turn(&n.1, first) < 0.9)
@@ -143,9 +173,9 @@ pub fn leg_there(parts: &[Vec<Point>], to: Point, along: f64, same: f64, way: im
 
 /// The place a share `along` the line (0 its start, 1 its end).
 pub fn share_on_line(parts: &[Vec<Point>], along: f64) -> Option<OnLine> {
-    let (segments, total) = segments(parts)?;
+    let total = length(parts)?;
     let share = along.clamp(0.0, 1.0);
-    let (part, start, before, a, b) = segments.into_iter().rev().find(|s| s.2 <= share * total)?;
+    let (part, start, before, a, b) = segments(parts).take_while(|s| s.2 <= share * total).last()?;
     let l = (b.0 - a.0).hypot(b.1 - a.1);
     let t = ((share * total - before) / l).min(1.0);
     let way = ((b.0 - a.0) / l, (b.1 - a.1) / l);
@@ -273,6 +303,19 @@ mod tests {
         ));
         turned.push(("this part turned round", vec![to_b.clone(), on.clone()], vec![back(&to_b), on.clone()]));
         turned.push(("one part joined on, turned round", vec![to_b.clone()], vec![[back(&to_b), vec![c]].concat()]));
+        // Another part that ran back over the same ground, or between the same ends, before the edit.
+        let (out, home) = (vec![a, b], vec![b, (5.0, 8.0), a]);
+        let (stem, stem_home) = (vec![a, (4.0, 0.0), (8.0, 0.0), (12.0, 6.0)], vec![(8.0, 0.0), (4.0, 0.0), a]);
+        let moved_out = vec![moved(&out, 0, (-3.0, 2.0)), home.clone()];
+        same.push(("an end moved, beside its way home", vec![out.clone(), home.clone()], moved_out));
+        same.push(("split, beside its way out", vec![home.clone(), out.clone()], vec![vec![b, (8.75, 2.0)], out.clone()]));
+        same.push(("exploded to its way out", vec![home.clone(), out.clone()], vec![out.clone()]));
+        let moved_stem = vec![moved(&stem, 2, (8.0, 1.0)), stem_home.clone()];
+        same.push(("a corner moved, beside its stem home", vec![stem.clone(), stem_home.clone()], moved_stem));
+        turned.push(("out and home, turned round", vec![out.clone(), home.clone()], vec![back(&home), back(&out)]));
+        // (Its stem is as it was, one part out and one home: only past it does the line tell.)
+        let past = vec![(8.0, 0.0), (12.0, 6.0)];
+        turned.push(("past the stem, turned round", vec![past.clone(), stem_home.clone()], vec![back(&past), stem_home.clone()]));
         // Out and back along itself.
         let out_and_back = vec![a, b, c, b, (2.0, -3.0)];
         same.push(("out and back, cut in the middle", vec![out_and_back.clone()], vec![out_and_back[..3].to_vec()]));
