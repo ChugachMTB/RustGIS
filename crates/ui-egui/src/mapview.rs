@@ -3068,6 +3068,9 @@ fn level_label(app: &RustGisApp, m: &MovingLabel) -> PlacedLabel {
 struct LabelledLine {
     parts: Vec<Vec<Coord>>,
     how: (f32, bool),
+    /// Its runs on the screen as a drag last had them ([`LabelledLine::look`]), and the view they are for.
+    runs: Vec<Vec<(f64, f64)>>,
+    seen: Option<(Camera, Projection, egui::Vec2)>,
 }
 
 /// The line of a label placed along it. None for any other label.
@@ -3080,10 +3083,21 @@ fn labelled_line(app: &RustGisApp, layer: u32, feature: u64, class: &str) -> Opt
     let shape = layer.dataset.geometry_to_lonlat(&held).ok()?;
     let Geometry::Line(parts) = shape.into_owned() else { return None };
     let curved = class.placement == rustgis_engine::map::LabelPlacement::Curved;
-    Some(LabelledLine { parts, how: (class.line_offset * 1.33 * layer.size_factor(map.scale()), curved) })
+    Some(LabelledLine { parts, how: (class.line_offset * 1.33 * layer.size_factor(map.scale()), curved), runs: Vec::new(), seen: None })
 }
 
 impl LabelledLine {
+    /// Makes its runs on the screen as they are now, unless the map is viewed as when they were last made:
+    /// a line of many vertices takes too long to put on the screen on every frame of a drag.
+    fn look(&mut self, app: &RustGisApp, rect: Rect) {
+        let map = app.session.map();
+        let view = (map.camera, map.projection.clone(), rect.size());
+        if self.seen.as_ref() != Some(&view) {
+            self.runs = self.on_screen(app, rect);
+            self.seen = Some(view);
+        }
+    }
+
     /// Where label `m`, kept on it, is on `runs` ([`LabelledLine::on_screen`]).
     fn place_of(&self, app: &RustGisApp, rect: Rect, runs: &[Vec<(f64, f64)>], m: &MovedLabel) -> Option<OnLine> {
         let screen = |c: Coord| lonlat_to_screen(app, rect, c).map(|p| p - rect.min).map(|p| (f64::from(p.x), f64::from(p.y)));
@@ -4750,10 +4764,14 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         });
         // Along its line: at the place on it nearest where the label would be.
         let mut slid = None;
+        let mut held = app.map.moving_label.take();
+        if let Some(line) = held.as_mut().filter(|m| m.slides).and_then(|m| m.along.as_mut()) {
+            line.look(app, rect);
+        }
+        app.map.moving_label = held;
         if let Some(m) = app.map.moving_label.as_ref().filter(|m| m.slides) {
             slid = moved.as_ref().zip(m.along.as_ref()).and_then(|(l, line)| {
-                let parts = line.on_screen(app, rect);
-                rustgis_engine::render::slide_label(l, &parts, line.how, m.place, (f64::from(l.x), f64::from(l.y)))
+                rustgis_engine::render::slide_label(l, &line.runs, line.how, m.place, (f64::from(l.x), f64::from(l.y)))
             });
             // (With none of its line in sight, it is shown where it was, and stays there.)
             moved = moved.map(|_| slid.as_ref().map_or_else(|| m.label.clone(), |s| s.label.clone()));
@@ -11428,6 +11446,39 @@ mod tests {
         h.state_mut().session.map_mut().camera = camera;
         selection_pointer(&mut h, under, None, egui::Modifiers::NONE);
         assert_eq!(side(&h), Some(LineSide::Left));
+    }
+
+    /// A drag keeps its line's runs on the screen from frame to frame, and makes them again once the map is
+    /// panned, zoomed, turned, tilted, projected otherwise or resized: always what they would be made now.
+    #[test]
+    fn a_label_drag_keeps_its_lines_runs_while_the_view_stays() {
+        let mut h = trail_harness(&[[-60.0, 2.0], [4.0, 2.0], [80.0, 30.0]]);
+        let at = hold_ridge(&mut h, vec2(20.0, 0.0), egui::Modifiers::NONE);
+        let runs = |h: &TestUi<'_>| {
+            let (app, line) = (h.state(), h.state().map.moving_label.as_ref().unwrap().along.as_ref().unwrap());
+            assert_eq!(line.runs, line.on_screen(app, app.map.view_rect.unwrap().0));
+            (line.runs.as_ptr(), line.runs.clone())
+        };
+        let mut was = runs(&h);
+        type Change = fn(&mut TestUi<'_>);
+        let changes: [(&str, Change); 7] = [
+            ("panned", |h| h.state_mut().session.map_mut().camera.center.x += 1e5),
+            ("zoomed", |h| h.state_mut().session.map_mut().camera.res *= 2.0),
+            ("turned", |h| h.state_mut().session.map_mut().camera.bearing = 30.0),
+            ("tilted", |h| h.state_mut().session.map_mut().camera.pitch = 60.0),
+            ("on the globe", |h| h.state_mut().session.map_mut().projection = rustgis_engine::map::Projection::Globe),
+            ("flat again", |h| h.state_mut().session.map_mut().projection = rustgis_engine::map::Projection::WebMercator),
+            ("resized", |h| _ = h.set_size(vec2(1100.0, 700.0))),
+        ];
+        for (what, change) in changes {
+            selection_pointer(&mut h, at + vec2(5.0, 0.0), None, egui::Modifiers::NONE);
+            let same = runs(&h);
+            assert_eq!(same.0, was.0, "kept before the map is {what}");
+            change(&mut h);
+            selection_pointer(&mut h, at, None, egui::Modifiers::NONE);
+            was = runs(&h);
+            assert_ne!(was.1, same.1, "made again once the map is {what}");
+        }
     }
 
     /// An arrow pressed as soon as the label classes are put in another order still steps by its own label's size.
