@@ -1101,7 +1101,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   wouldn't: a curved one on a smoother curve where the line bends sharply, or straight where even
   that can't follow it. As it is dragged, a dot on the line beside each end is filled where that end
   is about as far from the line as it should be. The arrow keys then move the last one slid by small
-  steps while it is in view; click the map or leave the tool for them to pan again. It keeps its
+  steps while it is in view, as far as a gap in the line or a tight turn back (drag it past those);
+  click the map or leave the tool for them to pan again. It keeps its
   place on the line as the map zooms, as other parts of the line are edited or it is flipped, and
   when the position changes between Curved and Parallel; under any other position it goes where its
   class puts it, and back to its place on the line when that is Curved or Parallel again, unless it

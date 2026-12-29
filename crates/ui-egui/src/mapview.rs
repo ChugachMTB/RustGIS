@@ -3183,21 +3183,19 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     let Some(labelled) = labelled_line(app, layer, feature, &class) else { return false };
     let parts = labelled.on_screen(app, rect);
     let length: f64 = parts.iter().flat_map(|p| p.iter().zip(p.iter().skip(1))).map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1)).sum();
-    let step = f64::from(size) * 1.33 / 4.0 / length;
+    let step = f64::from(size) * 1.33 / 4.0;
     // Round a loop's start; any other line's label stops at its ends.
     let looped = matches!(parts.as_slice(), [part] if part.first() == part.last());
     let there = |share: f64| share_on_line(&parts, if looped && !(0.0..=1.0).contains(&share) { share.rem_euclid(1.0) } else { share });
-    let on = labelled.place_of(app, rect, &parts, &kept);
-    let Some((here, (back, ahead))) = on.and_then(|on| Some((on.share, there(on.share - step).zip(there(on.share + step))?))) else {
-        return true;
+    let Some(here) = labelled.place_of(app, rect, &parts, &kept) else { return true };
+    // How far the arrow's way each step takes it: none over a gap between the line's parts.
+    let gain = |on: OnLine| {
+        let (east, south) = (on.point.0 - here.point.0, on.point.1 - here.point.1);
+        (east.hypot(south) <= step * 1.01).then_some((east * dx + south * dy, on))
     };
-    let (east, south) = (ahead.point.0 - back.point.0, ahead.point.1 - back.point.1);
-    let forward = east * dx + south * dy;
-    let on = if forward > 0.0 { ahead } else { back };
-    // An arrow square to the line moves it neither way.
-    if on.share == here || forward.abs() <= 1e-3 * east.hypot(south) {
-        return true;
-    }
+    let steps = [-step, step].into_iter().filter_map(|d| gain(there(here.share + d / length)?));
+    // An arrow square to the line, or past where it turns back, moves it neither way.
+    let Some((_, on)) = steps.filter(|s| s.0 > 1e-3 * step).max_by(|a, b| a.0.total_cmp(&b.0)) else { return true };
     if let Some((to, along)) = labelled.on_ground(app, rect, on.point, on.way, on.share) {
         let p = json!({"layer": layer, "class": class, "feature": feature, "to": [to.x, to.y], "along": along, "side": line.side});
         let _ = app.run_said("labels.move", p);
@@ -11288,6 +11286,40 @@ mod tests {
                 let to = ridge(&mut h);
                 assert!((to.x - from.x - 50.0).abs() < 2.0 && (to.y - from.y).abs() < 2.0, "{pitch} {position}: {from:?} {to:?}");
             }
+        }
+    }
+
+    /// An arrow never moves a label the other way, nor over a gap between its line's parts: it stops there, and
+    /// where the line turns back. On over parts that meet, and back from any of them.
+    #[test]
+    fn an_arrow_stops_at_a_gap_or_a_turn_back() {
+        let parts = |next: Value| json!({"type": "MultiLineString", "coordinates": [[[0, 2], [4, 2]], next]});
+        for (shape, along, stops) in [
+            (parts(json!([[-3, 1], [-1, 1]])), 0.62, true),
+            (parts(json!([[7, 1], [9, 1]])), 0.62, true),
+            (parts(json!([[4, 2], [8, 2]])), 0.46, false),
+            (json!({"type": "LineString", "coordinates": [[0, 2], [4, 2], [0, 2.02]]}), 0.47, true),
+        ] {
+            let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+            h.state_mut().run("edit.setGeometry", json!({"layer": "Trails", "row": 0, "geometry": shape})).unwrap();
+            h.state_mut().run("map.zoomToExtent", json!({"extent": [-6, -4, 12, 8]})).unwrap();
+            h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
+            ridge(&mut h);
+            drag_ridge(&mut h, vec2(12.0, 0.0), egui::Modifiers::NONE);
+            let mut press = |key| {
+                h.key_press(key);
+                h.step();
+                ridge_moved(&h).unwrap().at[0]
+            };
+            let mut was = f64::NEG_INFINITY;
+            for _ in 0..12 {
+                let x = press(egui::Key::ArrowRight);
+                assert!(x >= was && (x <= 4.0 + 1e-6 || !stops), "{shape}: {was} {x}");
+                was = x;
+            }
+            assert!(was > if stops { 3.9 } else { 4.2 }, "{shape}: {was}");
+            let back = press(egui::Key::ArrowLeft);
+            assert!(back < was && back > was - 0.2, "{shape}: {was} {back}");
         }
     }
 
