@@ -17618,6 +17618,95 @@ fn a_slid_label_at_a_moved_corner_stays_on_its_side() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Every command that changes a line's shape leaves a slid label on the side it was, as the line runs, but for
+/// one that draws the line the other way, which has it on the other: on straight and bent lines, loops, lines
+/// that go back along themselves and lines of parts that meet, wherever along them the label is.
+#[test]
+fn every_edit_of_a_line_leaves_its_slid_label_on_its_side() {
+    let shapes = [
+        ("straight", json!([[[0, 0], [10, 0]]])),
+        ("three in a row", json!([[[0, 0], [4, 0], [10, 0]]])),
+        ("bent", json!([[[0, 0], [10, 0], [0, 5]]])),
+        ("half a turn leaves it on itself", json!([[[0, 0], [6, 0], [6, 4], [12, 4]]])),
+        ("loop", json!([[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]])),
+        ("out and back", json!([[[0, 0], [10, 0], [14, 6], [10, 0], [2, -3]]])),
+        ("parts that meet", json!([[[0, 0], [4, 0], [10, 0]], [[10, 0], [20, 0]]])),
+        ("a part and its way back", json!([[[0, 0], [4, 0], [10, 0]], [[10, 0], [0, 0]]])),
+    ];
+    let vertex = |action: &str, index: u32, at: [f64; 2]| {
+        ("edit.vertex", json!({"layer": "Trails", "row": 0, "action": action, "index": index, "lon": at[0], "lat": at[1]}))
+    };
+    let set = |parts: Vec<Vec<Value>>| {
+        ("edit.setGeometry", json!({"layer": "Trails", "row": 0, "geometry": {"type": "MultiLineString", "coordinates": parts}}))
+    };
+    let mut wrong = Vec::new();
+    for (shape, parts) in &shapes {
+        let mut s = slid_labels(&[json!([[0, 0], [1, 1]]), json!([[10, 0], [10, 10]])]);
+        let whole = json!({"type": "MultiLineString", "coordinates": parts});
+        s.run("edit.setGeometry", &json!({"layer": "Trails", "row": 0, "geometry": whole})).unwrap();
+        let parts: Vec<Vec<Value>> = parts.as_array().unwrap().iter().map(|p| p.as_array().unwrap().clone()).collect();
+        let back: Vec<Vec<Value>> = parts.iter().rev().map(|p| p.iter().rev().cloned().collect()).collect();
+        let mut longer_back = back.clone();
+        longer_back[0].insert(0, json!([-7, 30]));
+        let first_back =
+            parts.iter().enumerate().map(|(i, p)| if i == 0 { p.iter().rev().cloned().collect() } else { p.clone() }).collect();
+        let cut = parts.iter().map(|p| p[..2].to_vec()).collect();
+        let script = |lines: &str| ("script.run", json!({"script": lines}));
+        let mut edits = vec![
+            (vertex("move", 0, [-3.0, 2.0]), false),
+            (vertex("move", 1, [6.5, 0.0]), false),
+            (vertex("move", 1, [10.0, -1.0]), false),
+            (vertex("insert", 1, [2.0, 1.0]), false),
+            (("edit.move", json!({"dx": 40_000, "dy": 9_000})), false),
+            (("edit.rotate", json!({"angle": 90})), false),
+            (("edit.rotate", json!({"angle": 120})), false),
+            (("edit.rotate", json!({"angle": 180})), false),
+            (("edit.scale", json!({"factor": 3})), false),
+            (("edit.reshape", json!({"line": {"type": "LineString", "coordinates": [[1, -1], [1, 1], [3, 1], [3, -1]]}})), false),
+            (("edit.split", json!({"lon": 2, "lat": 0})), false),
+            (script("select.rows {\"layer\": \"Trails\", \"rows\": [0, 1]}\nedit.merge {}\n"), false),
+            (script("edit.flip {}\nedit.rotate {\"angle\": 180}\nedit.flip {}\n"), false),
+            (set(cut), false),
+            (("edit.flip", json!({})), true),
+            (script("edit.rotate {\"angle\": 180}\nedit.flip {}\n"), true),
+            (set(back), true),
+            (set(longer_back), true),
+            (set(first_back), true),
+        ];
+        if parts[0].len() > 2 {
+            edits.push((vertex("delete", 1, [0.0, 0.0]), false));
+        }
+        if parts.len() > 1 {
+            edits.push((("edit.explode", json!({})), false));
+        }
+        // (Labels are put on the first part, the only one all the edits leave.)
+        let first = parts[0].windows(2).map(|w| {
+            let at = |p: &Value, i: usize| p[i].as_f64().unwrap();
+            (at(&w[0], 0), at(&w[0], 1), at(&w[1], 0), at(&w[1], 1))
+        });
+        let places: Vec<[f64; 2]> =
+            first.flat_map(|(x, y, u, v)| [0.0, 0.3, 0.9].map(|t| [x + (u - x) * t, y + (v - y) * t])).chain([[10.0, 0.0]]).collect();
+        for ((id, params), turned) in &edits {
+            for (i, to) in places.iter().enumerate() {
+                let (side, other) = if i % 2 == 0 { ("left", "right") } else { ("right", "left") };
+                s.run("select.rows", &json!({"layer": "Trails", "rows": [0]})).unwrap();
+                s.run("labels.move", &json!({"layer": "Trails", "row": 0, "to": to, "along": 0.0, "side": side})).unwrap();
+                match s.run(id, params) {
+                    Err(e) => wrong.push(format!("{shape}: {id} {params}: {e}")),
+                    Ok(_) => {
+                        let now = slid_sides(s.map().layer_by_name("Trails").unwrap());
+                        if now != [if *turned { other } else { side }] {
+                            wrong.push(format!("{shape}: {id} {params}: {side} at {to:?} is {now:?}"));
+                        }
+                        s.run("edit.undo", &json!({})).unwrap();
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
 /// A script that takes a flip back puts back the label the line had before it, not one on the other side; and
 /// what the script does next to the line put back is followed.
 #[test]

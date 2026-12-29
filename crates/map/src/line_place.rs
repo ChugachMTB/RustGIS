@@ -20,15 +20,14 @@ pub struct LinePlace {
 
 impl LinePlace {
     /// The same place, kept at `at`, once its line, which `was`, is `now`: on the leg there that was its
-    /// own, and on the other side as the line runs if it was drawn the other way.
+    /// own, and on the other side as the line runs only if it was drawn the other way.
     pub fn followed(self, at: Point, was: &[Vec<Point>], now: &[Vec<Point>]) -> Option<LinePlace> {
         let old = nearest_on_line(was, at, Some(self.along), 1.0)?;
-        let turned = turned_round(was, old.part, now);
-        let way = if turned == Some(true) { (-old.way.0, -old.way.1) } else { old.way };
+        let back = runs_back(was.get(old.part)?, now);
+        let way = if back { (-old.way.0, -old.way.1) } else { old.way };
         let on = leg_there(now, at, self.along, 1.0, || Some(way))?;
-        // (Not told by the leg alone: at a corner the nearest may now be the one after its own.)
         let side = match self.side {
-            _ if !turned.unwrap_or(on.way.0 * old.way.0 + on.way.1 * old.way.1 < 0.0) => self.side,
+            _ if !back => self.side,
             LineSide::Left => LineSide::Right,
             LineSide::Right => LineSide::Left,
         };
@@ -36,60 +35,33 @@ impl LinePlace {
     }
 }
 
-/// Whether part `part` of a line that `was` runs the other way in the line `now`: by the vertices kept at its
-/// ends, then by which way round a loop runs, then by the lengths between them (told however it is moved,
-/// turned or resized), then by which of its ends is where. `None` for a line that is
-/// the same both ways, such as one out and back.
-fn turned_round(was: &[Vec<Point>], part: usize, now: &[Vec<Point>]) -> Option<bool> {
-    let old = was.get(part)?;
-    let same = |a: &mut dyn Iterator<Item = &Point>, b: &mut dyn Iterator<Item = &Point>| a.zip(b).take_while(|(a, b)| a == b).count();
-    let (mut on, mut back) = (0, 0);
-    for new in now {
-        on = on.max(same(&mut old.iter(), &mut new.iter())).max(same(&mut old.iter().rev(), &mut new.iter().rev()));
-        back = back.max(same(&mut old.iter(), &mut new.iter().rev())).max(same(&mut old.iter().rev(), &mut new.iter()));
-    }
-    if on != back {
-        return Some(back > on);
-    }
-    if let ([was], [now]) = (was, now)
-        && let (Some(was), Some(now)) = (loop_area(was), loop_area(now))
-    {
-        return Some(was * now < 0.0);
-    }
-    if let Some(new) = now.get(part).filter(|new| new.len() == old.len() && was.len() == now.len()) {
-        let (a, b) = (lengths(old), lengths(new));
-        let off = |b: &mut dyn Iterator<Item = &f64>| a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f64>();
-        let (on, back) = (off(&mut b.iter()), off(&mut b.iter().rev()));
-        if on.min(back) < 0.5 * on.max(back) {
-            return Some(back < on);
-        }
-    }
-    // Where each eighth of it is from its middle, so that one moved elsewhere is told too.
-    let places = |line: &[Vec<Point>]| -> Option<Vec<Point>> {
-        let at: Vec<Point> = (0..=8).filter_map(|k| Some(share_on_line(line, f64::from(k) / 8.0)?.point)).collect();
-        let n = at.len() as f64;
-        let mid = (at.iter().map(|p| p.0).sum::<f64>() / n, at.iter().map(|p| p.1).sum::<f64>() / n);
-        (at.len() == 9).then(|| at.iter().map(|p| (p.0 - mid.0, p.1 - mid.1)).collect())
+/// Whether the part `was` of a line certainly runs the other way in the line `now`: more of the segments it
+/// kept, end for end, run back than on, or it kept none and what ran from one place to another runs from that
+/// to the first. Nothing else tells: an edit can move, turn, cut or bend a line into any likeness of its
+/// reverse.
+fn runs_back(was: &[Point], now: &[Vec<Point>]) -> bool {
+    // (Adding 0 makes -0 the same as 0.)
+    let bits = |p: &Point| [(p.0 + 0.0).to_bits(), (p.1 + 0.0).to_bits()];
+    let segments = |line: &[Point]| -> Vec<_> {
+        line.iter().zip(line.iter().skip(1)).filter(|(a, b)| a != b).map(|(a, b)| (bits(a), bits(b))).collect()
     };
-    let (was, now) = (places(was)?, places(now)?);
-    let off = |now: &mut dyn Iterator<Item = &Point>| was.iter().zip(now).map(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1)).sum::<f64>();
-    let (on, back) = (off(&mut now.iter()), off(&mut now.iter().rev()));
-    ((on - back).abs() > 1e-6 * (on + back)).then_some(back < on)
-}
-
-/// The length of each of a line's segments, as a share of them all.
-fn lengths(line: &[Point]) -> Vec<f64> {
-    let each: Vec<f64> = line.iter().zip(line.iter().skip(1)).map(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1)).collect();
-    let all: f64 = each.iter().sum();
-    each.into_iter().map(|l| l / all).collect()
-}
-
-/// Twice the area of a loop, negative for one that runs the other way round; `None` for a line that isn't one.
-fn loop_area(line: &[Point]) -> Option<f64> {
-    let first = *line.first()?;
-    let from = |p: &Point| (p.0 - first.0, p.1 - first.1);
-    let area = line.iter().zip(line.iter().skip(1)).map(|(a, b)| from(a).0 * from(b).1 - from(b).0 * from(a).1).sum::<f64>();
-    (line.last() == Some(&first) && area != 0.0).then_some(area)
+    let old = segments(was);
+    let mut there = std::collections::HashMap::<_, usize>::new();
+    for s in now.iter().flat_map(|part| segments(part)) {
+        *there.entry(s).or_default() += 1;
+    }
+    let kept = |old: &mut dyn Iterator<Item = ([u64; 2], [u64; 2])>| {
+        let mut left = there.clone();
+        old.filter(|s| left.get_mut(s).filter(|n| **n > 0).map(|n| *n -= 1).is_some()).count()
+    };
+    let (on, back) = (kept(&mut old.iter().copied()), kept(&mut old.iter().map(|(a, b)| (*b, *a))));
+    if on + back > 0 {
+        return back > on;
+    }
+    let runs =
+        |from: Option<&Point>, to: Option<&Point>| now.iter().any(|part| part.len() > 1 && part.first() == from && part.last() == to);
+    let (first, last) = (was.first(), was.last());
+    first != last && runs(last, first) && !runs(first, last)
 }
 
 /// A place on a line of one or more parts, in whatever plane its points are given.
@@ -255,63 +227,79 @@ mod tests {
         }
     }
 
-    /// Only a line drawn the other way changes a label's side: not one whose corner beside the label is moved,
-    /// nor one moved, turned or resized whole; and of several parts, only the one drawn the other way.
+    /// Only a line certainly drawn the other way changes a label's side, whatever else was done to it.
     #[test]
-    fn a_place_keeps_its_side_when_its_line_is_only_edited() {
+    fn a_place_changes_side_only_when_its_line_is_turned_round() {
         type Line = Vec<Point>;
-        let bend: Line = vec![(0.0, 0.0), (10.0, 0.0), (0.0, 5.0)];
-        let trail: Line = vec![(0.0, 0.0), (10.0, 0.0), (0.0, 5.0), (12.0, 9.0), (3.0, 14.0)];
-        let ring: Line = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)];
-        let square = |l: &Line, f: &dyn Fn(Point) -> Point| -> Line { l.iter().map(|p| f(*p)).collect() };
+        let (a, b, c, d) = ((0.0, 0.0), (10.0, 0.0), (0.0, 5.0), (12.0, 9.0));
+        let (bend, trail, ring): (Line, Line, Line) = (vec![a, b, c], vec![a, b, c, d, (3.0, 14.0)], vec![a, b, (10.0, 10.0), c, a]);
+        let back = |l: &[Point]| -> Line { l.iter().rev().copied().collect() };
+        let each = |l: &Line, f: &dyn Fn(Point) -> Point| -> Line { l.iter().map(|p| f(*p)).collect() };
         let moved = |l: &Line, i: usize, to: Point| -> Line { l.iter().enumerate().map(|(k, p)| if k == i { to } else { *p }).collect() };
-        let mut started_elsewhere = ring[2..].to_vec();
-        started_elsewhere.extend_from_slice(&ring[1..3]);
-        let mut cases: Vec<(&str, Line, Line)> = Vec::new();
-        for to in [(10.0, -4.0), (14.0, 0.0), (7.0, 3.0), (10.0, 9.0)] {
-            cases.push(("corner moved", bend.clone(), moved(&bend, 1, to)));
-            cases.push(("corner of a longer line moved", trail.clone(), moved(&trail, 1, to)));
-        }
-        cases.push(("end moved", bend.clone(), moved(&bend, 2, (4.0, 9.0))));
-        cases.push(("cut short", trail.clone(), trail[..3].to_vec()));
-        cases.push(("start cut off", trail.clone(), trail[1..].to_vec()));
-        cases.push(("a loop started elsewhere", ring.clone(), started_elsewhere));
+        let (mut same, mut turned): (Vec<(&str, Vec<Line>, Vec<Line>)>, Vec<_>) = (Vec::new(), Vec::new());
         for line in [&bend, &trail, &ring] {
-            for by in [(40.0, 0.0), (0.0, 40.0), (-40.0, -7.0)] {
-                cases.push(("moved whole", line.clone(), square(line, &|p| (p.0 + by.0, p.1 + by.1))));
+            let one = vec![line.clone()];
+            same.push(("cut in its first segment", one.clone(), vec![vec![a, (4.0, 0.0)]]));
+            same.push(("cut short", one.clone(), vec![line[..2].to_vec()]));
+            same.push(("start cut off", one.clone(), vec![line[1..].to_vec()]));
+            same.push(("moved whole", one.clone(), vec![each(line, &|p| (p.0 + 40.0, p.1 - 7.0))]));
+            same.push((
+                "moved by its own length",
+                one.clone(),
+                vec![each(line, &|p| (p.0 + line[line.len() - 1].0, p.1 + line[line.len() - 1].1))],
+            ));
+            same.push(("resized", one.clone(), vec![each(line, &|p| (p.0 * 3.0, p.1 * 3.0))]));
+            same.push(("turned", one.clone(), vec![each(line, &|p| (-p.1, p.0))]));
+            turned.push(("turned round", one.clone(), vec![back(line)]));
+            for to in [(10.0, -4.0), (14.0, 0.0), (7.0, 3.0), (10.0, 9.0)] {
+                let bent = moved(line, 1, to);
+                same.push(("a corner moved", one.clone(), vec![bent.clone()]));
+                if line != &ring {
+                    turned.push(("a corner moved and turned round", one.clone(), vec![back(&bent)]));
+                }
             }
-            cases.push(("resized", line.clone(), square(line, &|p| (p.0 * 3.0, p.1 * 3.0))));
         }
-        for line in [&bend, &trail] {
-            // (Away from where it was, so that no corner of it stays.)
-            for turn in [90f64, 180.0, 270.0] {
-                let (sin, cos) = turn.to_radians().sin_cos();
-                cases.push(("turned", line.clone(), square(line, &|p| (p.0 * cos - p.1 * sin + 0.5, p.0 * sin + p.1 * cos))));
-            }
-        }
-        cases.push(("a loop turned half round", ring.clone(), square(&ring, &|p| (-p.0, -p.1))));
+        turned.push(("the longer line's end moved and turned round", vec![trail.clone()], vec![back(&moved(&trail, 4, d))]));
+        turned.push(("a ring cut open and turned round", vec![ring.clone()], vec![back(&ring[1..4])]));
+        // Parts that meet: a vertex they share says nothing of the way either runs.
+        let (to_b, on) = (vec![a, (4.0, 0.0), b], vec![b, (20.0, 0.0)]);
+        same.push(("a middle vertex moved", vec![to_b.clone(), on.clone()], vec![moved(&to_b, 1, (6.5, 0.0)), on.clone()]));
+        same.push(("its part taken out", vec![on.clone(), to_b.clone()], vec![to_b.clone()]));
+        same.push(("the other part turned round", vec![to_b.clone(), on.clone()], vec![to_b.clone(), back(&on)]));
+        same.push((
+            "a middle vertex moved, beside its way back",
+            vec![to_b.clone(), vec![b, a]],
+            vec![moved(&to_b, 1, (5.0, 1.0)), vec![b, a]],
+        ));
+        turned.push(("this part turned round", vec![to_b.clone(), on.clone()], vec![back(&to_b), on.clone()]));
+        turned.push(("one part joined on, turned round", vec![to_b.clone()], vec![[back(&to_b), vec![c]].concat()]));
+        // Out and back along itself.
+        let out_and_back = vec![a, b, c, b, (2.0, -3.0)];
+        same.push(("out and back, cut in the middle", vec![out_and_back.clone()], vec![out_and_back[..3].to_vec()]));
+        same.push(("out and back, its start cut off", vec![out_and_back.clone()], vec![out_and_back[2..].to_vec()]));
+        same.push(("the same both ways", vec![vec![a, b, a]], vec![vec![a, b, a]]));
+        turned.push(("out and back, turned round", vec![out_and_back.clone()], vec![back(&out_and_back)]));
+        // The middle of a winding line, a stretch that runs against the rest.
+        let winding = vec![a, b, (10.0, 2.0), (0.0, 2.0), (0.0, 4.0), (10.0, 4.0)];
+        same.push(("only its middle kept", vec![winding], vec![vec![(8.0, 2.0), (2.0, 2.0)]]));
+
         let mut wrong = Vec::new();
-        for (what, was, now) in &cases {
-            let back: Line = now.iter().rev().copied().collect();
-            let apart = vec![(500.0, 500.0), (520.0, 500.0)];
-            for share in [0.0, 0.1, 0.25, 0.4, 0.472, 0.5, 0.75, 0.9, 1.0] {
-                let one = vec![was.clone()];
-                let at = share_on_line(&one, share).unwrap().point;
-                let side =
-                    |was: &[Line], now: &[Line], along: f64| LinePlace { along, side: LineSide::Left }.followed(at, was, now).unwrap().side;
-                if side(&one, std::slice::from_ref(now), share) != LineSide::Left {
-                    wrong.push(format!("{what}, {share}"));
+        for (cases, kept) in [(&same, true), (&turned, false)] {
+            for (what, was, now) in cases {
+                let first: f64 =
+                    share_on_line(was, 1.0).map(|_| was[0].windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum()).unwrap();
+                let all: f64 = was.iter().flat_map(|l| l.windows(2)).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+                for k in 0..=10 {
+                    // Along the first part, short of where the next begins.
+                    let along = f64::from(k) / 10.0 * first / all * 0.999;
+                    let at = share_on_line(was, along).unwrap().point;
+                    for (side, other) in [(LineSide::Left, LineSide::Right), (LineSide::Right, LineSide::Left)] {
+                        let expected = if kept { side } else { other };
+                        if (LinePlace { along, side }).followed(at, was, now).map(|p| p.side) != Some(expected) {
+                            wrong.push(format!("{what}: {side:?} at {along:.3}"));
+                        }
+                    }
                 }
-                if side(&one, std::slice::from_ref(&back), share) != LineSide::Right {
-                    wrong.push(format!("{what} and drawn the other way, {share}"));
-                }
-            }
-            let one = vec![was.clone(), apart.clone()];
-            let on = share_on_line(&one, 0.1).unwrap();
-            let turned = vec![was.iter().rev().copied().collect(), apart];
-            let place = LinePlace { along: 0.1, side: LineSide::Left };
-            if place.followed(on.point, &one, &turned).unwrap().side != LineSide::Right {
-                wrong.push(format!("{what}: one part of two drawn the other way"));
             }
         }
         assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
