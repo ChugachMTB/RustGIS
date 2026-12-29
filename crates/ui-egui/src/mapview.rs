@@ -3188,10 +3188,17 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     let looped = matches!(parts.as_slice(), [part] if part.first() == part.last());
     let there = |share: f64| share_on_line(&parts, if looped && !(0.0..=1.0).contains(&share) { share.rem_euclid(1.0) } else { share });
     let Some(here) = labelled.place_of(app, rect, &parts, &kept) else { return true };
+    // Whether the line's parts from one to another meet, end to start, to within rounding (points on the screen).
+    let unbroken = |a: usize, b: usize| {
+        // (One of no length isn't drawn, nor is a label ever on it.)
+        let long = |part: &&Vec<(f64, f64)>| part.iter().any(|p| Some(p) != part.first());
+        let run = parts.iter().take(a.max(b) + 1).skip(a.min(b)).filter(long);
+        run.clone().zip(run.skip(1)).all(|(a, b)| a.last().zip(b.first()).is_some_and(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1) < 0.01))
+    };
     // How far the arrow's way each step takes it: none over a gap between the line's parts.
     let gain = |on: OnLine| {
         let (east, south) = (on.point.0 - here.point.0, on.point.1 - here.point.1);
-        (east.hypot(south) <= step * 1.01).then_some((east * dx + south * dy, on))
+        unbroken(here.part, on.part).then_some((east * dx + south * dy, on))
     };
     let steps = [-step, step].into_iter().filter_map(|d| gain(there(here.share + d / length)?));
     // An arrow square to the line, or past where it turns back, moves it neither way.
@@ -11354,6 +11361,49 @@ mod tests {
             assert!(was > if stops { 3.9 } else { 4.2 }, "{shape}: {was}");
             let back = press(egui::Key::ArrowLeft);
             assert!(back < was && back > was - 0.2, "{shape}: {was} {back}");
+        }
+    }
+
+    /// A gap shorter than an arrow's step stops the label too, from either side of it. Parts that meet, to within
+    /// rounding, have none, whatever part of no length is between them.
+    #[test]
+    fn an_arrow_stops_at_a_gap_shorter_than_its_step() {
+        for (next, between, stops) in [
+            ([-1.0, 1.0], None, true),
+            ([-2.0, 0.0], None, true),
+            ([1.0, 0.0], None, true),
+            ([0.0, 0.0], None, false),
+            ([1e-6, -1e-6], None, false),
+            ([0.0, 0.0], Some([30.0, 30.0]), false),
+        ] {
+            let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+            let id = h.state().session.map().layer_by_name("Trails").unwrap().id;
+            h.state_mut().session.map_mut().layer_mut(id).unwrap().labels.default.size = 10.0;
+            // Two parts 100 points long, the second from `next`, in points from the end of the first.
+            let end = selection_screen(&h, [2.0, 2.0]);
+            let (rect, map) = (h.state().map.view_rect.unwrap().0, h.state().session.map());
+            let place = |x: f64, y: f64| {
+                let (x, y) = (f64::from(end.x - rect.min.x) + x, f64::from(end.y - rect.min.y) + y);
+                let at = map.camera.try_to_map(x, y, f64::from(rect.width()), f64::from(rect.height()));
+                at.and_then(|at| map.to_lonlat(at)).map(|c| [c.x, c.y]).unwrap()
+            };
+            let mut parts = vec![vec![place(-100.0, 0.0), place(0.0, 0.0)]];
+            parts.extend(between.map(|[x, y]| vec![place(x, y); 2]));
+            parts.push(vec![place(next[0], next[1]), place(next[0] + 100.0, next[1])]);
+            let shape = json!({"type": "MultiLineString", "coordinates": parts});
+            h.state_mut().run("edit.setGeometry", json!({"layer": id, "row": 0, "geometry": shape})).unwrap();
+            ridge(&mut h);
+            drag_ridge(&mut h, vec2(12.0, 0.0), egui::Modifiers::NONE);
+            for (from, key) in [(-0.5, egui::Key::ArrowRight), (0.5, egui::Key::ArrowLeft)] {
+                let along = (100.0 + from) / 200.0;
+                h.state_mut().run("labels.move", json!({"layer": id, "row": 0, "along": along, "side": "left"})).unwrap();
+                let was = ridge_moved(&h).unwrap();
+                ridge(&mut h);
+                h.key_press(key);
+                h.step();
+                let now = ridge_moved(&h).unwrap();
+                assert_eq!(now == was, stops, "{next:?} {between:?} {key:?}: {was:?} {now:?}");
+            }
         }
     }
 
