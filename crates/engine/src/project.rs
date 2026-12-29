@@ -736,6 +736,10 @@ pub struct Project {
     /// unless the open takes them first to count them with its own reads; never saved.
     #[serde(skip)]
     pub(crate) unread_rasters: Tally,
+    /// The settings that didn't read of tile layers an import made raster layers, counted by the
+    /// next repair with the other tile layers'; never saved.
+    #[serde(skip)]
+    pub(crate) converted_tile_settings: Tally,
     /// The layouts a read couldn't take halos in as given, each with how many of its elements
     /// ([`halos_unread_notice`]), consumed likewise.
     #[serde(skip)]
@@ -1455,11 +1459,10 @@ pub struct StyleItem {
     pub labels: rustgis_map::Labeling,
     #[serde(default)]
     pub transparency: f32,
-    /// How many of its fill levels it was read with other than saved, to be said where it was
-    /// read ([`rustgis_map::fills::de_level`]); 0 for a style not read from a file. Not part of
-    /// the style: two styles alike but for it are equal.
+    /// What it was read with other than saved, to be said where it was read; none for a style not
+    /// read from a file. Not part of the style: two styles alike but for it are equal.
     #[serde(skip)]
-    pub levels_unread: u32,
+    pub levels_unread: rustgis_map::fills::Unread,
     /// Runtime counts of repaired renderer strokes; excluded from saved styles and equality.
     #[serde(skip)]
     pub stroke_repairs: rustgis_map::symbology::StrokeRepairs,
@@ -1468,7 +1471,7 @@ pub struct StyleItem {
 impl StyleItem {
     /// Clears transient renderer repairs once an imported style has reported them.
     pub(crate) fn clear_read_counts(&mut self) {
-        self.levels_unread = 0;
+        self.levels_unread = Default::default();
         self.stroke_repairs = Default::default();
     }
 }
@@ -1496,7 +1499,7 @@ impl<'de> Deserialize<'de> for StyleItem {
         let ((read, strokes), n) =
             rustgis_map::fills::counted(|| rustgis_map::symbology::counted_stroke_repairs(|| StyleItem::deserialize(d)));
         let mut item = read?;
-        item.levels_unread = u32::try_from(n).unwrap_or(u32::MAX);
+        item.levels_unread = n;
         item.stroke_repairs = strokes;
         Ok(item)
     }
@@ -1883,6 +1886,7 @@ impl Project {
             read_notices: Vec::new(),
             styles_unread: 0,
             unread_rasters: Tally::default(),
+            converted_tile_settings: Tally::default(),
             halos_unread: Vec::new(),
             turns_dropped: Vec::new(),
             format: FORMAT,
@@ -2228,7 +2232,7 @@ impl Project {
             .into_iter()
             .map(|(code, text)| (ReadPart::Layouts, ReadNotice::loss(code, text)))
             .collect();
-        let mut done = Repaired::default();
+        let mut done = Repaired { tile_settings: std::mem::take(&mut self.converted_tile_settings), ..Repaired::default() };
         let (mut unread_rasters, mut unread_vectors, mut unread_tiles) = (Tally::default(), Tally::default(), Tally::default());
         // Files skip the commands' limits, and notebooks and presentations are found (and
         // notebooks trusted) by name, so names are made unique.
@@ -2538,6 +2542,10 @@ impl Project {
                 done.group_parents.add(tidy.parents, &area.data.name);
                 done.group_anchors.add(tidy.anchors, &area.data.name);
                 done.themes(area.data.repair_themes(), &area.data.name);
+                for t in &mut area.data.tiles {
+                    let settings = usize::try_from(std::mem::take(&mut t.unread)).unwrap_or(usize::MAX);
+                    done.tile_settings.add(settings, &t.name);
+                }
             }
         }
         self.unread_rasters.absorb(unread_rasters);
@@ -4138,10 +4146,10 @@ pub(crate) fn content_notices(repairs: rustgis_map::content::ContentRepairs, nam
 }
 
 /// Successful tile additions use the same counted, redacted notices as project reads.
-pub(crate) fn tile_notices(repairs: rustgis_map::tiles::TileRepairs, name: &str) -> Vec<NoticeText> {
+pub(crate) fn tile_notices(repairs: rustgis_map::tiles::TileRepairs, name: &str) -> Vec<ReadNotice> {
     let mut done = Repaired::default();
     done.tile(repairs, name);
-    done.notices(name, "while checking the tile layer").into_iter().map(|(_, n)| n.text).collect()
+    done.notices(name, "while checking the tile layer").into_iter().map(|(_, n)| n).collect()
 }
 
 /// What [`Project::repair`] removed, cut or renamed outside the layouts, for its notices.
@@ -4390,7 +4398,11 @@ impl Repaired {
         }
         let t = &self.tile_settings;
         if t.count > 0 {
-            let text = message("{n} tile coverage or numeric setting(s) removed or brought into range {when} ({places})", t, vec![]);
+            let text = message(
+                "{n} tile coverage, legend, hidden layer or numeric setting(s) left out or brought into range {when} ({places})",
+                t,
+                vec![],
+            );
             let full = NoticeText::format("{name}: {message}", [("name", name.into()), ("message", text)]);
             notices.push((ReadPart::Maps, ReadNotice::loss(LossCode::ChangedRepaired, full)));
         }
@@ -4495,12 +4507,12 @@ pub(crate) fn layout_notices(
     };
     say(
         LossCode::ChangedRepaired,
-        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a shadow on an element that casts none, a text outline or fill that couldn't be read, letters with neither a fill nor an outline (filled again) or columns beside a legend's one row repaired {when} (in {places})",
+        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a map frame grid's coordinate system too long to keep, a shadow on an element that casts none, a text outline or fill that couldn't be read, letters with neither a fill nor an outline (filled again) or columns beside a legend's one row repaired {when} (in {places})",
         |r| r.elements_adjusted,
     );
     say(
         LossCode::ChangedCut,
-        "{name}: {n} layout element(s) with a name, text, polygon or curve points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits, or with map frame grids past the fourth left undrawn, {when} (in {places})",
+        "{name}: {n} layout element(s) with a name, title, text, polygon or curve points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits, or with map frame grids past the fourth left undrawn, {when} (in {places})",
         |r| r.elements_cut,
     );
     say(LossCode::DroppedOverLimit, "{name}: {n} layout element(s) beyond the 500 a layout holds removed {when} (in {places})", |r| {
@@ -4578,6 +4590,7 @@ impl Durable for Project {
             read_notices: _,
             styles_unread: _,
             unread_rasters: _,
+            converted_tile_settings: _,
             halos_unread: _,
             turns_dropped: _,
             format: _,
