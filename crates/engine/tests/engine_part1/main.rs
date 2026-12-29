@@ -17294,3 +17294,74 @@ fn labels_move_along_their_lines() {
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(moved(&s), both);
 }
+
+/// `labels.move` with no class is the class every other label falls to, whatever it is called.
+#[test]
+fn a_label_slides_in_the_default_class_when_that_is_renamed() {
+    let mut s = Session::new(Project::default());
+    s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
+    let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
+    s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
+    s.run("labels.placement", &json!({"layer": "Trails", "position": "curved"})).unwrap();
+    let id = s.map().layer_by_name("Trails").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().labels.default.name = "Rest".into();
+    s.run("labels.move", &json!({"layer": "Trails", "row": 0, "along": 0.25})).unwrap();
+    assert_eq!(s.map().layer_by_name("Trails").unwrap().labels.default.moved.len(), 1);
+    let said = s.run("labels.move", &json!({"layer": "Trails", "class": "Default", "row": 0, "along": 0.5})).unwrap_err();
+    assert!(said.contains("'Default'"), "{said}");
+}
+
+/// Flip Line leaves a label moved along its line where it is, in every class, as one step to undo.
+#[test]
+fn flip_line_leaves_a_label_moved_along_it_where_it_is() {
+    let mut s = Session::new(Project::default());
+    s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
+    let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
+    s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
+    s.run("labels.class.add", &json!({"layer": "Trails", "name": "Big", "where": "name = 'Ridge'"})).unwrap();
+    for class in ["Default", "Big"] {
+        s.run("labels.placement", &json!({"layer": "Trails", "class": class, "position": "curved"})).unwrap();
+        s.run("labels.move", &json!({"layer": "Trails", "class": class, "row": 0, "along": 0.25, "side": "left"})).unwrap();
+    }
+    let moved = |s: &Session| s.map().layer_by_name("Trails").unwrap().labels.in_order().map(|c| c.moved.clone()).collect::<Vec<_>>();
+    let before = moved(&s);
+    s.run("select.rows", &json!({"layer": "Trails", "rows": [0]})).unwrap();
+    s.run("edit.flip", &Value::Null).unwrap();
+    for (now, was) in moved(&s).iter().flatten().zip(before.iter().flatten()) {
+        assert_eq!(now.at, was.at);
+        assert_eq!(json!(now.line), json!({"along": 0.75, "side": "right"}));
+    }
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(moved(&s), before);
+}
+
+/// A label moved along its line becomes an annotation beside the line, where the map drew it, and
+/// says so; while its class places labels otherwise, its place on the line isn't used.
+#[test]
+fn a_label_moved_along_its_line_converts_where_it_is_drawn() {
+    for (position, beside) in [("curved", true), ("parallel", true), ("above", false)] {
+        let mut s = Session::new(Project::default());
+        s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
+        let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
+        s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
+        s.run("labels.field", &json!({"layer": "Trails", "field": "name"})).unwrap();
+        s.run("labels.placement", &json!({"layer": "Trails", "position": "curved", "lineOffset": 4})).unwrap();
+        s.run("labels.move", &json!({"layer": "Trails", "row": 0, "along": 0.75, "side": "right"})).unwrap();
+        s.run("labels.placement", &json!({"layer": "Trails", "position": position})).unwrap();
+        s.run("layer.zoomTo", &json!({"layer": "Trails"})).unwrap();
+        let mark = s.notice_mark();
+        s.run("labels.convert", &json!({"layer": "Trails"})).unwrap();
+        let said = s.notices_since(mark).iter().any(|n| n.text.contains("moved along their lines"));
+        assert_eq!(said, beside, "{position}");
+        let l = s.map().layer_by_name("Trails Annotation").unwrap();
+        let g = l.dataset.features.row(0).unwrap().geometry().unwrap().into_owned();
+        let rustgis_data::Geometry::Point(at) = l.dataset.geometry_to_lonlat(&g).unwrap().into_owned() else { panic!("a point") };
+        if beside {
+            assert!((at.x - 7.5).abs() < 0.2 && at.y < -0.02 && at.y > -1.5, "{position}: {at:?}");
+        } else {
+            // (At the line's middle vertex, as one never moved.)
+            assert!((at.x - 10.0).abs() < 0.5, "{position}: {at:?}");
+        }
+        assert!(l.labels.default.moved.is_empty(), "{position}");
+    }
+}

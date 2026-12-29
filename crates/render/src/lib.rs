@@ -12414,6 +12414,12 @@ fn globe_runs(g: &Globe, part: &[Coord]) -> Vec<Vec<(f32, f32)>> {
     runs
 }
 
+/// A line's runs on the globe in screen points, as it is drawn there: bent along great circles and
+/// cut at the horizon, even where none of its own places are in sight.
+pub fn globe_line_on_screen(g: &Globe, part: &[Coord]) -> Vec<Vec<(f64, f64)>> {
+    globe_line_runs(g, part).into_iter().map(|run| run.into_iter().map(|v| g.project(v)).collect()).collect()
+}
+
 /// A label kept beside its line by hand ([`rustgis_map::line_place`]), its place on the line drawn at
 /// `at`: on the whole line, as the view's edge isn't the line's.
 fn label_beside(
@@ -12427,6 +12433,10 @@ fn label_beside(
 ) -> Option<slide_labels::Beside> {
     let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
     for part in parts {
+        if let Some(g) = &ctx.globe {
+            runs.extend(globe_line_on_screen(g, part));
+            continue;
+        }
         let points: Vec<_> = part.iter().map(|p| ctx.screen(*p).filter(|(x, y)| x.is_finite() && y.is_finite())).collect();
         runs.extend(points.split(Option::is_none).map(|run| run.iter().flatten().copied().collect()));
     }

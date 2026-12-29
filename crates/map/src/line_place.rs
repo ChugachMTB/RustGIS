@@ -18,6 +18,17 @@ pub struct LinePlace {
     pub side: LineSide,
 }
 
+impl LinePlace {
+    /// The same place on the line drawn the other way.
+    pub fn reversed(self) -> LinePlace {
+        let side = match self.side {
+            LineSide::Left => LineSide::Right,
+            LineSide::Right => LineSide::Left,
+        };
+        LinePlace { along: 1.0 - self.along, side }
+    }
+}
+
 /// A place on a line of one or more parts, in whatever plane its points are given.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OnLine {

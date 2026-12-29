@@ -574,6 +574,8 @@ struct Built {
     view_size: (f64, f64),
     cut: usize,
     flattened: usize,
+    /// Labels moved along their lines, made upright beside them.
+    unslid: usize,
     repeated: usize,
     not_placed: usize,
     kept_callouts: usize,
@@ -1739,12 +1741,16 @@ fn place_on_line(
     side: Option<LineSide>,
 ) -> Result<([f64; 2], LinePlace), String> {
     let layer = s.map().layer(s.layer_id(p)?).ok_or("the layer no longer exists")?;
-    let class = layer.labels.class(class_param(p, "class")?.unwrap_or("Default")).ok_or("no such label class")?;
+    let class = match class_param(p, "class")? {
+        None => &layer.labels.default,
+        Some(n) => layer.labels.class(n).ok_or_else(|| format!("no label class named '{n}'"))?,
+    };
     if !class.placement.along_line() {
         return Err("along and side move a label along its line: set labels.placement's position to curved or parallel first".into());
     }
     let row = layer.dataset.features.rows().find(|f| f.id() == feature).ok_or("feature is not present in the layer's loaded features")?;
-    let shape = layer.dataset.geometry_to_lonlat(row.geometry().ok_or("the feature has no shape")?)?;
+    let held = row.geometry().ok_or("the feature has no shape")?;
+    let shape = layer.dataset.geometry_to_lonlat(&held)?;
     let Geometry::Line(parts) = shape.as_ref() else { return Err("along and side move a line's label".into()) };
     // Measured on the web map's plane, which keeps shapes as the screen has them.
     let plane = |c: Coord| {
@@ -2344,6 +2350,8 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
     // Labels along lines made upright points on them (not those moved by hand), and of them those
     // whose class repeats along lines (each converted once), said once each.
     let (mut flattened, mut repeated) = (0usize, 0usize);
+    // And labels moved along their lines, made upright where they were.
+    let mut unslid = 0usize;
     for (on, name, kind) in
         [(size_field, "SIZE", FieldType::Double), (by_color, "COLOR", FieldType::Text), (by_angle, "ANGLE", FieldType::Double)]
     {
@@ -2463,8 +2471,20 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
             // (its class's offset leaves it).
             // One that can't be placed in the layer's own system stays at its label point, and
             // isn't moved in the annotation's labels either.
-            let moved_to = class.moved_to(ft.id());
+            // One kept beside its line is put where it is drawn there; while its class places
+            // labels otherwise, its place on the line waits, as on the map.
+            let kept = class.moved_label(ft.id()).filter(|m| m.line.is_none() || class.placement.along_line());
+            let slid = kept.filter(|m| m.line.is_some() && along_line);
+            let moved_to = kept.filter(|_| slid.is_none()).map(|m| m.at);
             let (put, at) = match moved_to.map(|put| (put, put_at(put))) {
+                None if let Some(m) = slid => {
+                    // (Not placed, on the line itself. On its feature's label point, that.)
+                    let there = match sites.get(&(ft.id(), i)) {
+                        Some(site) => site.at.map(|c| [c.x, c.y]),
+                        None => Some(m.at),
+                    };
+                    (None, there.and_then(put_at).unwrap_or(at))
+                }
                 Some((put, Some(placed))) => (Some(put), placed),
                 Some((_, None)) => (None, at),
                 None => {
@@ -2505,8 +2525,9 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
             }
             ds.push(Some(Geometry::Point(at)), attrs);
             let flat = moved_to.is_none() && along_line;
-            flattened += usize::from(flat);
-            repeated += usize::from(flat && class.repeat.is_some());
+            flattened += usize::from(flat && slid.is_none());
+            unslid += usize::from(slid.is_some());
+            repeated += usize::from(flat && slid.is_none() && class.repeat.is_some());
             if let (Some(put), Some(new)) = (put, ds.features.rows().next_back()) {
                 moved.push((i, new.id(), put));
             }
@@ -2599,6 +2620,7 @@ fn build(l: &Layer, g: &Given, placed: Placed, unread: Option<super::whole::Unre
         view_size: g.view_size,
         cut,
         flattened,
+        unslid,
         repeated,
         not_placed,
         kept_callouts,
@@ -2627,6 +2649,7 @@ fn land(s: &mut Session, id: u32, built: Built) -> Result<(Value, u32), String> 
         view_size,
         cut,
         flattened,
+        unslid,
         repeated,
         not_placed,
         kept_callouts,
@@ -2649,6 +2672,12 @@ fn land(s: &mut Session, id: u32, built: Built) -> Result<(Value, u32), String> 
         NoticeText::format(
             "{name}: {n} label(s) along lines made upright points at their lines' middle vertex, no longer laid along the line",
             [("name", ds.name.clone().into()), ("n", flattened.to_string().into())],
+        )
+    });
+    let unslid_note = (unslid > 0).then(|| {
+        NoticeText::format(
+            "{name}: {n} label(s) moved along their lines made upright points beside them, no longer laid along the line",
+            [("name", ds.name.clone().into()), ("n", unslid.to_string().into())],
         )
     });
     let repeated_note = (repeated > 0).then(|| {
@@ -2754,7 +2783,7 @@ fn land(s: &mut Session, id: u32, built: Built) -> Result<(Value, u32), String> 
     if let Some(note) = callouts_kept_note {
         s.notify_text(note, false);
     }
-    for note in [flattened_note, repeated_note].into_iter().flatten() {
+    for note in [flattened_note, unslid_note, repeated_note].into_iter().flatten() {
         s.notify_text(note, false);
     }
     if let Some(note) = astray_note {

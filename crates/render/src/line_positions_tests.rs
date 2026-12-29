@@ -967,3 +967,29 @@ fn a_label_moved_along_its_line_is_drawn_there() {
         assert!((there.0 - x).abs() < 1.0 && there.1 > y + 3.0 && there.1 < y + 20.0, "{there:?}");
     }
 }
+
+/// On the globe a name slid along its line stays beside the arc drawn, even with both of the line's
+/// ends behind the horizon.
+#[test]
+fn a_slid_label_stays_beside_an_arc_whose_ends_are_out_of_sight() {
+    let (mut map, id, view) = map_with_line(false);
+    map.projection = rustgis_map::Projection::Globe;
+    let layer = map.layer_mut(id).unwrap();
+    let ends = [Coord::new(-88.0, 0.0), Coord::new(88.0, 0.0)];
+    layer.dataset.features.set_geometry(0, Some(Geometry::Line(vec![ends.to_vec()])), &mut rustgis_data::ZmDrops::default());
+    layer.touch_geometry();
+    let feature = layer.dataset.features.row(0).unwrap().id();
+    let left = rustgis_map::line_place::LinePlace { along: 0.5, side: rustgis_map::line_place::LineSide::Left };
+    layer.labels.default.move_label_along(feature, Some([0.0, 0.0]), Some(left));
+    let camera = Camera::new(Coord::new(0.0, 0.0), rustgis_geom::MERCATOR_R / 400.0);
+    map.camera = camera;
+    let view = View { width: 800.0, height: 800.0, camera, ..view };
+    let globe = rustgis_map::globe::Globe::new(&camera, 800.0, 800.0);
+    assert!(ends.iter().all(|c| globe.forward(*c).is_none()), "out of sight");
+    let r = render(&mut map, &view).unwrap();
+    let l = r.labels.iter().find(|l| l.text == "road").expect("drawn");
+    let runs = globe_line_on_screen(&globe, &ends);
+    let off = rustgis_map::line_place::nearest_on_line(&runs, (f64::from(l.x), f64::from(l.y)), None, 0.0).unwrap();
+    let away = (off.point.0 - f64::from(l.x)).hypot(off.point.1 - f64::from(l.y));
+    assert!(away < 20.0, "{away} from the arc: {l:?}");
+}

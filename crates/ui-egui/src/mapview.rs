@@ -571,9 +571,9 @@ pub struct MapView {
     drag: Option<(Pos2, DragKind)>,
     /// The label being moved with the Move Label tool.
     moving_label: Option<MovingLabel>,
-    /// The label last slid along its line, which the arrow keys then move: the project it was in,
-    /// and its layer, feature and class.
-    slid_label: Option<(u64, u32, u64, String)>,
+    /// The label last slid along its line, which the arrow keys then move: the project and the map
+    /// it was in, and its layer, feature and class.
+    slid_label: Option<((u64, usize), u32, u64, String)>,
     sketch: Vec<Coord>,
     sketch_class: Option<crate::annotation_classes::SketchClass>,
     selection_gesture: Option<SelectionGesture>,
@@ -3067,11 +3067,17 @@ fn label_line(app: &RustGisApp, rect: Rect, layer: u32, feature: u64, class: &st
     let layer = map.layer(layer)?;
     let class = layer.labels.class(class).filter(|c| c.placement.along_line())?;
     let row = layer.dataset.features.rows().find(|f| f.id() == feature)?;
-    let shape = layer.dataset.geometry_to_lonlat(row.geometry()?).ok()?;
+    let held = row.geometry()?;
+    let shape = layer.dataset.geometry_to_lonlat(&held).ok()?;
     let Geometry::Line(parts) = shape.as_ref() else { return None };
     let screen = |c: &Coord| lonlat_to_screen(app, rect, *c).map(|p| (f64::from(p.x - rect.min.x), f64::from(p.y - rect.min.y)));
     let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
+    let globe = globe(app, rect);
     for part in parts {
+        if let Some(g) = &globe {
+            runs.extend(rustgis_engine::render::globe_line_on_screen(g, part));
+            continue;
+        }
         let points: Vec<_> = part.iter().map(screen).collect();
         runs.extend(points.split(Option::is_none).map(|run| run.iter().flatten().copied().collect()));
     }
@@ -3079,16 +3085,22 @@ fn label_line(app: &RustGisApp, rect: Rect, layer: u32, feature: u64, class: &st
     Some((runs, (class.line_offset * 1.33 * layer.size_factor(map.scale()), curved)))
 }
 
+/// The arrow keys, in the order their owners are listed.
+const ARROWS: [egui::Key; 4] = [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown];
+
 /// The arrow keys, with the Move Label tool: the label last slid, while it is in view, moves a quarter
 /// of its text's height along its line, the way of the arrow. Whether the arrows are its: the map
-/// then stays.
-fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect) -> bool {
-    let arrows = [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown];
-    if !ui.input(|i| i.modifiers.is_none() && arrows.iter().any(|k| i.key_down(*k) || i.key_pressed(*k))) {
+/// then stays. `owns` says which of `ARROWS` are the map's, as [`crate::inuse::held_in`] has them.
+fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bool {
+    let mine = |key| ARROWS.iter().zip(owns).any(|(k, own)| own && *k == key);
+    if !ui.input(|i| i.modifiers.is_none() && ARROWS.iter().any(|k| mine(*k) && (i.key_down(*k) || i.key_pressed(*k)))) {
         return false;
     }
-    let (Tool::MoveLabel, Some((opened, layer, feature, class))) = (app.session.tool, app.map.slid_label.clone()) else { return false };
-    let Some((parts, _)) = label_line(app, rect, layer, feature, &class).filter(|_| opened == app.session.opened) else { return false };
+    let (Tool::MoveLabel, Some((on, layer, feature, class))) = (app.session.tool, app.map.slid_label.clone()) else { return false };
+    if on != (app.session.opened, app.session.project.active_map) {
+        return false;
+    }
+    let Some((parts, _)) = label_line(app, rect, layer, feature, &class) else { return false };
     let Some(l) = app.session.map().layer(layer) else { return false };
     let drawn = |(l, id, c)| (l, id) == (layer, feature) && label_class_name(app, l, c).is_some_and(|c| c == class);
     if !app.map.labels.iter().any(|l| l.collide.source.is_some_and(drawn)) {
@@ -3097,7 +3109,7 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect) -> bool {
     let kept = l.labels.class(&class).and_then(|c| Some((c.size * l.size_factor(app.session.map().scale()), c.moved_label(feature)?)));
     let Some((size, [x, y], line)) = kept.and_then(|(size, m)| Some((size, m.at, m.line?))) else { return false };
     let Some(at) = lonlat_to_screen(app, rect, Coord::new(x, y)).filter(|p| rect.contains(*p)) else { return false };
-    let pressed = |key| ui.input(|i| i.key_pressed(key));
+    let pressed = |key| mine(key) && ui.input(|i| i.key_pressed(key));
     let way = |less, more| f64::from(i8::from(pressed(more)) - i8::from(pressed(less)));
     let (dx, dy) = (way(egui::Key::ArrowLeft, egui::Key::ArrowRight), way(egui::Key::ArrowUp, egui::Key::ArrowDown));
     if (dx, dy) == (0.0, 0.0) {
@@ -3105,13 +3117,19 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect) -> bool {
     }
     let length: f64 = parts.iter().flat_map(|p| p.iter().zip(p.iter().skip(1))).map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1)).sum();
     let step = f64::from(size) * 1.33 / 4.0 / length;
-    // (Round a loop's start.)
-    let there = |share: f64| share_on_line(&parts, if (0.0..=1.0).contains(&share) { share } else { share.rem_euclid(1.0) });
+    // Round a loop's start; any other line's label stops at its ends.
+    let looped = matches!(parts.as_slice(), [part] if part.first() == part.last());
+    let there = |share: f64| share_on_line(&parts, if looped && !(0.0..=1.0).contains(&share) { share.rem_euclid(1.0) } else { share });
     let at = at - rect.min;
     let on = nearest_on_line(&parts, (f64::from(at.x), f64::from(at.y)), Some(line.along), 0.5);
-    let Some((back, ahead)) = on.and_then(|on| there(on.share - step).zip(there(on.share + step))) else { return true };
+    let Some((here, (back, ahead))) = on.and_then(|on| Some((on.share, there(on.share - step).zip(there(on.share + step))?))) else {
+        return true;
+    };
     let forward = (ahead.point.0 - back.point.0) * dx + (ahead.point.1 - back.point.1) * dy >= 0.0;
     let on = if forward { ahead } else { back };
+    if on.share == here {
+        return true;
+    }
     if let Some(to) = screen_to_lonlat(app, rect, rect.min + vec2(on.point.0 as f32, on.point.1 as f32)) {
         let p = json!({"layer": layer, "class": class, "feature": feature, "to": [to.x, to.y], "along": on.share, "side": line.side});
         let _ = app.run_said("labels.move", p);
@@ -4328,13 +4346,13 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     // element, and the map stays: held keys are read here, so the table or the layout taking the
     // key presses wouldn't stop them. Each arrow is the pane's it went down in, as it is held.
     let now = crate::inuse::pane(app);
-    let map_owns = [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown]
-        .map(|key| !matches!(crate::inuse::held_in(app, key).unwrap_or(now), crate::inuse::Pane::Table | crate::inuse::Pane::Layout));
+    let map_owns =
+        ARROWS.map(|key| !matches!(crate::inuse::held_in(app, key).unwrap_or(now), crate::inuse::Pane::Table | crate::inuse::Pane::Layout));
     if tool != Tool::MoveLabel {
         app.map.slid_label = None;
     }
     let keys = !ui.ctx().egui_wants_keyboard_input() && map_owns.contains(&true);
-    if keys && !nudge_label(app, ui, rect) {
+    if keys && !nudge_label(app, ui, rect, map_owns) {
         let (mut dx, mut dy, mut turn, mut tilt) = (0.0, 0.0, 0.0, 0.0);
         ui.input(|i| {
             // An arrow held down that is the map's.
@@ -4665,7 +4683,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 let (along, side) = (line.map(|l| l.along), line.map(|l| l.side));
                 let to = json!({"layer": m.layer, "class": m.class, "feature": m.feature, "to": [c.x, c.y], "along": along, "side": side});
                 let _ = app.run_said("labels.move", to);
-                app.map.slid_label = line.map(|_| (m.project, m.layer, m.feature, m.class));
+                app.map.slid_label = line.map(|_| ((m.project, m.map), m.layer, m.feature, m.class));
             }
             app.map.moving_label = None;
             return;
@@ -10800,6 +10818,55 @@ mod tests {
                 assert_eq!(line.side, LineSide::Left);
             }
         }
+    }
+
+    /// The arrow keys stop at a line's ends, with no step to undo there, and go on round a loop's start.
+    #[test]
+    fn the_arrow_keys_stop_at_a_lines_ends_but_go_round_a_loop() {
+        let open: &[[f64; 2]] = &[[0.0, 2.0], [4.0, 2.0]];
+        // (Round, from its top the way the clock goes.)
+        let mut ring: Vec<[f64; 2]> =
+            (0..36).map(|i| f64::from(i * 10).to_radians()).map(|a| [2.0 + 2.0 * a.sin(), 2.0 + 2.0 * a.cos()]).collect();
+        ring.push([2.0, 4.0]);
+        let ring = ring.as_slice();
+        for (line, end, key, goes) in [
+            (open, 1.0, egui::Key::ArrowRight, false),
+            (open, 0.0, egui::Key::ArrowLeft, false),
+            (open, 1.0, egui::Key::ArrowLeft, true),
+            (ring, 0.0, egui::Key::ArrowLeft, true),
+        ] {
+            let mut h = trail_harness(line);
+            ridge(&mut h);
+            drag_ridge(&mut h, vec2(40.0, 0.0), egui::Modifiers::NONE);
+            h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": end, "side": "left"})).unwrap();
+            let was = ridge_moved(&h).unwrap();
+            ridge(&mut h);
+            let camera = h.state().session.map().camera;
+            h.key_press(key);
+            h.step();
+            assert_eq!(h.state().session.map().camera, camera, "the label's key, not the map's");
+            let now = ridge_moved(&h).unwrap();
+            let gone = (now.line.unwrap().along - was.line.unwrap().along).abs();
+            let near = gone < 0.1 || (line == ring && gone > 0.9);
+            assert!((now != was) == goes && near, "{end} {key:?}: {was:?} {now:?}");
+        }
+    }
+
+    /// A name slid in one map isn't moved by the arrows in another, though a copy has the same ids.
+    #[test]
+    fn the_arrow_keys_leave_a_copied_maps_label() {
+        let mut h = trail_harness([[0.0, 2.0], [4.0, 2.0]].as_slice());
+        ridge(&mut h);
+        drag_ridge(&mut h, vec2(40.0, 0.0), egui::Modifiers::NONE);
+        let was = ridge_moved(&h).unwrap();
+        let first = h.state().session.project.active_map;
+        h.state_mut().run("map.duplicate", json!({})).unwrap();
+        assert_ne!(h.state().session.project.active_map, first);
+        assert_eq!(ridge_moved(&h).unwrap(), was, "copied with it");
+        ridge(&mut h);
+        h.key_press(egui::Key::ArrowLeft);
+        h.step();
+        assert_eq!(ridge_moved(&h).unwrap(), was);
     }
 
     /// The arrow keys are the map's but while a label just slid is in view: none pressed, with Shift,
