@@ -14289,6 +14289,72 @@ fn a_script_converts_labels_beside_a_layer_a_line_before_it_updated() {
     }
 }
 
+/// A script that slides a label, changes its line and converts the labels takes the annotation made ahead, with the
+/// label where the same commands run one at a time put it: beside the line, on the side it was on the ground.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_script_converts_a_slid_label_whose_line_it_changed() {
+    use rustgis_analysis::control::Control;
+    use rustgis_data::raster::Crs::WebMercator;
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType};
+    use rustgis_geom::Coord;
+    let session = || {
+        let mut s = Session::new(Project::default());
+        let mut ds = Dataset::new("Roads", GeometryType::Polyline, vec![Field::new("n", FieldType::Integer)]);
+        for y in [45.0, 45.3] {
+            let line = [10.0, 10.5, 11.0, 11.5].map(|x| Coord::new(x, y)).to_vec();
+            ds.push(Some(Geometry::Line(vec![line])), vec![rustgis_data::Value::Int(1)]);
+        }
+        ds.hold_as(WebMercator, Some(WebMercator)).unwrap();
+        crate::cmd::layer::add_dataset(&mut s, ds);
+        s.run("labels.by", &json!({"layer": "Roads", "text": "n"})).unwrap();
+        s.run("labels.placement", &json!({"layer": "Roads", "position": "curved", "lineOffset": 8})).unwrap();
+        s.run("map.zoomFull", &json!({})).unwrap();
+        s
+    };
+    let made = |s: &Session| {
+        let ds = &s.map().layer_by_name("Roads Annotation").unwrap().dataset;
+        ds.features.to_rows().iter().map(|row| format!("{row:?}")).collect::<Vec<_>>()
+    };
+    let slide = |side: &str| vec![("labels.move", json!({"layer": "Roads", "row": 0, "along": 0.25, "side": side}))];
+    let flip = vec![("select.rows", json!({"layer": "Roads", "rows": [0]})), ("edit.flip", json!({}))];
+    let geometry = vec![("gp.run", json!({"tool": "calculateGeometry", "params": {"input": "Roads"}}))];
+    for side in ["left", "right"] {
+        let mut unchanged = Vec::new();
+        for (what, changes) in [
+            ("nothing", vec![]),
+            ("a flip", flip.clone()),
+            ("its fields", geometry.clone()),
+            ("both", [flip.clone(), geometry.clone()].concat()),
+        ] {
+            let lines = [slide(side), changes, vec![("labels.convert", json!({"layer": "Roads"}))]].concat();
+            let mut apart = session();
+            for (id, p) in &lines {
+                apart.run(id, p).unwrap_or_else(|e| panic!("{what}, {side}, {id}: {e}"));
+            }
+            let mut s = session();
+            let script: String = lines.iter().map(|(id, p)| format!("{id} {p}\n")).collect();
+            let read = crate::cmd::reads::read_ahead(&mut s, "script.run", &json!({"script": script})).unwrap();
+            let read = std::thread::spawn(move || read.run(&Control::new())).join().unwrap().unwrap();
+            crate::cmd::reads::read_land(&mut s, read).unwrap_or_else(|e| panic!("{what}, {side}: {e}"));
+            assert_eq!(made(&s), made(&apart), "{what}, {side}");
+            let place = |s: &Session| s.map().layer_by_name("Roads").unwrap().labels.default.moved.clone();
+            assert_eq!(place(&s), place(&apart), "{what}, {side}");
+            // Where the label is on the ground: the annotation's point, whatever was done to the line.
+            let l = s.map().layer_by_name("Roads Annotation").unwrap();
+            let point = match l.dataset.features.geometry(0).as_deref() {
+                Some(Geometry::Point(c)) => *c,
+                other => panic!("{other:?}"),
+            };
+            unchanged.push((what, point));
+        }
+        let (_, first) = unchanged[0];
+        for (what, point) in &unchanged {
+            assert!((point.x - first.x).hypot(point.y - first.y) < 1.0, "{side}, {what}: {point:?}, not {first:?}");
+        }
+    }
+}
+
 /// #4714: Check Fit and Compare All are made ahead on a thread, as the Georeference pane's Apply is: what
 /// lands is what the command answers here, a Cancel stops it, and a wrong request is refused as it starts.
 #[cfg(not(target_arch = "wasm32"))]
