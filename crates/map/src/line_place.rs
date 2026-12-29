@@ -19,22 +19,16 @@ pub struct LinePlace {
 }
 
 impl LinePlace {
-    /// The same place on the line drawn the other way.
-    pub fn reversed(self) -> LinePlace {
+    /// The same place, kept at `at`, once its line, which ran `way` there, is `now`: on the leg there that
+    /// runs that way, or where the line now runs back, on the other side as it runs.
+    pub fn followed(self, at: Point, way: Point, now: &[Vec<Point>]) -> Option<LinePlace> {
+        let on = leg_there(now, at, self.along, 1.0, || Some(way))?;
         let side = match self.side {
+            _ if on.way.0 * way.0 + on.way.1 * way.1 >= 0.0 => self.side,
             LineSide::Left => LineSide::Right,
             LineSide::Right => LineSide::Left,
         };
-        LinePlace { along: 1.0 - self.along, side }
-    }
-
-    /// The same place, kept at `at`, once its line, which `was`, is `now`: on the leg there that runs the
-    /// way its own did, or where the line now runs back, on the other side as it runs.
-    pub fn followed(self, at: (f64, f64), was: &[Vec<(f64, f64)>], now: &[Vec<(f64, f64)>]) -> Option<LinePlace> {
-        let old = nearest_on_line(was, at, Some(self.along), 1.0)?;
-        let on = leg_there(now, at, self.along, 1.0, || Some(old.way))?;
-        let back = on.way.0 * old.way.0 + on.way.1 * old.way.1 < 0.0;
-        Some(LinePlace { along: on.share, side: if back { self.reversed().side } else { self.side } })
+        Some(LinePlace { along: on.share, side })
     }
 }
 
@@ -155,7 +149,7 @@ mod tests {
         let back = |l: &[Vec<Point>]| l.iter().rev().map(|p| p.iter().rev().copied().collect()).collect::<Vec<Vec<_>>>();
         let kept = LinePlace { along: 0.2, side: LineSide::Left };
         for was in [&line, &ring] {
-            let at = share_on_line(was, 0.2).unwrap().point;
+            let OnLine { point: at, way, .. } = share_on_line(was, 0.2).unwrap();
             let mut edited = was.clone();
             *edited.last_mut().unwrap().last_mut().unwrap() = (53.0, 24.0);
             for (now, side) in [
@@ -164,13 +158,13 @@ mod tests {
                 (back(was), LineSide::Right),
                 (back(&edited), LineSide::Right),
             ] {
-                let f = kept.followed(at, was, &now).unwrap();
+                let f = kept.followed(at, way, &now).unwrap();
                 assert_eq!(f.side, side, "{now:?}");
                 let there = share_on_line(&now, f.along).unwrap().point;
                 assert!((there.0 - at.0).hypot(there.1 - at.1) < 1e-6, "{there:?} {at:?}");
             }
         }
-        assert!(kept.followed((1.0, 0.0), &line, &[]).is_none() && kept.followed((1.0, 0.0), &[], &line).is_none());
+        assert!(kept.followed((1.0, 0.0), (1.0, 0.0), &[]).is_none());
     }
 
     /// Where a line passes one place both ways, the way it ran there says which leg, not a share that no

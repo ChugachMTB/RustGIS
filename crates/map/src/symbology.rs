@@ -3897,15 +3897,6 @@ impl LabelClass {
         self.move_label_along(id, at, None)
     }
 
-    /// Keeps feature `id`'s label where it is beside its line once that is drawn the other way.
-    pub fn flip_moved_label(&mut self, id: u64) {
-        if let Ok(i) = self.moved.binary_search_by_key(&id, |m| m.id)
-            && let Some(m) = self.moved.get_mut(i)
-        {
-            m.line = m.line.map(crate::line_place::LinePlace::reversed);
-        }
-    }
-
     /// The same as [`LabelClass::move_label`], beside its line at the place `at` on it when `line` says how
     /// ([`MovedLabel::line`]).
     pub fn move_label_along(&mut self, id: u64, at: Option<[f64; 2]>, line: Option<crate::line_place::LinePlace>) -> bool {

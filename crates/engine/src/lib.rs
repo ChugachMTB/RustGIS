@@ -1590,6 +1590,7 @@ pub struct Session {
     /// the command fails ([`PutAside`]); and how deep commands run within commands now.
     put_aside: Option<Box<PutAside>>,
     pub(crate) depth: u32,
+    pub(crate) slid_ways: cmd::labels::SlidWays,
     /// The maps there when the outermost mutating transaction started, or when it replaced the
     /// project: only one of them follows the first layer's coordinate system, not one a step inside
     /// the transaction made ([`cmd::project::first_layer_watch`]).
@@ -2217,11 +2218,8 @@ fn forget_label_state_of_removed_features(before: &Project, after: &mut Project)
     for (i, m) in after.maps.iter_mut().enumerate() {
         let was = before.maps.get(i).filter(|o| o.name == m.name);
         for l in m.layers.iter_mut().filter(|l| !l.is_streamed()) {
-            if let Some(o) = was.and_then(|o| o.layers.iter().find(|o| o.id == l.id)) {
-                if o.dataset.features.shares(&l.dataset.features) {
-                    continue;
-                }
-                cmd::labels::keep_on_edited_lines(o, l);
+            if was.and_then(|o| o.layers.iter().find(|o| o.id == l.id)).is_some_and(|o| o.dataset.features.shares(&l.dataset.features)) {
+                continue;
             }
             // Bound the lookup by saved label state, not the feature count. Off-window ids stay put.
             let mut gone: std::collections::HashSet<u64> = l.labels.in_order().flat_map(|c| c.moved.iter().map(|m| m.id)).collect();
@@ -2543,6 +2541,7 @@ impl Session {
             merged: None,
             put_aside: None,
             depth: 0,
+            slid_ways: Default::default(),
             first_layer_maps: None,
             diagnostic_source: None,
             run: None,
@@ -3125,6 +3124,9 @@ impl Session {
     /// Trims history once after both the command and its maintenance have recorded their steps.
     pub(crate) fn command_epilogue(&mut self, id: &str, params: &Value, run: impl FnOnce(&mut Self) -> CmdResult) -> CmdResult {
         let outermost = self.depth == 0;
+        if outermost {
+            self.slid_ways.clear();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let journal = outermost
             .then(|| {
@@ -4169,6 +4171,7 @@ impl Session {
                 // snapshot still needs the committed file record, even without a live layer
                 // from which undo could carry that record forward.
                 self.keep_published_syncs(&mut snap);
+                cmd::labels::keep_on_changed_lines(&snap, &mut self.project, &self.slid_ways);
                 forget_label_state_of_removed_features(&snap, &mut self.project);
                 // An edit may change the dates the time slider's window filters on: bound layers
                 // whose features or fields the command changed (features are shared with the

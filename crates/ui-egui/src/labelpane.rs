@@ -996,7 +996,7 @@ fn position(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
             ui.add_space(4.0);
             let mut on = !c.it.move_freely;
             let help = tl!(
-                "A label dragged with Move Label slides along its line, one moved off it too. Hold Alt to move it anywhere, or turn this off. Labels stay where they are until dragged."
+                "A label dragged with Move Label slides along its line, and goes back onto it if it was off. Hold Alt to move it anywhere, or turn this off. Labels stay where they are until dragged."
             );
             if ui.checkbox(&mut on, tl!("Slide along the line when moved")).on_hover_text(help).changed() {
                 run(app, "labels.placement", c.params(json!({"slide": on})));

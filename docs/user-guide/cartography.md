@@ -1096,8 +1096,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   (it may be pressed or let go during the drag). With the box on, a label off its line goes back onto
   it when dragged. The box is the label class's, saved with the project, and moves no label by
   itself (`labels.placement={"layer": "Trails", "slide": false}`).
-  A sliding label stays beside the line at its distance, bending or turning with it, and changes
-  sides once it is dragged a little past the line. It goes where you put it even where the map
+  A sliding label keeps the class's distance from the line, bending or turning with it, and changes
+  sides once it is dragged a little past the line (at a distance of 0, as at first, it is on the line
+  and shows no side). Its side is its own: **Above** and **Below** move only the others. It goes where you put it even where the map
   wouldn't: a curved one on a smoother curve where the line bends sharply, or straight where even
   that can't follow it. As it is dragged, a dot on the line beside each end is filled where that end
   is about as far from the line as it should be. The arrow keys then move the last one slid by small
@@ -1119,7 +1120,7 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   were adjusted, label weights and obstacle weights that were not a whole number from 0 to 10,
   label clearances that were not a number from 0 to 100 points, label duplicate distances that
   were not a number from 1 to 2000 points, label priorities and callout line settings that did not
-  read, and Show all labels settings that were not true or false. A callout length given to `labels.placement` outside 5 to
+  read, and Show all labels and Slide along the line settings that were not true or false. A callout length given to `labels.placement` outside 5 to
   500 points is brought within range with a notice. Clean settings give no such notice.
 - **Font**: the labels' font family, any installed on the computer (Labeling pane › Symbol
   › **Font**; type part of a name to find it), or the label font the interface uses. Bold and

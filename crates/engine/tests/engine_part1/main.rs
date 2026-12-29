@@ -17402,7 +17402,8 @@ fn flip_line_leaves_a_label_moved_along_it_where_it_is() {
     assert_eq!(moved(&s).iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
     for (now, was) in moved(&s).iter().flatten().zip(before.iter().flatten()) {
         assert_eq!(now.at, was.at);
-        assert_eq!(json!(now.line), json!({"along": 0.75, "side": "right"}));
+        let line = json!(now.line);
+        assert!(line["side"] == "right" && (line["along"].as_f64().unwrap() - 0.75).abs() < 1e-9, "{line}");
     }
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(moved(&s), before);
@@ -17447,6 +17448,46 @@ fn a_line_changed_by_any_command_keeps_its_slid_label() {
     s.run("select.rows", &json!({"layer": "Trails", "rows": [0]})).unwrap();
     s.run("script.run", &json!({"script": script})).unwrap();
     assert_eq!(kept(&s), was(0.75, "left"), "moved by the script");
+}
+
+/// Of several steps of one script too, whichever of them move the label, change its line, or copy its layer
+/// or rename what it is in.
+#[test]
+fn a_script_keeps_a_slid_label_on_its_side() {
+    let line = |c: Value| json!({"type": "LineString", "coordinates": c});
+    let shape = |c: Value| format!("edit.setGeometry {}\n", json!({"layer": "Trails", "row": 0, "geometry": line(c)}));
+    let (there, back) = (shape(json!([[0, 0], [10, 0]])), shape(json!([[10, 0], [0, 0]])));
+    let place = |along: f64| format!("labels.move {}\n", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"}));
+    let flip = "edit.flip {}\n";
+    let copy = "layer.copy {\"layer\": \"Trails\"}\nlayer.paste {}\nselect.rows {\"layer\": \"Trails copy\", \"rows\": [0]}\n";
+    let class = "labels.class.rename {\"layer\": \"Trails\", \"class\": \"Default\", \"name\": \"Names\"}\n";
+    for (script, at, along, side) in [
+        (format!("{flip}{there}"), 2.5, 0.25, "left"),
+        (format!("{back}{flip}"), 2.5, 0.25, "left"),
+        (format!("{flip}{flip}"), 2.5, 0.25, "left"),
+        (format!("{flip}{class}"), 2.5, 0.75, "right"),
+        (format!("{}{back}", place(0.4)), 4.0, 0.6, "right"),
+        (format!("{}{flip}", place(0.4)), 4.0, 0.6, "right"),
+        (format!("{back}{}", place(0.4)), 6.0, 0.4, "left"),
+        (format!("{back}{}{there}", place(0.4)), 6.0, 0.6, "right"),
+        // (The record it had, but on the line as it now runs.)
+        (format!("{}{back}{}", place(0.5), place(0.5)), 5.0, 0.5, "left"),
+        (format!("{copy}{flip}"), 2.5, 0.75, "right"),
+    ] {
+        let mut s = Session::new(Project::default());
+        s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
+        s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line(json!([[0, 0], [10, 0]])), "attributes": {"name": "Ridge"}}))
+            .unwrap();
+        s.run("labels.placement", &json!({"layer": "Trails", "position": "curved"})).unwrap();
+        s.run("labels.move", &json!({"layer": "Trails", "row": 0, "along": 0.25, "side": "left"})).unwrap();
+        s.run("select.rows", &json!({"layer": "Trails", "rows": [0]})).unwrap();
+        s.run("script.run", &json!({"script": script})).unwrap();
+        let l = s.map().layer_by_name(if script.contains("layer.paste") { "Trails copy" } else { "Trails" }).unwrap();
+        let m = l.labels.default.moved[0];
+        let kept = json!(m.line);
+        assert!((m.at[0] - at).abs() < 1e-9 && (kept["along"].as_f64().unwrap() - along).abs() < 1e-9, "{script}: {m:?}");
+        assert_eq!(kept["side"], side, "{script}");
+    }
 }
 
 /// A label moved along its line becomes an annotation beside the line, where the map drew it, and
@@ -17504,7 +17545,7 @@ fn a_label_moved_along_an_edited_line_converts_onto_the_line() {
     s.run("labels.convert", &json!({"layer": "Trails"})).unwrap();
     let said: Vec<String> =
         s.notices_since(mark).iter().map(|n| n.text.to_string()).filter(|n| n.contains("moved along their lines")).collect();
-    assert!(said.len() == 1 && said[0].contains("on those lines, not beside them"), "{said:?}");
+    assert!(said.len() == 1 && said[0].contains("on the lines themselves"), "{said:?}");
     let l = s.map().layer_by_name("Trails Annotation").unwrap();
     let g = l.dataset.features.row(0).unwrap().geometry().unwrap().into_owned();
     let rustgis_data::Geometry::Point(at) = l.dataset.geometry_to_lonlat(&g).unwrap().into_owned() else { panic!("a point") };

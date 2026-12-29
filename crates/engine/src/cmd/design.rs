@@ -1842,11 +1842,7 @@ fn flip(s: &mut Session) -> CmdResult {
             let Some(row) = l.dataset.features.row(r) else { continue };
             let Some(flipped) = row.shape().and_then(|shape| GeometryZ::of(&shape).reversed()) else { continue };
             let flipped = flipped.into_shape().map_err(|e| e.to_string())?;
-            let (feature, before) = (row.id(), row.to_feature());
-            // Its label stays where it is: that place and side, as the line now runs.
-            for c in l.labels.classes.iter_mut().chain(std::iter::once(&mut l.labels.default)) {
-                c.flip_moved_label(feature);
-            }
+            let before = row.to_feature();
             l.dataset.features.set_shape(r, Some(flipped), &mut drops);
             changes.push(Change { before: Some(before), row: Some(r) });
             n += 1;
