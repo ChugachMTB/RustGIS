@@ -14349,6 +14349,7 @@ fn a_script_converts_a_slid_label_whose_line_it_changed() {
             unchanged.push((what, point));
         }
         let (_, first) = unchanged[0];
+        assert!(first.x > 1e6, "held in metres, as its layer is: {first:?}");
         for (what, point) in &unchanged {
             assert!((point.x - first.x).hypot(point.y - first.y) < 1.0, "{side}, {what}: {point:?}, not {first:?}");
         }
