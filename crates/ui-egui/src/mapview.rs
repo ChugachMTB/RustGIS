@@ -4759,8 +4759,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             moved = moved.map(|_| slid.as_ref().map_or_else(|| m.label.clone(), |s| s.label.clone()));
         }
         let slides = app.map.moving_label.as_ref().is_some_and(|m| m.slides);
-        // (Off its line it forgets its side: back on it, it takes the one it is then on.)
-        if let Some(m) = app.map.moving_label.as_mut() {
+        // (Off its line it forgets its side: back on it, it takes the one it is then on. Not while its line is
+        // only out of sight.)
+        if let Some(m) = app.map.moving_label.as_mut().filter(|m| slid.is_some() || !m.slides) {
             m.place = slid.as_ref().map(|s| s.line);
         }
         if resp.drag_stopped() {
@@ -11405,6 +11406,28 @@ mod tests {
                 assert_eq!(now == was, stops, "{next:?} {between:?} {key:?}: {was:?} {now:?}");
             }
         }
+    }
+
+    /// Its line turned out of sight round the globe in a drag, and back, a label is still on the side it was:
+    /// just past its line is too little to change sides.
+    #[test]
+    fn a_label_keeps_its_side_while_its_line_is_out_of_sight() {
+        let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+        h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+        h.state_mut().run("map.zoomToExtent", json!({"extent": [-1, -1, 5, 5]})).unwrap();
+        let at = hold_ridge(&mut h, vec2(20.0, 0.0), egui::Modifiers::NONE);
+        let under = pos2(at.x, selection_screen(&h, [2.0, 2.0]).y + 3.0);
+        let side = |h: &TestUi<'_>| h.state().map.moving_label.as_ref().unwrap().place.map(|p| p.side);
+        selection_pointer(&mut h, under, None, egui::Modifiers::NONE);
+        assert_eq!(side(&h), Some(LineSide::Left));
+        let camera = h.state().session.map().camera;
+        h.state_mut().session.map_mut().camera.center = rustgis_engine::geom::lonlat_to_merc(Coord::new(-178.0, 2.0));
+        selection_pointer(&mut h, under, None, egui::Modifiers::NONE);
+        let rect = h.state().map.view_rect.unwrap().0;
+        assert!(lonlat_to_screen(h.state(), rect, Coord::new(2.0, 2.0)).is_none(), "out of sight");
+        h.state_mut().session.map_mut().camera = camera;
+        selection_pointer(&mut h, under, None, egui::Modifiers::NONE);
+        assert_eq!(side(&h), Some(LineSide::Left));
     }
 
     /// An arrow pressed as soon as the label classes are put in another order still steps by its own label's size.
