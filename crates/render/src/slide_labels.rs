@@ -3,7 +3,7 @@
 use crate::{LabelGlyph, PlacedLabel, globe_line_on_screen, line_labels, text};
 use rustgis_geom::{Coord, lonlat_to_merc_unclamped, merc_to_lonlat};
 use rustgis_map::globe::Globe;
-use rustgis_map::line_place::{LinePlace, LineSide, OnLine, leg_there, nearest_on_line, share_on_line};
+use rustgis_map::line_place::{LinePlace, LineSide, OnLine, apart, leg_there, nearest_on_line, share_on_line};
 use rustgis_map::symbology::MovedLabel;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -32,6 +32,33 @@ pub struct SlidLabel {
 /// A name beside its line: its centre, its angle when straight, and its characters when curved.
 pub(crate) type Beside = ((f32, f32), Option<f32>, Vec<LabelGlyph>);
 
+/// The stretch of a line within `reach` of the place `at` along it, and a vertex or two more at each end, so that
+/// it ends there only where the line does; and how far along that stretch the place is.
+fn stretch<'a>(line: impl Iterator<Item = &'a (f64, f64)>, at: f64, reach: f64) -> (Vec<(f32, f32)>, f32) {
+    let (mut pts, mut starts, mut far) = (Vec::new(), (0.0, 0.0), 0.0);
+    let (mut last, mut past): (Option<(f64, f64)>, bool) = (None, false);
+    for p in line {
+        if let Some(q) = last {
+            far += apart(q, *p);
+        }
+        last = Some(*p);
+        // Short of it, only the last two are kept.
+        if far < at - reach && pts.len() == 2 {
+            pts.remove(0);
+            starts.0 = starts.1;
+        }
+        if pts.len() == 1 {
+            starts.1 = far;
+        }
+        pts.push((p.0 as f32, p.1 as f32));
+        if past {
+            break;
+        }
+        past = far > at + reach;
+    }
+    (pts, (at - starts.0) as f32)
+}
+
 /// `name` beside its line at the place `on` it, `offset` points from it. `curved`, as unmoved labels
 /// curve ([`line_labels::Line::curved`]) where they can, else on a smoother course, else straight,
 /// as Parallel labels are; a name longer than its line at the line's middle. `size` and `spacing`
@@ -50,15 +77,22 @@ pub(crate) fn beside(
     let advances: Vec<f32> = chars.iter().map(|c| text::measure_in(c, size, face)).collect();
     let gap = spacing * 1.33;
     let len = if curved { line_labels::curved_len(&advances, gap) } else { text::spaced_block_width(name, size, face, spacing) };
-    let mut pts: Vec<(f32, f32)> = parts.get(on.part)?.iter().map(|p| (p.0 as f32, p.1 as f32)).collect();
-    let (mut line, mut at) = (line_labels::Line::new(&pts)?, on.at as f32);
-    let once = line.length();
-    if pts.first() == pts.last() && len < once {
-        // A loop has no ends: twice round, a name can cross the place it is drawn from.
-        pts.extend_from_within(1..);
-        line = line_labels::Line::new(&pts)?;
-        at += if at < once / 2.0 { once } else { 0.0 };
+    let part = parts.get(on.part)?;
+    // Only as far along the line as the name, smoothed or moved to clear the line's end, is laid out by.
+    let smoothest = SMOOTHER.iter().fold(0.0, |a: f32, b| a.max(*b)) * size;
+    let reach = f64::from(len + 2.0 * smoothest.max(len + gap.abs()) + size);
+    let (mut again, mut place) = (&[][..], on.at);
+    let drawn = |p: Option<&(f64, f64)>| p.map(|p| (p.0 as f32, p.1 as f32));
+    if drawn(part.first()) == drawn(part.last()) {
+        let once: f64 = part.iter().zip(part.iter().skip(1)).map(|(a, b)| apart(*a, *b)).sum();
+        if f64::from(len) < once {
+            // A loop has no ends: twice round, a name can cross the place it is drawn from.
+            again = part.get(1..)?;
+            place += if place < once / 2.0 { once } else { 0.0 };
+        }
     }
+    let (pts, at) = stretch(part.iter().chain(again), place, reach);
+    let line = line_labels::Line::new(&pts)?;
     let total = line.length();
     let at = if len < total { at.clamp(len / 2.0, total - len / 2.0) } else { total / 2.0 };
     let off = line_labels::off_line(offset.abs(), text::block_height(name, size));
@@ -94,7 +128,7 @@ pub fn way_on_screen(parts: &[Vec<Coord>], m: &MovedLabel, screen: impl Fn(Coord
 pub(crate) fn share_in_sight(g: &Globe, parts: &[Vec<Coord>], along: f64) -> Option<f64> {
     let ground = on_ground(parts);
     let on = share_on_line(&ground, along)?;
-    let long = |w: &[(f64, f64)]| w.first().zip(w.get(1)).map_or(0.0, |(a, b)| (b.0 - a.0).hypot(b.1 - a.1));
+    let long = |w: &[(f64, f64)]| w.first().zip(w.get(1)).map_or(0.0, |(a, b)| apart(*a, *b));
     let mut far = 0.0;
     let whole = ground.get(on.part)?.windows(2).map(long).take_while(|l| {
         // (One to a pole has no length on the ground's plane, and isn't counted there.)
@@ -245,6 +279,24 @@ mod tests {
         let bend = [(0.0, 0.0), (200.0, 0.0), (200.0, 8.0), (0.0, 8.0)];
         let s = slide_label(&label("Newton", 260.0, 4.0), &[bend.to_vec()], (OFF, false), None, (260.0, 4.0)).unwrap();
         assert!(s.label.x > 203.0 && s.label.x < 225.0 && (s.label.y - 4.0).abs() < 1.0, "{:?}", s.label);
+    }
+
+    /// On a line of very many vertices a name is where it was put, laid out as on the part of the line beside it.
+    #[test]
+    fn a_slid_name_is_at_its_place_on_a_line_of_many_vertices() {
+        let winding = |k: i32| (f64::from(k) * 0.37, 100.0 + 20.0 * (f64::from(k) * 0.0037).sin());
+        let (long, near): (Vec<_>, Vec<_>) = ((-300_000..=300_000).map(winding).collect(), (-1500..=1500).map(winding).collect());
+        for curved in [true, false] {
+            for (x, side) in [(-100.0, LineSide::Left), (0.0, LineSide::Right), (170.0, LineSide::Left)] {
+                let on = |line: &[(f64, f64)]| {
+                    let was = Some(LinePlace { along: 0.5, side });
+                    slide_label(&label("Newton", 0.0, 0.0), &[line.to_vec()], (OFF, curved), was, (x, 100.0)).unwrap().label
+                };
+                let (a, b) = (on(&long), on(&near));
+                assert!((a.x - b.x).hypot(a.y - b.y) < 0.05, "{x} {curved}: {} {}, not {} {}", a.x, a.y, b.x, b.y);
+                assert!(a.glyphs.len() == b.glyphs.len() && a.glyphs.iter().zip(&b.glyphs).all(|(a, b)| (a.angle - b.angle).abs() < 0.01));
+            }
+        }
     }
 
     /// A loop has no ends: a name slides across the place it was drawn from as anywhere else.

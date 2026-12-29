@@ -12470,8 +12470,14 @@ fn label_beside(
             runs.extend(globe_line_on_screen(g, part));
             continue;
         }
-        let points: Vec<_> = part.iter().map(|p| ctx.screen(*p).filter(|(x, y)| x.is_finite() && y.is_finite())).collect();
-        runs.extend(points.split(Option::is_none).map(|run| run.iter().flatten().copied().collect()));
+        let mut run = Vec::with_capacity(part.len());
+        for p in part {
+            match ctx.screen(*p).filter(|(x, y)| x.is_finite() && y.is_finite()) {
+                Some(p) => run.push(p),
+                None => runs.push(std::mem::take(&mut run)),
+            }
+        }
+        runs.push(run);
     }
     // The globe hides part of a line, and shows the rest shorter towards its edge: where more than one leg
     // passes there, the label's share of the line on the ground is read as one of what is in sight.

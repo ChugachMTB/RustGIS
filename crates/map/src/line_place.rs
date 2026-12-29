@@ -66,6 +66,12 @@ pub struct OnLine {
 
 type Point = (f64, f64);
 
+/// How far `b` is from `a`. (Not `hypot`, which is slower: a line may have millions of segments.)
+pub fn apart(a: Point, b: Point) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    (dx * dx + dy * dy).sqrt()
+}
+
 /// Each segment with a length: its part, how far along that and along all it starts, and its ends. Walked,
 /// not listed: a line may have millions.
 fn segments(parts: &[Vec<Point>]) -> impl Iterator<Item = (usize, f64, f64, Point, Point)> {
@@ -78,7 +84,7 @@ fn segments(parts: &[Vec<Point>]) -> impl Iterator<Item = (usize, f64, f64, Poin
             if starts {
                 *before = total;
             }
-            let (l, at) = ((b.0 - a.0).hypot(b.1 - a.1), total);
+            let (l, at) = (apart(*a, *b), total);
             let counts = l.is_finite() && l > 0.0;
             if counts {
                 total += l;
@@ -90,31 +96,36 @@ fn segments(parts: &[Vec<Point>]) -> impl Iterator<Item = (usize, f64, f64, Poin
 
 /// The length of all the parts; `None` for a line of no length.
 fn length(parts: &[Vec<Point>]) -> Option<f64> {
-    let total = segments(parts).last().map(|(_, _, before, a, b)| before + (b.0 - a.0).hypot(b.1 - a.1))?;
+    let total = segments(parts).last().map(|(_, _, before, a, b)| before + apart(a, b))?;
     (total.is_finite() && total > 0.0).then_some(total)
 }
 
-/// The nearest place to `to` on each of the line's segments, and how far off it is.
-fn places_near(parts: &[Vec<Point>], to: Point) -> Option<impl Iterator<Item = (f64, OnLine)>> {
-    let total = length(parts)?;
-    let near = segments(parts).map(move |(part, start, before, a, b)| {
+/// The nearest place to `to` on each of the line's segments, and how far off it is: of those no more than
+/// `same` further off than the nearest of all.
+fn places_near(parts: &[Vec<Point>], to: Point, same: f64) -> Option<Vec<(f64, OnLine)>> {
+    let foot = |a: Point, b: Point| {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let l = dx.hypot(dy);
-        let t = (((to.0 - a.0) * dx + (to.1 - a.1) * dy) / (l * l)).clamp(0.0, 1.0);
+        let t = (((to.0 - a.0) * dx + (to.1 - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
         let point = (a.0 + t * dx, a.1 + t * dy);
-        let left = ((to.0 - a.0) * dy - (to.1 - a.1) * dx) / l;
-        let on = OnLine {
-            part,
-            ends: [a, b],
-            at: start + t * l,
-            share: ((before + t * l) / total).min(1.0),
-            point,
-            left,
-            way: (dx / l, dy / l),
-        };
-        ((to.0 - point.0).hypot(to.1 - point.1), on)
+        (t, point, apart(point, to))
+    };
+    let each = segments(parts).map(|(_, _, before, a, b)| (before + apart(a, b), foot(a, b).2));
+    let (total, least) = each.fold((0.0, f64::INFINITY), |(_, least), (total, off)| (total, least.min(off)));
+    if !(total.is_finite() && total > 0.0) {
+        return None;
+    }
+    let near = segments(parts).filter_map(|(part, start, before, a, b)| {
+        let (t, point, off) = foot(a, b);
+        if !off.is_finite() || off > least + same {
+            return None;
+        }
+        let l = apart(a, b);
+        let way = ((b.0 - a.0) / l, (b.1 - a.1) / l);
+        let left = (to.0 - a.0) * way.1 - (to.1 - a.1) * way.0;
+        let share = ((before + t * l) / total).min(1.0);
+        Some((off, OnLine { part, ends: [a, b], at: start + t * l, share, point, left, way }))
     });
-    Some(near.filter(|n| n.0.is_finite()))
+    Some(near.collect())
 }
 
 /// The place on the line nearest `to`. With `along`, of its legs no more than `same` further off
@@ -122,7 +133,7 @@ fn places_near(parts: &[Vec<Point>], to: Point) -> Option<impl Iterator<Item = (
 pub fn nearest_on_line(parts: &[Vec<Point>], to: Point, along: Option<f64>, same: f64) -> Option<OnLine> {
     match along {
         Some(along) => leg_there(parts, to, along, same, || None),
-        None => places_near(parts, to)?.min_by(|a, b| a.0.total_cmp(&b.0)).map(|n| n.1),
+        None => places_near(parts, to, 0.0)?.into_iter().next().map(|n| n.1),
     }
 }
 
@@ -132,8 +143,7 @@ pub fn nearest_on_line(parts: &[Vec<Point>], to: Point, along: Option<f64>, same
 /// or with no way known, the one nearest that share `along` the line, which a view that hides or stretches
 /// part of the line measures otherwise.
 pub fn leg_there(parts: &[Vec<Point>], to: Point, along: f64, same: f64, way: impl FnOnce() -> Option<Point>) -> Option<OnLine> {
-    let least = places_near(parts, to)?.map(|n| n.0).fold(f64::INFINITY, f64::min);
-    let mut near: Vec<_> = places_near(parts, to)?.filter(|n| n.0 <= least + same).collect();
+    let mut near = places_near(parts, to, same)?;
     let turn = |on: &OnLine, way: Point| on.way.0 * way.0 + on.way.1 * way.1;
     let first = near.first()?.1.way;
     if near.iter().any(|n| turn(&n.1, first) < 0.9)
@@ -152,7 +162,7 @@ pub fn share_on_line(parts: &[Vec<Point>], along: f64) -> Option<OnLine> {
     let total = length(parts)?;
     let share = along.clamp(0.0, 1.0);
     let (part, start, before, a, b) = segments(parts).take_while(|s| s.2 <= share * total).last()?;
-    let l = (b.0 - a.0).hypot(b.1 - a.1);
+    let l = apart(a, b);
     let t = ((share * total - before) / l).min(1.0);
     let way = ((b.0 - a.0) / l, (b.1 - a.1) / l);
     Some(OnLine { part, ends: [a, b], at: start + t * l, share, point: (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)), left: 0.0, way })
