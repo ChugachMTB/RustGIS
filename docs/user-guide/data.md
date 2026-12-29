@@ -764,7 +764,9 @@ rustgis-cli run --data permits.geojson \
   such as `Order`, one past 63 bytes, or one that is `id`, `geom` or a system column of the table
   (`xmin`, `xmax`, `cmin`, `cmax`, `ctid`, `tableoid`), is changed (`order_`,
   `pop_max`, `id_`), and one notice lists each change. A date-time with an offset keeps its
-  moment (a `timestamptz` holds it in UTC) and loses the offset, which the notice counts.
+  moment (a `timestamptz` holds it in UTC) and loses the offset, which the notice counts. A
+  date-time without a zone that, taken in its field's [time zone](analysis.md#time-zones), falls
+  outside the years 1 to 9999 in UTC is refused, and nothing is exported.
 - `pg.addLayer` loads the new table. Undo doesn't reach the database: the table stays until you
   drop it.
 
@@ -1778,7 +1780,9 @@ file (which may be a city model) isn't asked about: it is linked or copied by th
 as before. Files read whole are copied.
 
 On the desktop, **Load All Features** from the layer's menu in Layers reads its features in the
-background, with **Cancel** in the status bar; the layer stays streamed until they are all read.
+background, with **Cancel** in the status bar; the layer stays streamed until they are all read. It
+stays one layer: features that [mix geometry
+types](data-formats.md#features-that-mix-geometry-types) aren't split as in a copied file.
 
 On the desktop, opening a large Shapefile for the first time scans its record headers to build
 a disposable SQLite index outside the dataset directory. Reopening an unchanged file reuses
@@ -2537,7 +2541,9 @@ full resolution, 2.4 at 1 km a pixel and 11 at 10 km. The cast shadows and the s
 as set, as their grids are worked out once over the whole raster. `"none"` or `null`, the default,
 lights with the Z factor at every scale; `zPower` and `zPixelFactor` are refused without `"adjusted"`,
 and a left-out number keeps the layer's. A relief preset keeps the setting, and a project that
-sets it needs `shaded-relief-z-scaling`. The Shaded Relief panel has no row for it yet.
+sets it needs `shaded-relief-z-scaling`. In the Shaded Relief panel, **Adjust Z factor to the scale**
+turns it on with the default power and pixel factor and off again, with the Z factor of the current
+view beside it. The command sets other numbers, which turning it off forgets.
 
 **Tones**, on a grey Shaded Relief layer (`raster.symbology` `"tones": {"shadow", "flat", "highlight"}`),
 choose the three greys of the relief as colors: the **flat** tone is flat ground (default white), the
@@ -2765,7 +2771,8 @@ data may be included in the package. Where a block needs a unique layer name, th
 layers together so a duplicate name stays ambiguous.
 [Map themes](maps.md#map-themes) are left out of a mobile map package, with a notice.
 
-For phones and tablets the package simplifies geometry. It reports what simplifying changes
+For phones and tablets the package simplifies geometry. The vertices it keeps keep their heights and
+measures. It reports what simplifying changes
 or leaves alone (a latitude past a pole taken as the pole, a one-vertex line part left out,
 a feature left as it was or too intricate to
 simplify whole), as Simplify does. Styles can also be imported from the layers of a

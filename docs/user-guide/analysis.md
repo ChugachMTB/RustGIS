@@ -150,8 +150,8 @@ exports to files. The zone is read only where a date-time has to be one moment:
 - comparing it with a date-time that has a zone, in a query, an expression or a join;
 - on the time slider, so layers from different zones line up;
 - in statistics, grouping and dissolving, when the field has values both with and without a zone;
-- saving to a PostGIS `timestamptz` column. The layer then shows the moment saved, in UTC, so another
-  zone set later doesn't move it.
+- saving or exporting to a PostGIS `timestamptz` column. After saving, the layer shows the moment
+  saved, in UTC, so another zone set later doesn't move it.
 
 With none set, such values are taken as UTC. The zone is stored by name in the project, and its rules
 come with RustGIS, so a project gives the same answer on every computer. Where the clocks change,
@@ -939,7 +939,8 @@ from the leg it lies on at that leg's length on the ellipsoid, so over level gro
 distance. Where the line has no elevation, off the raster or on no-data, the ground is taken as
 level, and a notice says at how many of its points; with no elevation at any of them there is no
 distance along the surface. A volume leaves out cells with no data, and says how many; it doesn't
-count the part of its polygon that lies off the raster. It still takes one cell size for the whole
+count the part of its polygon that lies off the raster. On the desktop, a volume, and the part of a
+file a distance or a height reads, are worked out in the background, with Cancel. A volume still takes one cell size for the whole
 raster, at its centre's latitude. The Radius tools still measure a local Mercator distance, so those can differ from the numbers above.
 
 For an ambiguous area, the `raster.measure` command with `kind: "area"` returns an error without a measurement object. To request its finite closed-ring perimeter, use `kind: "distance"` and repeat the first point at the end. The on-map Measure overlay continues to show perimeter alongside the area refusal.

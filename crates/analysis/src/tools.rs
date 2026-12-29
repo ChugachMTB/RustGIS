@@ -5334,7 +5334,10 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let mut not_polygons = 0usize;
     let input_rows = each_once(rows(inp, p, "input", ds));
     let dissolved = |r: &usize| ds.features.geometry(*r).is_some_and(|g| has_polygon(&g));
-    let zone = fi.and_then(|fi| ds.mixed_zone(fi, input_rows.iter().copied().filter(dissolved)));
+    let zone = match fi {
+        Some(fi) => crate::stats::checked_mixed_zone(ds, fi, input_rows.iter().copied(), dissolved)?,
+        None => None,
+    };
     crate::control::begin(input_rows.len());
     for (done, r) in input_rows.into_iter().enumerate() {
         crate::control::check()?;
@@ -7142,6 +7145,22 @@ fn simplify_ring(ring: &geo::LineString<f64>, tol_m: f64, run: &SimplifyRun) -> 
 pub fn simplify_geometry(g: &Geometry, tol_m: f64) -> (Geometry, SimplifyNotes) {
     let (geometry, notes, _) = simplify_keeping(g, tol_m, false);
     (geometry, notes)
+}
+
+/// [`simplify_geometry`] of a geometry with the heights and measures `zm`: the vertices it keeps
+/// keep theirs, as Simplify's do (#726). `what` names the caller in an error.
+pub fn simplify_shape(
+    g: &Geometry,
+    zm: Option<&rustgis_data::Zm>,
+    tol_m: f64,
+    what: &str,
+) -> Result<(Option<rustgis_data::Shape>, SimplifyNotes), String> {
+    let (geometry, notes, kept) = simplify_keeping(g, tol_m, zm.is_some());
+    let zm = match (zm, kept) {
+        (Some(zm), Some(at)) => Some(crate::heights::picked(zm, &at, what)?),
+        (zm, _) => zm.cloned(),
+    };
+    Ok((crate::heights::shape(geometry, zm, what)?, notes))
 }
 
 /// [`simplify_geometry`], and with `track` which of `g`'s vertices those of the result are, in its

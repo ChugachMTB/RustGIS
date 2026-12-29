@@ -610,6 +610,12 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         }
         let data = base64::engine::general_purpose::STANDARD.encode(rustgis_data::source::parquet::write(&table).unwrap());
         read(&s, "layer.addDataBytes", &json!({"fileName": "t.parquet", "data": data}));
+        // And a GeoPackage's features and raster tables (#5183).
+        let path = out("upload.gpkg");
+        super::write_mixed_collection_gpkg(std::path::Path::new(&path));
+        super::add_tiles_pyramid_table(&rusqlite::Connection::open(&path).unwrap(), "photo");
+        let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&path).unwrap());
+        read(&s, "layer.addDataBytes", &json!({"fileName": "sites.gpkg", "data": data}));
     }
     read(&s, "table.statistics", &json!({"layer": "Cities", "field": "pop_max"}));
     // Zooming to a layer read in place from a database with a definition query asks it for the
@@ -665,6 +671,15 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     read(&s, "info.chart", &json!({"layer": "Cities", "group": "adm0name"}));
     read(&s, "data.profile", &json!({"layer": "Cities"}));
     read(&s, "data.explore", &json!({"layer": "Cities"}));
+    // Mensuration scans the cells in a volume's polygon.
+    {
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.1, pixel_height: -0.1 };
+        let r = Raster::new("dem", 10, 10, vec![vec![5.0; 100]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut dem = Session::new(s.project.clone());
+        dem.map_mut().add_raster("Heights", rustgis_map::RasterLayer::from_path(r, "dem.tif"));
+        read(&dem, "raster.measure", &json!({"layer": "Heights", "kind": "volume", "points": [[0.1, 0.1], [0.9, 0.1], [0.9, 0.9]]}));
+    }
     read(&s, "data.similar", &json!({"layer": "Cities", "row": 0, "fields": ["pop_max"], "count": 2}));
     // Network routing builds the graph and searches off the UI thread, checking Cancel throughout.
     let river_ends = s
