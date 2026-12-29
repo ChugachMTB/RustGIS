@@ -1,8 +1,9 @@
 //! A line's label (Curved or Parallel) moved along it by hand (the Move Label tool): beside the line at the place
 //! chosen, on the side chosen, drawn whatever the line does there.
-use crate::{LabelGlyph, PlacedLabel, line_labels, text};
+use crate::{LabelGlyph, PlacedLabel, globe_line_on_screen, line_labels, text};
 use rustgis_geom::{Coord, lonlat_to_merc_unclamped, merc_to_lonlat};
-use rustgis_map::line_place::{LinePlace, LineSide, OnLine, leg_there, nearest_on_line};
+use rustgis_map::globe::Globe;
+use rustgis_map::line_place::{LinePlace, LineSide, OnLine, leg_there, nearest_on_line, share_on_line};
 use rustgis_map::symbology::MovedLabel;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -86,6 +87,26 @@ pub fn way_on_screen(parts: &[Vec<Coord>], m: &MovedLabel, screen: impl Fn(Coord
     let (a, b) = (step(-1.0)?, step(1.0)?);
     let l = (b.0 - a.0).hypot(b.1 - a.1);
     (l.is_finite() && l > 0.0).then_some(((b.0 - a.0) / l, (b.1 - a.1) / l))
+}
+
+/// The share of what the globe shows of a line (`parts`, in longitude and latitude) that is before the place
+/// a share `along` the whole of it on the ground.
+pub(crate) fn share_in_sight(g: &Globe, parts: &[Vec<Coord>], along: f64) -> Option<f64> {
+    let ground = on_ground(parts);
+    let on = share_on_line(&ground, along)?;
+    let long = |w: &[(f64, f64)]| w.first().zip(w.get(1)).map_or(0.0, |(a, b)| (b.0 - a.0).hypot(b.1 - a.1));
+    let mut far = 0.0;
+    let whole = ground.get(on.part)?.windows(2).map(long).take_while(|l| {
+        // (One to a pole has no length on the ground's plane, and isn't counted there.)
+        far += if l.is_finite() { *l } else { 0.0 };
+        far < on.at
+    });
+    let mut to_there = parts.get(on.part)?.get(..=whole.count())?.to_vec();
+    to_there.push(merc_to_lonlat(Coord::new(on.point.0, on.point.1)));
+    let seen = |part: &Vec<Coord>| globe_line_on_screen(g, part).iter().flat_map(|run| run.windows(2)).map(long).sum::<f64>();
+    let all: Vec<f64> = parts.iter().map(seen).collect();
+    let (before, total) = (all.iter().take(on.part).sum::<f64>() + seen(&to_there), all.iter().sum::<f64>());
+    (total > 0.0).then_some(before / total)
 }
 
 /// The share of the whole line on the ground at `at`, a place found on it as a view draws it: on the leg

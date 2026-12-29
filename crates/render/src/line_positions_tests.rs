@@ -1020,6 +1020,57 @@ fn a_slid_label_keeps_its_leg_with_its_lines_start_out_of_sight() {
     }
 }
 
+/// Of legs that run one way over the same ground, a name keeps its own where the globe hides part of its line,
+/// and so its share of the line in sight is another: it is drawn as on that leg alone.
+#[test]
+fn a_slid_label_keeps_its_leg_of_two_that_run_one_way_with_part_of_its_line_out_of_sight() {
+    use rustgis_map::line_place::{LinePlace, LineSide, share_on_line};
+    let camera = Camera::new(Coord::new(0.0, 0.0), rustgis_geom::MERCATOR_R / 400.0);
+    let drawn = |line: &[Vec<Coord>], along: f64| {
+        let (mut map, id, view) = off_line_map(LabelPlacement::Curved, 5.0);
+        map.projection = rustgis_map::Projection::Globe;
+        map.camera = camera;
+        let layer = map.layer_mut(id).unwrap();
+        layer.dataset.features.set_geometry(0, Some(Geometry::Line(line.to_vec())), &mut rustgis_data::ZmDrops::default());
+        layer.touch_geometry();
+        let feature = layer.dataset.features.row(0).unwrap().id();
+        layer.labels.default.move_label_along(feature, Some([0.0, 0.0]), Some(LinePlace { along, side: LineSide::Left }));
+        let r = render(&mut map, &View { width: 800.0, height: 800.0, camera, ..view }).unwrap();
+        let l = r.labels.iter().find(|l| l.text == "road").expect("drawn");
+        (l.x, l.y)
+    };
+    let part = |line: &[(f64, f64)]| line.iter().map(|&(x, y)| Coord::new(x, y)).collect::<Vec<_>>();
+    let (hidden, short, bent) =
+        (part(&[(180.0, -60.0), (180.0, 60.0)]), part(&[(-1.0, 0.0), (1.0, 0.0)]), part(&[(-1.0, 0.0), (1.0, 0.0), (1.0, 10.0)]));
+    let lap = [(-1.0, 0.0), (1.0, 0.0), (1.0, 10.0), (-1.0, 10.0), (-1.0, 0.0), (1.0, 0.0), (1.0, -10.0)];
+    let laps = part(&[&[(-150.0, 0.0), (-150.0, 60.0), (-1.0, 60.0)], &lap[..]].concat());
+    // The shares at which each passes the middle of the view, on the ground.
+    let passes = |line: &[Vec<Coord>]| {
+        let line: Vec<Vec<_>> =
+            line.iter().map(|p| p.iter().map(|c| rustgis_geom::lonlat_to_merc_unclamped(*c)).map(|m| (m.x, m.y)).collect()).collect();
+        let at = |k: i32| f64::from(k) / 1e5;
+        let near = |k: &i32| share_on_line(&line, at(*k)).is_some_and(|on| on.point.0.hypot(on.point.1) < 2e3);
+        let mut found: Vec<f64> = (0..=100_000).filter(near).map(at).collect();
+        found.dedup_by(|b, a| *b - *a < 5e-3);
+        found
+    };
+    let line = [hidden, short.clone(), bent.clone()];
+    let there = passes(&line);
+    assert_eq!(there.len(), 2, "{there:?}");
+    let alone = |line: &Vec<Coord>| drawn(std::slice::from_ref(line), passes(std::slice::from_ref(line))[0]);
+    let (first, second) = (alone(&short), alone(&bent));
+    assert!(!near(first, second), "told apart: {first:?} {second:?}");
+    let on = [drawn(&line, there[0]), drawn(&line, there[1])];
+    assert!(near(on[0], first) && near(on[1], second), "{on:?}, not {first:?} and {second:?}");
+    // Twice round in one part, whose start is out of sight.
+    let there = passes(std::slice::from_ref(&laps));
+    assert_eq!(there.len(), 2, "{there:?}");
+    let (first, second) = (alone(&laps[2..7].to_vec()), alone(&laps[6..].to_vec()));
+    assert!(!near(first, second), "told apart: {first:?} {second:?}");
+    let on = [0, 1].map(|k| drawn(std::slice::from_ref(&laps), there[k]));
+    assert!(near(on[0], first) && near(on[1], second), "{on:?}, not {first:?} and {second:?}");
+}
+
 /// In a tilted view a label slid along its line is set as one never moved is there: its letters as far
 /// apart, near the top of the view as well as at its foot.
 #[test]

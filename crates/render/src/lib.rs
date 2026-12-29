@@ -12454,7 +12454,7 @@ fn on_bands_ground(to: &View, band: &View, at: (f64, f64)) -> bool {
 
 /// A label kept beside its line by hand ([`rustgis_map::line_place`]), its place on the line drawn at
 /// `at`: on the whole line, as the view's edge isn't the line's. Of legs that pass there, on the one that
-/// runs the `way` its own does.
+/// runs the `way` its own does, and of those on its own by its share of the line.
 fn label_beside(
     ctx: &Ctx<'_>,
     parts: &[Vec<Coord>],
@@ -12473,7 +12473,16 @@ fn label_beside(
         let points: Vec<_> = part.iter().map(|p| ctx.screen(*p).filter(|(x, y)| x.is_finite() && y.is_finite())).collect();
         runs.extend(points.split(Option::is_none).map(|run| run.iter().flatten().copied().collect()));
     }
-    let on = rustgis_map::line_place::leg_there(&runs, at, kept.along, 0.5, way)?;
+    // The globe hides part of a line, and shows the rest shorter towards its edge: where more than one leg
+    // passes there, the label's share of the line on the ground is read as one of what is in sight.
+    let mut along = kept.along;
+    if let Some(g) = &ctx.globe {
+        let [first, last] = [0.0, 1.0].map(|k| rustgis_map::line_place::nearest_on_line(&runs, at, Some(k), 0.5));
+        if first.zip(last).is_some_and(|(a, b)| a.part != b.part || b.at - a.at > 2.0) {
+            along = slide_labels::share_in_sight(g, parts, along).unwrap_or(along);
+        }
+    }
+    let on = rustgis_map::line_place::leg_there(&runs, at, along, 0.5, way)?;
     slide_labels::beside(&runs, &on, kept.side, name, text, how)
 }
 
