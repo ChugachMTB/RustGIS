@@ -7342,6 +7342,8 @@ fn hostile_junk() -> Vec<Value> {
         json!({"kind": "legend", "element": 1, "patchWidth": -1e308, "patchHeight": 1e308}),
         json!({"kind": "legend", "element": 1, "patchShape": [{"x": f64::MAX}]}),
         json!({"kind": "legend", "element": 1, "patchShape": "x".repeat(5000)}),
+        json!({"kind": "legend", "element": 1, "linePatch": [{"x": f64::MAX}]}),
+        json!({"kind": "legend", "element": 1, "linePatch": "x".repeat(5000)}),
         json!({"kind": "legend", "element": 1, "wrapWidth": [{"x": f64::MAX}]}),
         json!({"kind": "legend", "element": 1, "wrapWidth": 1e308}),
         json!({"kind": "legend", "element": 1, "layerOrder": vec!["x".repeat(64); 1001]}),
@@ -26732,7 +26734,7 @@ fn geocoding_skips_addresses_too_long_for_the_server() {
 
 /// Serves `body` with byte ranges (`Range: bytes=a-b` answered 206) until the test ends; returns
 /// the base address and the count of bytes sent.
-fn serve_ranges(body: Vec<u8>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+pub(crate) fn serve_ranges(body: Vec<u8>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     serve_file(body, true)
 }
 
@@ -27289,6 +27291,68 @@ fn a_stac_data_cube_on_the_time_slider() {
         .unwrap_err();
     assert!(e.contains("same scale and offset"), "{e}");
     // Files behind the Planetary Computer's signed addresses are refused by `cmd::stac`'s own tests: a local API is never it.
+}
+
+/// `stac.addCube`'s parameters for a cube of two tiles and two dates, its files at `files`, their names
+/// ending in `ext`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn small_stac_cube(files: &str, ext: &str) -> Value {
+    let item = |tile: &str, date: &str| {
+        json!({"type": "Feature", "id": format!("{tile}{date}"), "collection": "cube", "bbox": [10, 45, 11, 46], "geometry": null,
+            "properties": {"datetime": format!("{date}T00:00:00Z"), "bdc:tiles": [tile]},
+            "assets": {"NDVI": {"href": format!("{files}/{tile}-{date}{ext}")}}})
+    };
+    let found =
+        json!({"type": "FeatureCollection", "features": [item("T1", "2024-01-01"), item("T1", "2024-01-17"), item("T2", "2024-01-01")]});
+    let (api, _) = serve_ranged_files(vec![("/v1/search".into(), found.to_string().into_bytes())]);
+    json!({"url": format!("{api}/v1"), "collection": "cube", "asset": "NDVI", "bbox": [10, 45, 11, 46],
+        "start": "2024-01-01", "end": "2024-01-31", "range": "auto"})
+}
+
+/// A STAC cube read off the window (#2008) adds what the command adds where it is called, though
+/// the map's view and slider changed while it was read; one that can't be added leaves the map alone.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stac_cube_read_off_the_window_is_the_one_read_here() {
+    use rustgis_analysis::control::Control;
+    let (files, _) = serve_ranges(rustgis_data::raster::cog::example(512, 256));
+    let p = small_stac_cube(&files, ".tif");
+    let mut here = Session::new(Project::default());
+    let answer = here.run("stac.addCube", &p).unwrap();
+    assert_eq!((answer["tiles"].as_u64(), answer["dates"].as_u64(), answer["rangeFrom"].as_str()), (Some(2), Some(2), Some("sample")));
+    let mut s = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut s, "stac.addCube", &p).unwrap().run(&Control::new()).unwrap();
+    assert!(s.map().tiles.is_empty(), "nothing is added before it lands");
+    s.run("time.set", &json!({"dates": ["2023-01-01"]})).unwrap();
+    assert_eq!(crate::cmd::reads::read_land(&mut s, read).unwrap(), answer);
+    let layers = |s: &Session| s.map().tiles.iter().map(|t| (t.name.clone(), t.time_urls.clone())).collect::<Vec<_>>();
+    assert_eq!(layers(&s), layers(&here));
+    assert_eq!(s.run("time.info", &Value::Null).unwrap()["steps"], 3, "the slider keeps its own date");
+    // A file that isn't cloud-optimised is refused from its header, not downloaded whole.
+    let (plain, _) = serve_ranges(b"not a GeoTIFF at all".repeat(64));
+    let mut bad = small_stac_cube(&plain, ".tif");
+    bad["range"] = json!([0, 1]);
+    let before = layers(&s);
+    let read = crate::cmd::reads::read_ahead(&mut s, "stac.addCube", &bad).unwrap().run(&Control::new());
+    let failed = read.and_then(|read| crate::cmd::reads::read_land(&mut s, read)).unwrap_err();
+    assert!(failed.contains("T1-2024-01-01.tif"), "{failed}");
+    assert_eq!(layers(&s), before);
+    // Addresses that don't name a GeoTIFF, found to be ones as they are read.
+    let unnamed = small_stac_cube(&files, "");
+    let mut s = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut s, "stac.addCube", &unnamed).unwrap().run(&Control::new()).unwrap();
+    assert_eq!(crate::cmd::reads::read_land(&mut s, read).unwrap()["tiles"], 2);
+    assert_eq!((s.map().tiles.len(), s.take_url_requests().len()), (2, 0));
+    // Tile layers added while it was read leave room for one of its two: none lands.
+    let mut full = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut full, "stac.addCube", &p).unwrap().run(&Control::new()).unwrap();
+    for i in 1..rustgis_map::tiles::MAX_TILE_LAYERS {
+        full.run("map.addTiles", &json!({"url": format!("https://o{i}.example.com/{{z}}/{{x}}/{{y}}.png"), "overlay": true})).unwrap();
+    }
+    let before = layers(&full);
+    let refused = crate::cmd::reads::read_land(&mut full, read).unwrap_err();
+    assert!(refused.contains("at most 32 tile layers"), "{refused}");
+    assert_eq!(layers(&full), before);
 }
 
 /// A plugin's command in the app (`leave_downloads`) adds a STAC data cube as the command line
@@ -50237,6 +50301,8 @@ fn export_raster_puts_a_tile_layer_s_tiles_together() {
     let raster = s.map().layers.iter().find(|l| l.is_raster()).map(|l| l.name.clone()).unwrap();
     let e = s.run("share.exportRaster", &json!({"layer": raster, "path": at(&dir.join("r.tif")), "bbox": [0, 0, 1, 1]})).unwrap_err();
     assert!(e.contains("for a tile layer"), "{e}");
+    // That layer reads the file now, so the rest is written beside it.
+    let path = dir.join("beside.tif");
     // Lossy both ways: a box where nothing is drawn (the see-through quarter) says so…
     let warned = |s: &Session, n: usize, what: &str| {
         s.notices[n..].iter().any(|x| x.severity == rustgis_data::diagnostics::Severity::Warning && x.text.contains(what))
