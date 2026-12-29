@@ -76,6 +76,8 @@ mod graphicformat;
 mod holdwatch;
 pub mod icons;
 mod inuse;
+#[cfg(not(target_arch = "wasm32"))]
+mod jupyterui;
 mod keymap;
 mod labelfonts;
 mod labelpane;
@@ -98,6 +100,7 @@ pub mod layout_reach;
 mod matchcount;
 mod measure_units;
 mod modeldesigner;
+mod move_token;
 mod navui;
 mod nldiui;
 mod opendataui;
@@ -2512,6 +2515,9 @@ pub struct RustGisApp {
     /// to give its wake callback yet: `logic` installs the wake as soon as a context exists.
     #[cfg(not(target_arch = "wasm32"))]
     relay_wake_pending: bool,
+    /// The JupyterLab started from here (Open in JupyterLab).
+    #[cfg(not(target_arch = "wasm32"))]
+    jupyter: Option<jupyterui::Jupyter>,
     /// Whether session plugins' programs ask for a repaint when they send a line.
     #[cfg(not(target_arch = "wasm32"))]
     plugin_wake_set: bool,
@@ -2908,6 +2914,8 @@ impl RustGisApp {
             label_size_drag: None,
             #[cfg(not(target_arch = "wasm32"))]
             relay_wake_pending: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            jupyter: None,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_wake_set: false,
             extra_fonts: Vec::new(),
@@ -5102,6 +5110,7 @@ impl RustGisApp {
     /// given a moment to stop, so it leaves no temporary file beside its destination.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn end_exports(&mut self) {
+        self.jupyter = None;
         exportjob::stop(self, std::time::Duration::from_secs(5));
         readjob::stop(self, std::time::Duration::from_secs(5));
     }
@@ -5434,6 +5443,9 @@ impl RustGisApp {
         self.ui.reads_opened = self.session.opened;
         self.ui.data_links.clear();
         self.ui.starting_link = None;
+        if self.dialogs.open.is_none() {
+            self.dialogs.url_retry = None;
+        }
         self.ui.recorded_downloads.clear();
         self.ui.recorded_url_requests.clear();
         self.retire_cog_probes();
@@ -5787,6 +5799,13 @@ impl RustGisApp {
             if !turns_off
                 && let Some(command) =
                     ["cache.fill", "cache.auto", "plugin.prepare", "zarr.reduce"].into_iter().find(|command| *command == id)
+            {
+                return readjob::run(self, command, params);
+            }
+            // A data cube's trend or summary opens its store or searches its collection, then reads a
+            // slice a date (#2008). One the Workflows pane worked out (`ran`) only adds its layers.
+            if params.get("ran").is_none_or(Value::is_null)
+                && let Some(command) = ["cube.reduce", "cube.trend"].into_iter().find(|command| *command == id)
             {
                 return readjob::run(self, command, params);
             }
@@ -7635,6 +7654,8 @@ impl RustGisApp {
                 (None, None) => return Err(tl!("There is no touch interface to go back to: it is on phones.").into()),
             },
             "ui.checkUpdate" => self.update.check(),
+            #[cfg(not(target_arch = "wasm32"))]
+            "ui.jupyterLab" => return jupyterui::run(self, p),
             // The MCP relay for `rustgis-cli mcp --attach`: starts a loopback listener off until
             // asked. Running the command again reports its address; the app owns its lifetime.
             #[cfg(not(target_arch = "wasm32"))]
@@ -7982,6 +8003,7 @@ impl RustGisApp {
                 // A refusal is told with what the server said (#509).
                 let slot = fetch_detailed_into(&caps);
                 // The dialog shows the address connected to, however the connection was asked for.
+                self.dialogs.move_token = Default::default();
                 self.dialogs.text = rustgis_engine::data::login_address::inner(url).to_string();
                 self.dialogs.connection = connection;
                 self.ui.service = Some(ServiceConn {
@@ -9588,6 +9610,9 @@ impl RustGisApp {
 
     fn start_url_download(&mut self) -> u64 {
         let id = self.session.download_started();
+        if let Some(retry) = &mut self.dialogs.url_retry {
+            retry.downloading(id);
+        }
         if let Some(link) = self.ui.starting_link.and_then(|i| self.ui.data_links.get_mut(i)) {
             link.downloads.push(id);
         }
@@ -9775,6 +9800,9 @@ impl RustGisApp {
                 if let Some(link) = self.ui.starting_link.and_then(|i| self.ui.data_links.get_mut(i)) {
                     link.probes.push(Arc::downgrade(&slot));
                 }
+                if let Some(retry) = &mut self.dialogs.url_retry {
+                    retry.probing(&slot);
+                }
                 self.ui.cog_probes.push((probe, claim, slot));
                 return Ok(Value::Null);
             }
@@ -9897,7 +9925,13 @@ impl RustGisApp {
                     let shown = rustgis_engine::sources::address_in_message(&url);
                     self.session.notify(i18n::fmt("Reading {url}…", &[("url", &shown)]), false);
                 }
-                return self.start_range_read(id, url, p.clone(), q, area);
+                let result = self.start_range_read(id, url, p.clone(), q, area);
+                if let Err(e) = &result
+                    && self.dialogs.open.is_none()
+                {
+                    move_token::finished(self, Some(id), Some(e));
+                }
+                return result;
             }
             let shown = rustgis_engine::sources::address_in_message(&url);
             self.session.notify(i18n::fmt("Downloading {url}…", &[("url", &shown)]), false);
@@ -9990,6 +10024,9 @@ impl RustGisApp {
                 self.session.notify(e, true);
                 continue;
             }
+            if let Some(retry) = &mut self.dialogs.url_retry {
+                retry.resume(&probe);
+            }
             let origin = connectiontree::take_origin_key(&mut p);
             let url = p.get("url").and_then(Value::as_str).unwrap_or("").to_string();
             // A Parquet table, this probe found: read by range instead of downloaded (`add_url`).
@@ -10022,10 +10059,12 @@ impl RustGisApp {
                             connectiontree::name_recent(self, before, origin.as_deref());
                             self.map.invalidate();
                             self.landed_in_dialog(&pending, Ok(()));
+                            move_token::finished(self, None, None);
                         }
                         Err(e) => {
                             self.session.request_failed(&pending, &e);
                             self.landed_in_dialog(&pending, Err(&e));
+                            move_token::finished(self, None, Some(&e));
                         }
                     }
                 }
@@ -10048,6 +10087,7 @@ impl RustGisApp {
                     if let Err(e) = started {
                         self.session.request_failed(&pending, &e);
                         self.landed_in_dialog(&pending, Err(&e));
+                        move_token::finished(self, None, Some(&e));
                         self.command_failed("layer.addUrl", &e, notice_mark);
                     }
                 }
@@ -10069,6 +10109,7 @@ impl RustGisApp {
                         self.session.download_failed(id);
                     }
                     self.landed_in_dialog(&p, Err(&e));
+                    move_token::finished(self, None, Some(&e));
                     let mark = self.session.notice_mark();
                     self.session.notify(e.clone(), true);
                     self.keep_download_failure(mark, asked, &url, &e);
@@ -10264,6 +10305,7 @@ impl RustGisApp {
             Some((landed.url, landed.params))
         });
         let Some((url, mut p)) = cancelled else { return };
+        move_token::finished(self, Some(id), None);
         self.ui.recorded_downloads.remove(&id);
         connectiontree::take_origin_key(&mut p);
         let e = tl!("cancelled");
@@ -10487,6 +10529,7 @@ impl RustGisApp {
         rustgis_engine::cmd::geolibre::discard_pending(&mut self.session, p);
         let why = rustgis_engine::sources::message_with_address(url, &e);
         self.landed_in_dialog(p, Err(&why));
+        move_token::finished(self, Some(id), Some(&why));
         let mark = self.session.notice_mark();
         self.session.notify(why.clone(), true);
         self.keep_download_failure(mark, asked, url, &why);
@@ -10756,6 +10799,7 @@ impl RustGisApp {
     fn add_download(&mut self, landed: serviceui::Landed, current: bool) {
         let serviceui::Landed { id, url, params: mut p, origin } = landed;
         if !current {
+            move_token::finished(self, Some(id), None);
             let shown = rustgis_engine::sources::address_in_message(&url);
             let why = i18n::fmt("{url}: downloaded after its project was closed, so it wasn't added", &[("url", &shown)]);
             self.session.request_failed(&p, &why);
@@ -10782,6 +10826,7 @@ impl RustGisApp {
                 }
                 self.map.invalidate();
                 self.landed_in_dialog(&pending, Ok(()));
+                move_token::finished(self, Some(id), None);
             }
             Err(e) => {
                 self.session.request_failed(&pending, &e);
@@ -10789,6 +10834,7 @@ impl RustGisApp {
                 // Running it said the error already; the dialog alone needs the address.
                 let why = rustgis_engine::sources::message_with_address(&url, &e);
                 self.landed_in_dialog(&pending, Err(&why));
+                move_token::finished(self, Some(id), Some(&why));
             }
         }
     }
@@ -11141,6 +11187,7 @@ impl RustGisApp {
         {
             // Agents the user turned on last time: the relay starts with the app.
             connectui::resume(self);
+            jupyterui::poll(self);
             // The Earthdata token remembered on this computer is read now, off the frame, so a
             // command started later binds it instead of meeting it mid-run (#1626). This runs every
             // frame; after the first call it returns at once.

@@ -744,6 +744,8 @@ A secured ArcGIS service answers error 499, "Token Required". There are two ways
 - **A token with the address**: a service address given with `?token=…` (from the portal, or
   `arcgis.token` with `"url"` and `"token"`) keeps the token for that ArcGIS Server and takes it
   out of the address the layer keeps.
+  If you instead choose **Move token to a saved connection**, the
+  [connection's login](data.md#web-service-logins) supplies it, not the portal session.
 
 A token is sent (in the `X-Esri-Authorization` header; in the browser, as the request's `token`
 parameter, since ArcGIS's query endpoints refuse the header from web pages) only where its session
@@ -754,7 +756,8 @@ federated servers; a token given with an address goes to that server alone. Its 
 feature pages are then read with it. Tokens live in memory for the session, never in a project or
 a connection, and a sign-in renews itself until the portal's session ends (two weeks at most).
 **Sign out** (`arcgis.signOut`) forgets it (and, on the desktop, revokes it with the portal); `arcgis.status` lists
-the sessions.
+the sessions and, on the desktop, the tokens a portal didn't confirm revoking since RustGIS started
+(`unconfirmed`), which may stay valid there until they expire.
 
 **Google Earth Engine** signs in the same way, on Google's page, from a script on the desktop, the
 command line or Python (not in the browser): `ee.signIn` with `"project"`, your Google Cloud project
@@ -1001,7 +1004,9 @@ GeoJSON and TopoJSON keep the heights of their vertices: the third number of a p
 height, 0 is a height, and a vertex without one has none. A number past the third has no meaning
 there, so it is dropped, with a notice. A GeoPackage, a Shapefile, a FlatGeobuf, a GeoParquet and a
 PostGIS table keep heights and measures, read whole or in place, and Save Edits writes them back to
-a GeoPackage or PostGIS table with a place for them. Every other format is read in x and y only.
+a GeoPackage or PostGIS table with a place for them. A SQL Server table's are kept too,
+except those of curves, which the server makes straight without them. Every other format is read in x
+and y only.
 When such a source has Z or M values (heights or measures), adding it says they were dropped, and
 exporting or converting the layer (or exporting a standalone table that holds geometry), or sharing
 it as a web map, web layer or OGC API Features, says what's written lacks them. A project keeps the
@@ -1016,9 +1021,9 @@ one, as some programs may not take it. GDAL, and programs that read through it, 
 measures only when its first shape has one, unless opened with `ADJUST_GEOM_TYPE=ALL_SHAPES`.
 GeoJSON and GeoParquet 1.1, which exports write unless 2.0 is asked for, have no place for measures,
 and the other formats are written in x and y: the export says how many features had values it left
-out. SQL Server, File Geodatabase, GeoJSON, KML (altitudes other than 0), GML and CSV WKT columns
-are checked; sources read through GDAL or DuckDB aren't yet. GPX elevations and LiDAR heights are
-kept as fields, and a File Geodatabase multipatch's heights as `z_min` and `z_max`.
+out. File Geodatabase, GeoJSON, KML (altitudes other than 0), GML and CSV WKT columns
+are checked, and a SQL Server table's curves; sources read through GDAL or DuckDB aren't yet. GPX
+elevations and LiDAR heights are kept as fields, and a File Geodatabase multipatch's heights as `z_min` and `z_max`.
 
 An ArcGIS layer keeps the heights and measures its service gives, added whole or read by view.
 

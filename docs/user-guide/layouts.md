@@ -1833,7 +1833,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   A page that would pass 12,000 pixels a side, or 100 million pixels in all (25 million in the
   browser), is drawn at a lower dpi, and the export says which, with the loss code
   [`approximated.resolution`](loss-codes.md#approximated.resolution): a PNG at that dpi, a PDF's or
-  SVG's pictures and the detail of its vectors.
+  SVG's pictures and the detail of its vectors. A map frame that would pass 8,192 pixels a side is
+  drawn whole at a lower dpi than the rest of the page, and the export says that too.
   **Print** opens the PDF in the system viewer on desktop; **Save Layout File** and
   **Import Layout** move layouts between projects (`.rgislayout`).
 - **Capture To Clipboard** copies an image of the current page at 192 dpi, with any text still being
@@ -2014,3 +2015,6 @@ in Jupyter. RustGIS marks the `.ipynb` files it saves with the `rustgis` languag
 cells run when opened again. A notebook holds up to 1,000 cells of up to 200,000 characters each;
 a larger one is refused rather than opened in part. Notebooks opened from a file or an existing
 project cannot run commands that read or write files or run other scripts.
+
+For Python notebooks, **Analyze › Notebook › Open in JupyterLab** (desktop) starts JupyterLab with a
+notebook that works on the open project: see [Open in JupyterLab](../python.md#open-in-jupyterlab).
