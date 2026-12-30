@@ -10979,8 +10979,15 @@ mod tests {
     /// lands since the map was drawn makes the grab a pan ([`label_at_where`]), and one of another test's
     /// counts too: then, and only then, the view is put back and it is grabbed again, as a user would.
     fn hold_ridge(h: &mut TestUi<'_>, by: egui::Vec2, keys: egui::Modifiers) -> Pos2 {
+        hold_ridge_of(h, by, keys, |l| ["Ridge", "Rg"].contains(&l.text.as_str()))
+    }
+
+    /// [`hold_ridge`], of the labels drawn the first that `is`.
+    fn hold_ridge_of(h: &mut TestUi<'_>, by: egui::Vec2, keys: egui::Modifiers, is: impl Fn(&PlacedLabel) -> bool) -> Pos2 {
         for _ in 0..100 {
-            let at = ridge(h);
+            ridge(h);
+            let label = h.state().map.labels.iter().find(|l| is(l)).expect("drawn");
+            let at = h.state().map.view_rect.unwrap().0.min + vec2(label.x, label.y);
             let drawn = h.state().map.key.unwrap().sources;
             let camera = h.state().session.map().camera;
             selection_pointer(h, at, None, keys);
@@ -11033,9 +11040,18 @@ mod tests {
         // Shift-click puts a slid one back, a step to undo.
         h.state_mut().run("edit.undo", json!({})).unwrap();
         let slid = ridge_moved(&h).unwrap();
-        let at = ridge(&mut h);
-        for down in [None, Some(true), Some(false)] {
-            selection_pointer(&mut h, at, down, egui::Modifiers::SHIFT);
+        // (Again if a read landed at the click, as [`hold_ridge`] grabs again.)
+        for _ in 0..100 {
+            let at = ridge(&mut h);
+            let drawn = h.state().map.key.unwrap().sources;
+            for down in [None, Some(true), Some(false)] {
+                selection_pointer(&mut h, at, down, egui::Modifiers::SHIFT);
+            }
+            if ridge_moved(&h).is_none() || rustgis_engine::map::source::generation() == drawn {
+                break;
+            }
+            // (Past the time of a double-click, which zooms.)
+            h.run_steps(30);
         }
         assert!(ridge_moved(&h).is_none());
         h.state_mut().run("edit.undo", json!({})).unwrap();
@@ -11858,14 +11874,8 @@ mod tests {
         };
         h.state_mut().run("labels.move", json!({"layer": id, "class": "Small", "row": 0, "along": 0.5, "side": "right"})).unwrap();
         ridge(&mut h);
-        let small = h.state().map.labels.iter().find(|l| (l.size - 8.0).abs() < 0.1).cloned().expect("drawn");
-        let from = h.state().map.view_rect.unwrap().0.min + vec2(small.x, small.y);
-        selection_pointer(&mut h, from, None, egui::Modifiers::NONE);
-        selection_pointer(&mut h, from, Some(true), egui::Modifiers::NONE);
-        for i in 1..=6 {
-            selection_pointer(&mut h, from + vec2(i as f32 * 3.0, 0.0), None, egui::Modifiers::NONE);
-        }
-        selection_pointer(&mut h, from + vec2(18.0, 0.0), Some(false), egui::Modifiers::NONE);
+        let to = hold_ridge_of(&mut h, vec2(18.0, 0.0), egui::Modifiers::NONE, |l| (l.size - 8.0).abs() < 0.1);
+        selection_pointer(&mut h, to, Some(false), egui::Modifiers::NONE);
         ridge(&mut h);
         let was = at(&h);
         h.state_mut().run("labels.class.move", json!({"layer": id, "class": "Large", "to": 0})).unwrap();
