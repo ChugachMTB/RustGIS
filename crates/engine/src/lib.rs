@@ -4077,6 +4077,7 @@ impl Session {
         };
         let restores = self.restores;
         let archive_restores = self.archive_restores;
+        let opened = self.opened;
         let run_checked = |s: &mut Session| {
             let res = run(s);
             if res.is_ok() && spec.mutates {
@@ -4093,8 +4094,9 @@ impl Session {
         let unchanged = std::mem::replace(&mut self.request_only, outer);
         let moved = before.is_some_and(|before| self.restored() != before);
         let kept = !spec.atomic || matches!(res, Ok(Ok(_)));
-        // One that failed too, for what it wrote: the next step may look at the labels, or go on from them.
-        if spec.mutates && kept {
+        // One that failed too, for what it wrote: the next step may look at the labels, or go on from them. And one
+        // that opened a project, whose labels are then the ones to keep.
+        if kept && (spec.mutates || self.opened != opened) {
             self.keep_slid_labels();
         }
         let edited = moved || (spec.mutates && kept && !unchanged);

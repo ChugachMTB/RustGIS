@@ -17831,6 +17831,23 @@ fn a_flip_taken_back_by_a_script_brings_back_its_slid_label() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A label of a project opened by a script stays on its side of a line the same script then reverses, as when
+/// they are two commands.
+#[test]
+fn a_slid_label_of_a_project_opened_by_a_script_stays_on_its_side() {
+    let mut s = slid_labels(&[json!([[0, 0], [10, 0]])]);
+    s.run("labels.move", &json!({"layer": "Trails", "row": 0, "along": 0.25, "side": "left"})).unwrap();
+    let path = std::env::temp_dir().join(format!("rustgis-slid-opened-{}.rgis", std::process::id()));
+    s.run("project.saveAs", &json!({"path": path})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let open = json!({"text": text});
+    let turn = json!({"layer": "Trails", "row": 0, "geometry": {"type": "LineString", "coordinates": [[10, 0], [0, 0]]}});
+    let mut s = Session::new(Project::default());
+    s.run("script.run", &json!({"script": format!("project.openText {open}\nedit.setGeometry {turn}\n")})).unwrap();
+    assert_eq!(slid_sides(s.map().layer_by_name("Trails").unwrap()), ["right"]);
+}
+
 /// A line deleted and brought back by one script has its label where labels go by themselves, as when they
 /// are two commands, not on the side it had on the line as it was deleted.
 #[test]

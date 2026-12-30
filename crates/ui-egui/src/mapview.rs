@@ -11948,8 +11948,17 @@ mod tests {
                 let center = h.state().session.map().to_map(Coord::new(at[0], at[1])).unwrap();
                 h.state_mut().session.map_mut().camera = Camera::new(center, 25_000.0);
                 h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
-                ridge(&mut h);
-                let was = selection_screen(&h, at).x;
+                // The place on the line it is drawn beside: short of its own near an end, by as much as its font is wide.
+                let drawn = ridge(&mut h);
+                let leg = line.windows(2).find(|w| (w[0][0]..=w[1][0]).contains(&at[0])).unwrap();
+                let slope = (leg[1][1] - leg[0][1]) / (leg[1][0] - leg[0][0]);
+                let (on, next) = (selection_screen(&h, at), selection_screen(&h, [at[0] + 0.5, at[1] + 0.5 * slope]));
+                let way = (next - on).normalized();
+                let short = (drawn - on).dot(way);
+                if short.abs() > 20.0 {
+                    wrong.push(format!("{first} {along} {by}: drawn at {drawn:?}, {short} points from its place at {on:?}"));
+                }
+                let was = on.x + way.x * short;
                 drag_ridge(&mut h, vec2(by, 0.0), egui::Modifiers::NONE);
                 // The ends of the piece it is on.
                 let piece = if along < 0.5 { [first, edge] } else { [edge, last] };

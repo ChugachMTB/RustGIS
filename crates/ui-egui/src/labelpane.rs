@@ -3098,7 +3098,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let bold = |s: &rustgis_engine::Session| s.map().layer_by_name("Rivers").unwrap().labels.class("Big").unwrap().bold;
         older.run("labels.style", &json!({"layer": "Rivers", "class": "Big", "bold": false})).unwrap();
-        older.run("task.run", &json!({"name": "Sliding"})).unwrap();
+        older.run("task.run", &json!({"task": "Sliding"})).unwrap();
         assert!(bold(&older), "the step after the box's was run");
         let labels = &older.map().layer_by_name("Rivers").unwrap().labels;
         assert_eq!(["Default", "Big"].map(|c| labels.class(c).unwrap().placement.code()), ["parallel", "curved"]);

@@ -750,11 +750,6 @@ fn count<'a>(
         messages
             .push(format!("{name}: {flags} \"show all labels\" setting(s) that were not true or false read as off while opening {what}"));
     }
-    if slide > 0 {
-        messages.push(format!(
-            "{name}: {slide} \"slide along the line\" label setting(s) that were not true or false read as off while opening {what}"
-        ));
-    }
     if stacks > 0 {
         messages.push(format!("{name}: {stacks} label stacking setting(s) that were not true or false read as off while opening {what}"));
     }
@@ -795,6 +790,18 @@ fn count<'a>(
         messages.push(format!("{name}: {stretches} label stretch setting(s) out of range or not a number adjusted while opening {what}"));
     }
     let mut coded = Vec::new();
+    if slide > 0 {
+        coded.push((
+            ReadPart::Labels,
+            ReadNotice::loss(
+                LossCode::ChangedRepaired,
+                NoticeText::format(
+                    "{name}: {n} \"slide along the line\" label setting(s) that were not true or false read as off while opening {what}",
+                    [("name", name.clone().into()), ("n", slide.to_string().into()), ("what", NoticeText::term(what))],
+                ),
+            ),
+        ));
+    }
     if repels > 0 {
         coded.push((
             ReadPart::Labels,
