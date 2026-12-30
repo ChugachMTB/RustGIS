@@ -3034,11 +3034,9 @@ struct MovingLabel {
     layer_instance: u64,
     replacement: u64,
     rows: std::sync::Weak<rustgis_engine::data::Table>,
-    /// Labels a line along it, so may slide along that; whether it does now.
+    /// The line it slides along, when its class's labels do; whether it does now.
     along: Option<LabelledLine>,
     slides: bool,
-    /// Its class's labels move freely, with Alt or without.
-    free: bool,
     /// Where on its line it slid last, while it slides.
     place: Option<LinePlace>,
     /// Alt as of the last frame, and when it was let go.
@@ -4691,7 +4689,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             let layer_instance = layer_ref.instance_id();
             let replacement = layer_ref.replacement_revision();
             let rows = layer_ref.dataset.features.allocation_key();
-            let of = layer_ref.labels.class(&class);
+            let of = layer_ref.labels.class(&class).filter(|c| c.slide);
             // Put short or spread to fit its line, it is in full once moved.
             let mut l = l;
             if let Some(of) = of.filter(|c| c.fit == rustgis_engine::map::symbology::LabelFit::Auto && !l.glyphs.is_empty())
@@ -4700,7 +4698,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             {
                 l.text = text;
             }
-            let along = labelled_line(app, layer, feature, &class);
+            let along = of.and_then(|_| labelled_line(app, layer, feature, &class));
             // Its place as the map shows its line now, by which the drag keeps to its leg.
             let place = of.and_then(|c| c.moved_label(feature)).zip(along.as_ref()).and_then(|(m, line)| {
                 let on = line.place_of(app, rect, &line.on_screen(app, rect), m)?;
@@ -4709,7 +4707,6 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.moving_label = Some(MovingLabel {
                 along,
                 slides: false,
-                free: !of.is_some_and(|c| c.slide),
                 place,
                 alt: false,
                 alt_off: f64::NEG_INFINITY,
@@ -4831,7 +4828,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             }
             m.alt = alt;
             let alt = alt || (resp.drag_stopped() && time - m.alt_off <= ALT_GRACE);
-            m.slides = m.along.is_some() && !m.free && !alt;
+            m.slides = m.along.is_some() && !alt;
         }
         let mut moved = app.map.moving_label.as_ref().zip(end).map(|(m, end)| {
             let level = (m.along.is_some() && !m.slides).then(|| level_label(app, m));
@@ -5966,7 +5963,7 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
         Tool::Circle => Some("Drag centre to edge · radius handle resizes · Space or middle-drag pans · Alt-click cycles overlaps"),
         Tool::RotatedBox => Some("Drag a box · paddle rotates · Shift snaps · Space or middle-drag pans · Alt-click cycles overlaps"),
         Tool::ZoomIn => Some("Drag a box or click to zoom in"),
-        Tool::MoveLabel => Some(match app.map.moving_label.as_ref().filter(|m| m.along.is_some() && !m.free) {
+        Tool::MoveLabel => Some(match app.map.moving_label.as_ref().filter(|m| m.along.is_some()) {
             Some(m) if m.slides => "Sliding along the line · hold Alt to move it anywhere",
             Some(_) => "Moving freely · let go of Alt to slide it along its line",
             None => "Drag a label to where it should be · drag the map to pan · Esc to stop",
@@ -11118,7 +11115,7 @@ mod tests {
             h.state_mut().run("labels.placement", json!({"layer": "Trails", "slide": slide})).unwrap();
             let at = hold_ridge(&mut h, vec2(30.0, -20.0), keys);
             let m = h.state().map.moving_label.as_ref().unwrap();
-            assert_eq!((m.along.is_some(), m.slides), (true, slides), "as it is dragged: {case}");
+            assert_eq!((m.along.is_some(), m.slides), (slide, slides), "as it is dragged: {case}");
             selection_pointer(&mut h, at, Some(false), keys);
             assert_eq!(ridge_moved(&h).unwrap().line.is_some(), slides, "{case}");
             ridge(&mut h);
@@ -11140,9 +11137,11 @@ mod tests {
             // (As a project saved before the setting has it.)
             h.state_mut().session.map_mut().layer_mut(id).unwrap().labels.default.slide = false;
             let was = ridge(&mut h);
-            let needs = |h: &TestUi<'_>| h.state().session.project.saved_text(None).unwrap().0.contains("label-along-line");
+            let needs = |h: &mut TestUi<'_>| h.state_mut().session.project.saved_text(None).unwrap().0.contains("label-along-line");
             let at = hold_ridge(&mut h, vec2(30.0, -20.0), NONE);
-            assert!(!h.state().map.moving_label.as_ref().unwrap().slides, "{position}");
+            let m = h.state().map.moving_label.as_ref().unwrap();
+            assert!(!m.slides && m.along.is_none(), "{position}");
+            assert!(m.label.angle.is_some() || !m.label.glyphs.is_empty(), "{position}: as it was drawn until it is dropped");
             selection_pointer(&mut h, at, Some(false), NONE);
             assert_eq!(ridge_moved(&h).unwrap().line, None, "{position}");
             assert!((ridge(&mut h) - was - vec2(30.0, -20.0)).length() < 1.5, "{position}: put where it was dropped");
