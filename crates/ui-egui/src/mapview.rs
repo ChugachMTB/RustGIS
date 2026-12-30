@@ -3257,14 +3257,17 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     }
     let drawn = |(l, id, c)| (l, id) == (layer, feature) && label_class_name(app, l, c).is_some_and(|c| c == class);
     // (Drawn before the last change, the labels name their classes by the places those had then.)
+    let mut shown = false;
     if app.map.key.is_some_and(|key| key.rev == app.session.revision) {
-        let Some(size) = app.map.labels.iter().find(|l| l.collide.source.is_some_and(drawn)).map(|l| l.size) else { return false };
-        app.map.slid_size = size;
+        let Some(l) = app.map.labels.iter().find(|l| l.collide.source.is_some_and(drawn)) else { return false };
+        shown = rect.contains(rect.min + vec2(l.x, l.y));
+        app.map.slid_size = l.size;
     }
     let size = app.map.slid_size;
     let of = app.session.map().layer(layer).and_then(|l| l.labels.class(&class)).filter(|c| c.placement.along_line());
     let Some((kept, line)) = of.and_then(|c| c.moved_label(feature)).and_then(|m| Some((*m, m.line?))) else { return false };
-    if lonlat_to_screen(app, rect, Coord::new(kept.at[0], kept.at[1])).is_none_or(|p| !rect.contains(p)) {
+    // (Off its line, it may be in view where its place on that isn't.)
+    if lonlat_to_screen(app, rect, Coord::new(kept.at[0], kept.at[1])).is_none_or(|p| !shown && !rect.contains(p)) {
         return false;
     }
     let pressed = |key| mine(key) && ui.input(|i| i.key_pressed(key));
@@ -11986,6 +11989,30 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    /// A label far off its line is the arrow keys' while it is in view, though its place on the line isn't.
+    #[test]
+    fn an_arrow_moves_a_label_in_view_whose_line_is_not() {
+        let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+        h.state_mut().run("labels.placement", json!({"layer": "Trails", "lineOffset": 40})).unwrap();
+        h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": 0.5, "side": "right"})).unwrap();
+        drag_ridge(&mut h, vec2(10.0, 0.0), egui::Modifiers::NONE);
+        ridge(&mut h);
+        let line = |h: &TestUi<'_>| {
+            let (m, rect) = (ridge_moved(h).unwrap(), h.state().map.view_rect.unwrap().0);
+            lonlat_to_screen(h.state(), rect, Coord::new(m.at[0], m.at[1])).unwrap().y - rect.min.y
+        };
+        let up = f64::from(line(&h)) + 15.0;
+        let camera = &mut h.state_mut().session.map_mut().camera;
+        camera.center.y -= up * camera.res;
+        let rect = h.state().map.view_rect.unwrap().0;
+        assert!(line(&h) < 0.0 && rect.contains(ridge(&mut h)), "the line out of view, its label in it");
+        let (was, moved) = (h.state().session.map().camera, ridge_moved(&h));
+        h.key_press(egui::Key::ArrowRight);
+        h.step();
+        assert_eq!(h.state().session.map().camera, was, "the map stays");
+        assert_ne!(ridge_moved(&h), moved);
     }
 
     /// An arrow pressed as soon as the label classes are put in another order still steps by its own label's size.

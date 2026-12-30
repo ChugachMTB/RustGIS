@@ -27,14 +27,25 @@ impl LinePlace {
         let way = if back { (-old.way.0, -old.way.1) } else { old.way };
         // (Turned round, a line is measured from its other end.)
         let along = if back { 1.0 - self.along } else { self.along };
-        let on = leg_there(now, at, along, 1.0, || Some(way))?;
+        // (On its own segment, where that is there still: another part beside it may be nearer that share now.)
+        let [a, b] = old.ends;
+        let own = share_on_segment(now, if back { (b, a) } else { (a, b) }, old.point, along);
+        let along = own.or_else(|| Some(leg_there(now, at, along, 1.0, || Some(way))?.share))?;
         let side = match self.side {
             _ if !back => self.side,
             LineSide::Left => LineSide::Right,
             LineSide::Right => LineSide::Left,
         };
-        Some(LinePlace { along: on.share, side })
+        Some(LinePlace { along, side })
     }
+}
+
+/// The share of the line at `point`, a place on its segment `ends`: of several such, the one nearest that share
+/// `along` it. None where it has no such segment.
+fn share_on_segment(parts: &[Vec<Point>], ends: (Point, Point), point: Point, along: f64) -> Option<f64> {
+    let total = length(parts)?;
+    let own = segments(parts).filter(|s| (s.3, s.4) == ends);
+    own.map(|s| ((s.2 + apart(s.3, point)) / total).min(1.0)).min_by(|a, b| (a - along).abs().total_cmp(&(b - along).abs()))
 }
 
 /// Whether the line `was` certainly runs the other way, where a label was `at`, in the line `now`: the very
@@ -372,6 +383,19 @@ mod tests {
 
     /// Two legs that run one way over the same ground, beside one that runs back: a label keeps its own when its
     /// line changes elsewhere, and when it is drawn the other way.
+    #[test]
+    fn a_place_stays_on_its_segment_as_a_part_beside_it_grows() {
+        let was = vec![vec![(0.0, 0.0), (10.0, 0.0)], vec![(0.0, 0.5), (10.0, 0.5)]];
+        let mut now = was.clone();
+        now[1][1] = (110.0, 0.5);
+        let f = LinePlace { along: 0.25, side: LineSide::Right }.followed((5.0, 0.0), &was, &now).unwrap();
+        assert_eq!(f, LinePlace { along: 5.0 / 120.0, side: LineSide::Right });
+        // Turned round as well.
+        now.iter_mut().for_each(|part| part.reverse());
+        let f = LinePlace { along: 0.25, side: LineSide::Right }.followed((5.0, 0.0), &was, &now).unwrap();
+        assert_eq!(f, LinePlace { along: 5.0 / 120.0, side: LineSide::Left });
+    }
+
     #[test]
     fn a_place_keeps_its_leg_among_those_that_run_its_way() {
         let (a, b, c) = ((0.0, 0.0), (10.0, 0.0), (0.0, 7.0));
