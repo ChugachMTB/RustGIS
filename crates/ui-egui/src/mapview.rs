@@ -11686,6 +11686,52 @@ mod tests {
         }
     }
 
+    /// On a line that ends at the 180th meridian, a label slid to that end on the globe is kept there, whichever way
+    /// round the globe gives it (each view here gives the other line's). On a line split there it stays on its part,
+    /// and the arrow keys take it over to the other and back.
+    #[test]
+    fn a_label_slid_to_the_180th_meridian_on_the_globe_is_kept_at_its_lines_end() {
+        let (east, west) = (json!([[170, 0], [180, 0]]), json!([[-180, 0], [-170, 0]]));
+        let (left, right) = (egui::Key::ArrowLeft, egui::Key::ArrowRight);
+        let mut wrong = Vec::new();
+        // Each label's place on its line and how far it is dragged (degrees), then where it is: there, and moved
+        // by the arrow keys, each about an eighth of a degree.
+        for (view, line, along, by, on, moves) in [
+            (180.0, json!([east]), 0.5, -2.0, [173.0, 0.3], vec![(right, [173.13, 0.313]), (left, [173.0, 0.3])]),
+            (180.0, json!([east]), 0.5, 5.0, [180.0, 1.0], vec![(right, [180.0, 1.0]), (left, [179.87, 0.987])]),
+            (-180.0, json!([west]), 0.5, 2.0, [-173.0, 0.7], vec![(right, [-172.87, 0.713]), (left, [-173.0, 0.7])]),
+            (-180.0, json!([west]), 0.5, -5.0, [-180.0, 0.0], vec![(left, [-180.0, 0.0]), (right, [-179.87, 0.013])]),
+            (180.0, json!([east, west]), 0.25, 4.9, [179.9, 0.495], vec![(right, [-179.97, 0.5015]), (left, [179.9, 0.495])]),
+            (-180.0, json!([east, west]), 0.75, -4.9, [-179.9, 0.505], vec![(left, [179.97, 0.4985]), (right, [-179.9, 0.505])]),
+        ] {
+            let mut h = trail_harness(&[[0.0, 0.0], [4.0, 0.0]]);
+            let shape = json!({"type": "MultiLineString", "coordinates": line});
+            h.state_mut().run("edit.setGeometry", json!({"layer": "Trails", "row": 0, "geometry": shape})).unwrap();
+            h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+            let center = rustgis_engine::geom::lonlat_to_merc_unclamped(Coord::new(view, 0.0));
+            h.state_mut().session.map_mut().camera = Camera::new(center, rustgis_engine::geom::MERCATOR_R / 1500.0);
+            h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
+            ridge(&mut h);
+            let was = ridge_moved(&h).unwrap().at[0];
+            let by = selection_screen(&h, [was + by, 0.0]).x - selection_screen(&h, [was, 0.0]).x;
+            drag_ridge(&mut h, vec2(by, 0.0), egui::Modifiers::NONE);
+            let mut check = |h: &TestUi<'_>, [x, share]: [f64; 2], how: &str| {
+                let m = ridge_moved(h).unwrap();
+                if (m.at[0] - x).abs() > 0.01 || (m.line.unwrap().along - share).abs() > 0.001 {
+                    wrong.push(format!("{line} {how}: {m:?}, not {x} {share}"));
+                }
+            };
+            check(&h, on, "dropped");
+            for (key, on) in moves {
+                ridge(&mut h);
+                h.key_press(key);
+                h.step();
+                check(&h, on, &format!("{key:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// An arrow pressed as soon as the label classes are put in another order still steps by its own label's size.
     #[test]
     fn an_arrow_steps_by_its_own_labels_size_as_classes_are_reordered() {

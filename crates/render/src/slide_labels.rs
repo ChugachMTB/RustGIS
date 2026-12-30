@@ -184,11 +184,11 @@ pub fn share_on_ground(parts: &[Vec<Coord>], at: Coord, ahead: Coord, along: f64
     leg_there(&ground, at, read.unwrap_or(along), 1.0, || way).map(|on| on.share)
 }
 
-/// How far (in degrees, whole turns) a line (`parts`, in longitude and latitude) that goes past 180 or -180 has
+/// How far (in degrees, whole turns) a line (`parts`, in longitude and latitude) that reaches 180 or -180 has
 /// `at`, a place found on it as a view draws it, from where the globe gives it, within ±180. None for any other
 /// line. (No further than a label can be moved to, [`rustgis_map::symbology::is_label_place`].)
 pub fn turn_to_line(parts: &[Vec<Coord>], at: Coord) -> Option<f64> {
-    if !parts.iter().flatten().any(|c| c.x.abs() > 180.0) {
+    if !parts.iter().flatten().any(|c| c.x.abs() >= 180.0) {
         return None;
     }
     let ground = on_ground(parts);
