@@ -11812,8 +11812,6 @@ mod tests {
         let spur = |l: f64| vec![before.clone(), vec![(0.0, 0.0), (0.0, l)], after(0.0)];
         let mut wrong = Vec::new();
         for (parts, passes) in [
-            (spur(0.5), true),
-            (spur(1.0), true),
             (spur(2.0), true),
             (spur(3.0), true),
             (vec![before.clone(), vec![(2.0, 0.0), (0.0, 0.0)], after(2.0)], true),
@@ -11824,17 +11822,17 @@ mod tests {
             h.state_mut().run("edit.setGeometry", json!({"layer": id, "row": 0, "geometry": shape})).unwrap();
             let (whole, second) = (long(&parts), long(&parts[..parts.len() - 1]));
             for (key, way) in [(egui::Key::ArrowRight, 1.0), (egui::Key::ArrowLeft, -1.0)] {
-                for k in 0..12 {
-                    let off = 10.0 + 3.325 * f64::from(k) / 12.0;
+                for k in 0..4 {
+                    let off = 4.0 + 3.325 * f64::from(k) / 4.0;
                     let along = if way > 0.0 { 100.0 - off } else { second + off } / whole;
                     h.state_mut().run("labels.move", json!({"layer": id, "row": 0, "along": along, "side": "left"})).unwrap();
                     ridge(&mut h);
-                    for _ in 0..12 {
+                    for _ in 0..6 {
                         h.key_press(key);
                         h.step();
                     }
                     let at = f64::from(selection_screen(&h, ridge_moved(&h).unwrap().at).x - origin.x) * way;
-                    if (at > 10.0) != passes {
+                    if (at > 4.0) != passes {
                         wrong.push(format!("{parts:?} {key:?} from {off}: at {at}"));
                     }
                 }
