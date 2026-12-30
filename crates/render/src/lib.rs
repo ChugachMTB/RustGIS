@@ -59,7 +59,7 @@ mod text;
 mod value_mask;
 pub use label_census::{CensusLeftOut, CensusPlaced, LabelCensus, label_census};
 pub use label_line::CALLOUT_DOT;
-pub use slide_labels::{SlidLabel, share_on_ground, slide_label, way_on_screen};
+pub use slide_labels::{Seen, SlidLabel, leg_in_sight, share_on_ground, slide_label, way_on_screen};
 pub use text::CALLOUT_WIDTH;
 mod frame_cache;
 mod layer_meshes;
@@ -12479,16 +12479,9 @@ fn label_beside(
         }
         runs.push(run);
     }
-    // The globe hides part of a line, and shows the rest shorter towards its edge: where more than one leg
-    // passes there, the label's share of the line on the ground is read as one of what is in sight.
-    let mut along = kept.along;
-    if let Some(g) = &ctx.globe {
-        let [first, last] = [0.0, 1.0].map(|k| rustgis_map::line_place::nearest_on_line(&runs, at, Some(k), 0.5));
-        if first.zip(last).is_some_and(|(a, b)| a.part != b.part || b.at - a.at > 2.0) {
-            along = slide_labels::share_in_sight(g, parts, along).unwrap_or(along);
-        }
-    }
-    let on = rustgis_map::line_place::leg_there(&runs, at, along, 0.5, way)?;
+    // (A tilted view's bands are flat, each at its own scale: only the globe shows a line's lengths otherwise.)
+    let seen = ctx.globe.as_ref().map(|g| |part: &[Coord]| globe_line_on_screen(g, part));
+    let on = slide_labels::leg_in_sight(parts, &runs, at, kept.along, seen.as_ref().map(|s| s as Seen<'_>), way)?;
     slide_labels::beside(&runs, &on, kept.side, name, text, how)
 }
 

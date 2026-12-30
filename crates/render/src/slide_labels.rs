@@ -1,8 +1,7 @@
 //! A line's label (Curved or Parallel) moved along it by hand (the Move Label tool): beside the line at the place
 //! chosen, on the side chosen, drawn whatever the line does there.
-use crate::{LabelGlyph, PlacedLabel, globe_line_on_screen, line_labels, text};
+use crate::{LabelGlyph, PlacedLabel, line_labels, text};
 use rustgis_geom::{Coord, lonlat_to_merc_unclamped, merc_to_lonlat};
-use rustgis_map::globe::Globe;
 use rustgis_map::line_place::{LinePlace, LineSide, OnLine, apart, leg_there, nearest_on_line, share_on_line};
 use rustgis_map::symbology::MovedLabel;
 use unicode_segmentation::UnicodeSegmentation;
@@ -123,33 +122,85 @@ pub fn way_on_screen(parts: &[Vec<Coord>], m: &MovedLabel, screen: impl Fn(Coord
     (l.is_finite() && l > 0.0).then_some(((b.0 - a.0) / l, (b.1 - a.1) / l))
 }
 
-/// The share of what the globe shows of a line (`parts`, in longitude and latitude) that is before the place
-/// a share `along` the whole of it on the ground.
-pub(crate) fn share_in_sight(g: &Globe, parts: &[Vec<Coord>], along: f64) -> Option<f64> {
+/// The runs a view shows of a part of a line in longitude and latitude, for one that hides part of a line or
+/// shows some of it longer than the rest: the globe, a tilted view.
+pub type Seen<'a> = &'a dyn Fn(&[Coord]) -> Vec<Vec<(f64, f64)>>;
+
+/// The length of a line's runs.
+fn long(runs: &[Vec<(f64, f64)>]) -> f64 {
+    runs.iter().flat_map(|run| run.iter().zip(run.iter().skip(1))).map(|(a, b)| apart(*a, *b)).sum()
+}
+
+/// Whether more than one leg of the line passes `to`, by the places on it no more than `same` further off than
+/// the nearest.
+fn legs_meet(parts: &[Vec<(f64, f64)>], to: (f64, f64), same: f64) -> bool {
+    let [first, last] = [0.0, 1.0].map(|k| nearest_on_line(parts, to, Some(k), same));
+    first.zip(last).is_some_and(|(a, b)| a.part != b.part || b.at - a.at > 4.0 * same)
+}
+
+/// Where a label kept a share `along` its line (`parts`, in longitude and latitude) is on the `runs` of it a view
+/// shows, its place drawn at `at`. Of legs that pass there, on the one that runs the `way` its own does, and of
+/// those on its own by that share: with `seen`, read as a share of what is in sight, not of the ground.
+pub fn leg_in_sight(
+    parts: &[Vec<Coord>],
+    runs: &[Vec<(f64, f64)>],
+    at: (f64, f64),
+    along: f64,
+    seen: Option<Seen<'_>>,
+    way: impl FnOnce() -> Option<(f64, f64)>,
+) -> Option<OnLine> {
+    let read = seen.filter(|_| legs_meet(runs, at, 0.5)).and_then(|seen| share_in_sight(seen, parts, along));
+    leg_there(runs, at, read.unwrap_or(along), 0.5, way)
+}
+
+/// The share of what a view shows of a line (`parts`, in longitude and latitude) that is before the place a
+/// share `along` the whole of it on the ground.
+fn share_in_sight(seen: Seen<'_>, parts: &[Vec<Coord>], along: f64) -> Option<f64> {
     let ground = on_ground(parts);
     let on = share_on_line(&ground, along)?;
-    let long = |w: &[(f64, f64)]| w.first().zip(w.get(1)).map_or(0.0, |(a, b)| apart(*a, *b));
     let mut far = 0.0;
-    let whole = ground.get(on.part)?.windows(2).map(long).take_while(|l| {
+    let whole = ground.get(on.part)?.windows(2).take_while(|w| {
         // (One to a pole has no length on the ground's plane, and isn't counted there.)
-        far += if l.is_finite() { *l } else { 0.0 };
+        let l = w.first().zip(w.get(1)).map_or(0.0, |(a, b)| apart(*a, *b));
+        far += if l.is_finite() { l } else { 0.0 };
         far < on.at
     });
     let mut to_there = parts.get(on.part)?.get(..=whole.count())?.to_vec();
     to_there.push(merc_to_lonlat(Coord::new(on.point.0, on.point.1)));
-    let seen = |part: &Vec<Coord>| globe_line_on_screen(g, part).iter().flat_map(|run| run.windows(2)).map(long).sum::<f64>();
-    let all: Vec<f64> = parts.iter().map(seen).collect();
-    let (before, total) = (all.iter().take(on.part).sum::<f64>() + seen(&to_there), all.iter().sum::<f64>());
+    let all: Vec<f64> = parts.iter().map(|part| long(&seen(part))).collect();
+    let (before, total) = (all.iter().take(on.part).sum::<f64>() + long(&seen(&to_there)), all.iter().sum::<f64>());
     (total > 0.0).then_some(before / total)
 }
 
 /// The share of the whole line on the ground at `at`, a place found on it as a view draws it: on the leg
-/// that runs on towards `ahead`. `along` is the share of the line in that view.
-pub fn share_on_ground(parts: &[Vec<Coord>], at: Coord, ahead: Coord, along: f64) -> Option<f64> {
+/// that runs on towards `ahead`. `along` is the share of the line in that view, which shows the line as `seen`
+/// does ([`leg_in_sight`]).
+pub fn share_on_ground(parts: &[Vec<Coord>], at: Coord, ahead: Coord, along: f64, seen: Option<Seen<'_>>) -> Option<f64> {
     let (a, b) = (lonlat_to_merc_unclamped(at), lonlat_to_merc_unclamped(ahead));
     let l = (b.x - a.x).hypot(b.y - a.y);
     let way = (l.is_finite() && l > 0.0).then_some(((b.x - a.x) / l, (b.y - a.y) / l));
-    leg_there(&on_ground(parts), (a.x, a.y), along, 1.0, || way).map(|on| on.share)
+    let (ground, at) = (on_ground(parts), (a.x, a.y));
+    let read = seen.filter(|_| legs_meet(&ground, at, 1.0)).and_then(|seen| share_from_sight(seen, parts, &ground, at, along));
+    leg_there(&ground, at, read.unwrap_or(along), 1.0, || way).map(|on| on.share)
+}
+
+/// [`share_in_sight`] back again: the share of the whole line (`parts`, `ground` on the web map's plane) nearest
+/// `at` on the segment that is a share `along` what the view shows.
+fn share_from_sight(seen: Seen<'_>, parts: &[Vec<Coord>], ground: &[Vec<(f64, f64)>], at: (f64, f64), along: f64) -> Option<f64> {
+    let far = along * parts.iter().map(|part| long(&seen(part))).sum::<f64>();
+    let (mut shown, mut before, mut there) = (0.0, 0.0, None);
+    for (s, g) in parts.iter().zip(ground).flat_map(|(part, ground)| part.windows(2).zip(ground.windows(2))) {
+        let l = g.first().zip(g.get(1)).map_or(0.0, |(a, b)| apart(*a, *b));
+        if there.is_none() {
+            let more = long(&seen(s));
+            shown += more;
+            if more > 0.0 && shown >= far {
+                there = nearest_on_line(&[g.to_vec()], at, None, 0.0).map(|on| before + on.at);
+            }
+        }
+        before += if l.is_finite() { l } else { 0.0 };
+    }
+    there.filter(|_| before > 0.0).map(|there| there / before)
 }
 
 /// `label` slid along its line to the place nearest `to`, `offset` points off it. `parts` are the

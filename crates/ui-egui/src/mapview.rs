@@ -13,7 +13,7 @@ use rustgis_engine::geom::{
     Coord, Extent, geodesic_length_m, geodesic_ring_area_m2, geodesic_ring_perimeter_m, wgs84_length_m, wgs84_ring_perimeter_area_m2,
 };
 use rustgis_engine::map::layout::TextAlign;
-use rustgis_engine::map::line_place::{LinePlace, OnLine, leg_there, share_on_line};
+use rustgis_engine::map::line_place::{LinePlace, OnLine, share_on_line};
 use rustgis_engine::map::projection::Flat;
 use rustgis_engine::map::symbology::MovedLabel;
 use rustgis_engine::map::{Camera, Globe, Projection};
@@ -3102,7 +3102,9 @@ impl LabelledLine {
     fn place_of(&self, app: &RustGisApp, rect: Rect, runs: &[Vec<(f64, f64)>], m: &MovedLabel) -> Option<OnLine> {
         let screen = |c: Coord| lonlat_to_screen(app, rect, c).map(|p| p - rect.min).map(|p| (f64::from(p.x), f64::from(p.y)));
         let way = || rustgis_engine::render::way_on_screen(&self.parts, m, screen);
-        leg_there(runs, screen(Coord::new(m.at[0], m.at[1]))?, m.line?.along, 0.5, way)
+        let at = screen(Coord::new(m.at[0], m.at[1]))?;
+        let seen: rustgis_engine::render::Seen<'_> = &|part| part_on_screen(app, rect, part);
+        rustgis_engine::render::leg_in_sight(&self.parts, runs, at, m.line?.along, uneven(app).then_some(seen), way)
     }
 
     /// The longitude and latitude at `point` of its runs on the screen, where they run `way`, and the share
@@ -3111,41 +3113,52 @@ impl LabelledLine {
         let ground = |x: f64, y: f64| screen_to_lonlat(app, rect, rect.min + vec2(x as f32, y as f32));
         let at = ground(point.0, point.1)?;
         let ahead = ground(point.0 + way.0, point.1 + way.1).unwrap_or(at);
-        Some((at, rustgis_engine::render::share_on_ground(&self.parts, at, ahead, along).unwrap_or(along)))
+        let seen: rustgis_engine::render::Seen<'_> = &|part| part_on_screen(app, rect, part);
+        let share = rustgis_engine::render::share_on_ground(&self.parts, at, ahead, along, uneven(app).then_some(seen));
+        Some((at, share.unwrap_or(along)))
     }
 
-    /// Its runs as the map shows them (from the view's corner), cut where they go out of sight: over
-    /// the globe's edge, or behind a tilted view's camera.
+    /// Its runs as the map shows them ([`part_on_screen`]).
     fn on_screen(&self, app: &RustGisApp, rect: Rect) -> Vec<Vec<(f64, f64)>> {
-        if let Some(g) = &globe(app, rect) {
-            return self.parts.iter().flat_map(|part| rustgis_engine::render::globe_line_on_screen(g, part)).collect();
-        }
-        let map = app.session.map();
-        let (w, h) = (f64::from(rect.width()), f64::from(rect.height()));
-        let see = |c: Coord| map.camera.try_to_screen(c, w, h).filter(|(x, y)| x.is_finite() && y.is_finite());
-        let mut runs = Vec::new();
-        for part in &self.parts {
-            let part: Vec<Option<Coord>> = part.iter().map(|c| map.to_map(*c)).collect();
-            for run in part.split(Option::is_none) {
-                let (mut on, mut last): (Vec<(f64, f64)>, Option<(Coord, bool)>) = (Vec::new(), None);
-                for c in run.iter().flatten().copied() {
-                    let at = see(c);
-                    match last {
-                        Some((was, false)) if at.is_some() => on.extend(last_in_sight(c, was, see)),
-                        Some((was, true)) if at.is_none() => {
-                            on.extend(last_in_sight(was, c, see));
-                            runs.push(std::mem::take(&mut on));
-                        }
-                        _ => {}
-                    }
-                    on.extend(at);
-                    last = Some((c, at.is_some()));
-                }
-                runs.push(on);
-            }
-        }
-        runs
+        self.parts.iter().flat_map(|part| part_on_screen(app, rect, part)).collect()
     }
+}
+
+/// Whether the map shows some of a line's length and not the rest, or some of it longer.
+fn uneven(app: &RustGisApp) -> bool {
+    let map = app.session.map();
+    map.projection == Projection::Globe || map.camera.pitch > 0.0
+}
+
+/// The runs of a line's part as the map shows them (from the view's corner), cut where they go out of sight:
+/// over the globe's edge, or behind a tilted view's camera.
+fn part_on_screen(app: &RustGisApp, rect: Rect, part: &[Coord]) -> Vec<Vec<(f64, f64)>> {
+    if let Some(g) = &globe(app, rect) {
+        return rustgis_engine::render::globe_line_on_screen(g, part);
+    }
+    let map = app.session.map();
+    let (w, h) = (f64::from(rect.width()), f64::from(rect.height()));
+    let see = |c: Coord| map.camera.try_to_screen(c, w, h).filter(|(x, y)| x.is_finite() && y.is_finite());
+    let mut runs = Vec::new();
+    let part: Vec<Option<Coord>> = part.iter().map(|c| map.to_map(*c)).collect();
+    for run in part.split(Option::is_none) {
+        let (mut on, mut last): (Vec<(f64, f64)>, Option<(Coord, bool)>) = (Vec::new(), None);
+        for c in run.iter().flatten().copied() {
+            let at = see(c);
+            match last {
+                Some((was, false)) if at.is_some() => on.extend(last_in_sight(c, was, see)),
+                Some((was, true)) if at.is_none() => {
+                    on.extend(last_in_sight(was, c, see));
+                    runs.push(std::mem::take(&mut on));
+                }
+                _ => {}
+            }
+            on.extend(at);
+            last = Some((c, at.is_some()));
+        }
+        runs.push(on);
+    }
+    runs
 }
 
 /// Where the straight line from `near`, which `see` gives a place on the screen, to `far`, which it
@@ -11479,6 +11492,70 @@ mod tests {
             was = runs(&h);
             assert_ne!(was.1, same.1, "made again once the map is {what}");
         }
+    }
+
+    /// On one of two legs that run one way over the same ground, with a part of the line before them out of sight,
+    /// a label stays on its own: picked up, shown as it is dragged, dropped, drawn there, and moved by an arrow key.
+    fn check_a_label_keeps_its_leg_of_two_that_run_one_way(view: &str, how: Value, hidden: [[f64; 2]; 2]) {
+        let line = [hidden.to_vec(), vec![[1.0, 2.0], [3.0, 2.0]], vec![[1.0, 2.0], [3.0, 2.0], [3.0, 6.0]]];
+        let on_plane = |p: &[f64; 2]| rustgis_engine::geom::lonlat_to_merc_unclamped(Coord::new(p[0], p[1]));
+        let ground: Vec<Vec<_>> = line.iter().map(|part| part.iter().map(on_plane).map(|m| (m.x, m.y)).collect()).collect();
+        let mut wrong = Vec::new();
+        for leg in [1, 2] {
+            let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+            let shape = json!({"type": "MultiLineString", "coordinates": line});
+            h.state_mut().run("edit.setGeometry", json!({"layer": "Trails", "row": 0, "geometry": shape})).unwrap();
+            h.state_mut().run(view, how.clone()).unwrap();
+            h.state_mut().run("map.zoomToExtent", json!({"extent": [-1, -1, 5, 5]})).unwrap();
+            let middle = (0..=100_000)
+                .map(|k| f64::from(k) / 1e5)
+                .find(|k| share_on_line(&ground, *k).is_some_and(|on| on.part == leg && on.point.0 >= on_plane(&[2.0, 2.0]).x));
+            let place = json!({"layer": "Trails", "row": 0, "along": middle.unwrap(), "side": "left"});
+            h.state_mut().run("labels.move", place).unwrap();
+            // Nearly to where the legs part.
+            let by = selection_screen(&h, [2.9, 2.0]).x - selection_screen(&h, [2.0, 2.0]).x;
+            let at = hold_ridge(&mut h, vec2(by, 0.0), egui::Modifiers::NONE);
+            let m = h.state().map.moving_label.as_ref().unwrap();
+            let runs = m.along.as_ref().unwrap().on_screen(h.state(), h.state().map.view_rect.unwrap().0);
+            assert_eq!(runs.iter().filter(|run| run.len() > 1).count(), 2, "its first part is out of sight");
+            let shown = share_on_line(&runs, m.place.unwrap().along).unwrap();
+            if (runs[shown.part].last() == runs.last().unwrap().last()) != (leg == 2) {
+                wrong.push(format!("{leg} picked up as another: {shown:?}"));
+            }
+            let how = m.along.as_ref().unwrap().how;
+            let slid = rustgis_engine::render::slide_label(&m.label, &runs, how, m.place, shown.point).unwrap().label;
+            selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+            let kept = |h: &TestUi<'_>| share_on_line(&ground, ridge_moved(h).unwrap().line.unwrap().along).unwrap();
+            let dropped = kept(&h);
+            if dropped.part != leg {
+                wrong.push(format!("{leg} dropped on {}, from {shown:?}", dropped.part));
+            }
+            // (Only the second bends there, too much for its name to curve.)
+            ridge(&mut h);
+            let drawn = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap();
+            if [&slid, drawn].iter().any(|l| l.angle.is_some() != (leg == 2)) {
+                wrong.push(format!("{leg} shown as {slid:?}, drawn as {drawn:?}"));
+            }
+            h.key_press(egui::Key::ArrowLeft);
+            h.step();
+            let nudged = kept(&h);
+            if nudged.part != dropped.part || nudged.at >= dropped.at {
+                wrong.push(format!("{leg} nudged from {dropped:?} to {nudged:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_label_keeps_its_leg_of_two_that_run_one_way_on_the_globe() {
+        let hidden = [[-178.0, -60.0], [-178.0, 60.0]];
+        check_a_label_keeps_its_leg_of_two_that_run_one_way("map.projection", json!({"type": "globe"}), hidden);
+    }
+
+    #[test]
+    fn a_label_keeps_its_leg_of_two_that_run_one_way_in_a_tilted_view() {
+        let behind = [[2.0, -60.0], [2.0, -40.0]];
+        check_a_label_keeps_its_leg_of_two_that_run_one_way("map.setPitch", json!({"pitch": 60}), behind);
     }
 
     /// An arrow pressed as soon as the label classes are put in another order still steps by its own label's size.
