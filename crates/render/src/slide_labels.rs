@@ -184,6 +184,21 @@ pub fn share_on_ground(parts: &[Vec<Coord>], at: Coord, ahead: Coord, along: f64
     leg_there(&ground, at, read.unwrap_or(along), 1.0, || way).map(|on| on.share)
 }
 
+/// How far (in degrees, whole turns) a line (`parts`, in longitude and latitude) that goes past 180 or -180 has
+/// `at`, a place found on it as a view draws it, from where the globe gives it, within ±180. None for any other
+/// line. (No further than a label can be moved to, [`rustgis_map::symbology::is_label_place`].)
+pub fn turn_to_line(parts: &[Vec<Coord>], at: Coord) -> Option<f64> {
+    if !parts.iter().flatten().any(|c| c.x.abs() > 180.0) {
+        return None;
+    }
+    let ground = on_ground(parts);
+    let off = |turn: f64| {
+        let p = lonlat_to_merc_unclamped(Coord::new(at.x + turn, at.y));
+        Some((apart(nearest_on_line(&ground, (p.x, p.y), None, 0.0)?.point, (p.x, p.y)), turn))
+    };
+    [0.0, -360.0, 360.0].into_iter().filter_map(off).min_by(|a, b| a.0.total_cmp(&b.0)).map(|near| near.1)
+}
+
 /// [`share_in_sight`] back again: the share of the whole line (`parts`, `ground` on the web map's plane) nearest
 /// `at` on the segment that is a share `along` what the view shows.
 fn share_from_sight(seen: Seen<'_>, parts: &[Vec<Coord>], ground: &[Vec<(f64, f64)>], at: (f64, f64), along: f64) -> Option<f64> {

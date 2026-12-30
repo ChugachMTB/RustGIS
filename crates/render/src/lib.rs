@@ -59,7 +59,7 @@ mod text;
 mod value_mask;
 pub use label_census::{CensusLeftOut, CensusPlaced, LabelCensus, label_census};
 pub use label_line::CALLOUT_DOT;
-pub use slide_labels::{Seen, SlidLabel, leg_in_sight, share_on_ground, slide_label, way_on_screen};
+pub use slide_labels::{Seen, SlidLabel, leg_in_sight, share_on_ground, slide_label, turn_to_line, way_on_screen};
 pub use text::CALLOUT_WIDTH;
 mod frame_cache;
 mod layer_meshes;
@@ -12479,7 +12479,8 @@ fn label_beside(
         }
         runs.push(run);
     }
-    // (A tilted view's bands are flat, each at its own scale: only the globe shows a line's lengths otherwise.)
+    // (A tilted view's bands are flat, each at its own scale. A projection may show a line's lengths otherwise
+    // too: that isn't counted, here or where the label is picked up.)
     let seen = ctx.globe.as_ref().map(|g| |part: &[Coord]| globe_line_on_screen(g, part));
     let on = slide_labels::leg_in_sight(parts, &runs, at, kept.along, seen.as_ref().map(|s| s as Seen<'_>), way)?;
     slide_labels::beside(&runs, &on, kept.side, name, text, how)

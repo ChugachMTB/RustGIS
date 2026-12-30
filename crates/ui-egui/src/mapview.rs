@@ -3111,8 +3111,13 @@ impl LabelledLine {
     /// of the whole line there.
     fn on_ground(&self, app: &RustGisApp, rect: Rect, point: (f64, f64), way: (f64, f64), along: f64) -> Option<(Coord, f64)> {
         let ground = |x: f64, y: f64| screen_to_lonlat(app, rect, rect.min + vec2(x as f32, y as f32));
-        let at = ground(point.0, point.1)?;
-        let ahead = ground(point.0 + way.0, point.1 + way.1).unwrap_or(at);
+        let mut at = ground(point.0, point.1)?;
+        let mut ahead = ground(point.0 + way.0, point.1 + way.1).unwrap_or(at);
+        // (The globe gives both within ±180, wherever the line has them.)
+        if let Some(turn) = rustgis_engine::render::turn_to_line(&self.parts, at) {
+            at.x += turn;
+            ahead.x += 360.0 * ((at.x - ahead.x) / 360.0).round();
+        }
         let seen: rustgis_engine::render::Seen<'_> = &|part| part_on_screen(app, rect, part);
         let share = rustgis_engine::render::share_on_ground(&self.parts, at, ahead, along, uneven(app).then_some(seen));
         Some((at, share.unwrap_or(along)))
@@ -3124,7 +3129,8 @@ impl LabelledLine {
     }
 }
 
-/// Whether the map shows some of a line's length and not the rest, or some of it longer.
+/// Whether the map, by the way it is viewed, shows some of a line's length and not the rest, or some of it
+/// longer: a globe or a tilted map. (A projection may do so too: that isn't counted, nor as labels are drawn.)
 fn uneven(app: &RustGisApp) -> bool {
     let map = app.session.map();
     map.projection == Projection::Globe || map.camera.pitch > 0.0
@@ -11626,6 +11632,58 @@ mod tests {
         check_a_label_keeps_its_leg_of_two_that_run_one_way(tilted(), res, &legs, [([2.0, 2.0], [2.9, 2.0]); 2]);
         let (laps, moves) = laps_after([[-40.0, -60.0], [-40.0, 60.0]], -2.0);
         check_a_label_keeps_its_leg_of_two_that_run_one_way(tilted(), res, &laps, moves);
+    }
+
+    /// On a line stored over the 180th meridian (past 180 or before -180), a label slid on the globe is kept at
+    /// its place on the line, not a turn away at its nearest end, dropped or moved by an arrow key.
+    #[test]
+    fn a_label_slid_over_the_180th_meridian_on_the_globe_is_kept_on_its_line() {
+        for (from, to) in [(170.0, 190.0), (-190.0, -170.0)] {
+            let middle = f64::midpoint(from, to);
+            for by in [-5.0, 5.0] {
+                let mut h = trail_harness(&[[from, 0.0], [to, 0.0]]);
+                h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+                let center = rustgis_engine::geom::lonlat_to_merc_unclamped(Coord::new(middle, 0.0));
+                h.state_mut().session.map_mut().camera = Camera::new(center, rustgis_engine::geom::MERCATOR_R / 1500.0);
+                h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": 0.5, "side": "left"})).unwrap();
+                ridge(&mut h);
+                let along = selection_screen(&h, [middle + by, 0.0]).x - selection_screen(&h, [middle, 0.0]).x;
+                drag_ridge(&mut h, vec2(along, 0.0), egui::Modifiers::NONE);
+                let is_at = |h: &TestUi<'_>, x: f64, near: f64| {
+                    let m = ridge_moved(h).unwrap();
+                    let share = (x - from) / (to - from);
+                    assert!(
+                        (m.at[0] - x).abs() < near && (m.line.unwrap().along - share).abs() < near / 20.0,
+                        "{from} {by}: {m:?}, not {x}"
+                    );
+                    m.at[0]
+                };
+                let was = is_at(&h, middle + by, 0.05);
+                ridge(&mut h);
+                h.key_press(if by > 0.0 { egui::Key::ArrowRight } else { egui::Key::ArrowLeft });
+                h.step();
+                let now = is_at(&h, middle + by, 0.5);
+                assert!((now - was) * by > 0.0, "{from} {by}: {was} {now}");
+            }
+        }
+    }
+
+    /// So is one on a line there and back over it: just short of the meridian, on the leg it was on.
+    #[test]
+    fn a_label_beside_the_180th_meridian_on_the_globe_keeps_its_leg_there_and_back() {
+        for (along, kept) in [(0.125, 0.24975), (0.875, 0.75025)] {
+            let mut h = trail_harness(&[[170.0, 0.0], [190.0, 0.0], [170.0, 0.0]]);
+            h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+            let center = rustgis_engine::geom::lonlat_to_merc_unclamped(Coord::new(180.0, 0.0));
+            h.state_mut().session.map_mut().camera = Camera::new(center, rustgis_engine::geom::MERCATOR_R / 1500.0);
+            h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
+            ridge(&mut h);
+            // (Less than a point short of it.)
+            let by = selection_screen(&h, [179.99, 0.0]).x - selection_screen(&h, [175.0, 0.0]).x;
+            drag_ridge(&mut h, vec2(by, 0.0), egui::Modifiers::NONE);
+            let m = ridge_moved(&h).unwrap();
+            assert!((m.at[0] - 179.99).abs() < 0.02 && (m.line.unwrap().along - kept).abs() < 0.001, "{along}: {m:?}");
+        }
     }
 
     /// An arrow pressed as soon as the label classes are put in another order still steps by its own label's size.
