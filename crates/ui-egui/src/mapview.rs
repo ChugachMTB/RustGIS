@@ -4881,8 +4881,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 app.map.slid_size = slid.as_ref().map_or(0.0, |s| s.label.size);
                 app.map.slid_shown = slid.as_ref().is_some_and(|s| rect.contains(rect.min + vec2(s.label.x, s.label.y)));
                 let line = slid.map(|s| s.line);
-                let (along, side) = (line.map(|l| l.along), line.map(|l| l.side));
-                let to = json!({"layer": m.layer, "class": m.class, "feature": m.feature, "to": [c.x, c.y], "along": along, "side": side});
+                let mut to = json!({"layer": m.layer, "class": m.class, "feature": m.feature, "to": [c.x, c.y]});
+                if let Some(l) = line {
+                    (to["along"], to["side"]) = (json!(l.along), json!(l.side));
+                }
                 let _ = app.run_said("labels.move", to);
                 let map = app.session.map().instance_id();
                 app.map.slid_label = line.map(|_| ((m.project, map), m.layer, m.feature, m.class));
@@ -12032,6 +12034,23 @@ mod tests {
         h.key_press(egui::Key::ArrowRight);
         h.step();
         assert!(h.state().session.map().camera != was && ridge_moved(&h) == moved);
+    }
+
+    /// A drag that doesn't slide its label is recorded as it was before labels could, for an older reader to run.
+    #[test]
+    fn only_a_drag_along_the_line_is_recorded_with_its_place_there() {
+        let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+        h.state_mut().ws.recording = Some(Vec::new());
+        for (slide, keys) in [(false, egui::Modifiers::NONE), (true, egui::Modifiers::ALT), (true, egui::Modifiers::NONE)] {
+            h.state_mut().run("labels.placement", json!({"layer": "Trails", "slide": slide})).unwrap();
+            drag_ridge(&mut h, vec2(20.0, -20.0), keys);
+            let slid = slide && keys.is_none();
+            assert_eq!(ridge_moved(&h).unwrap().line.is_some(), slid);
+            let step = h.state().ws.recording.as_ref().unwrap().last().unwrap();
+            assert_eq!(step.command, "labels.move");
+            let given = ["along", "side"].map(|k| step.params.get(k).is_some());
+            assert_eq!(given, [slid; 2], "{}", step.params);
+        }
     }
 
     /// An arrow pressed as soon as the label classes are put in another order still steps by its own label's size.
