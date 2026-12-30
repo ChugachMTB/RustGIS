@@ -1,6 +1,6 @@
 # Roadmap
 
-_Last reviewed: 2026-12-27 (v0.13.0). Reviewed at each release; if this date is old, trust the
+_Last reviewed: 2026-12-29 (v0.14.0). Reviewed at each release; if this date is old, trust the
 linked issues over this page._
 
 This page lists the work planned for RustGIS and where help is most useful; details of each item
@@ -73,10 +73,10 @@ A result is right, or RustGIS says what it lost or assumed
   remaining distinct loss families and parser paths (see the finite
   [coverage inventory](crates/engine/testdata/reading-losses/README.md#coverage-boundaries)). It covers GeoJSON, TopoJSON, CSV,
   KML, KMZ, GPX, GML, GeoRSS,
-  DXF, LandXML and MapInfo, with height-loss cases for CityJSON, CityGML, GeoPackage,
+  DXF, LandXML and MapInfo, with retained line-height cases for CityJSON and CityGML and height-loss cases for GeoPackage,
   FlatGeobuf, GeoParquet and FileGDB, Z/M-loss and non-UTF-8 text cases for Shapefile, and
   ring-loss cases for OSM PBF, separate Z- and M-loss cases for feature-service PBF, and WKT
-  height/member losses for XLSX, ODS, XLS and XLSB, and
+  height and collection retention cases for XLSX, ODS, XLS and XLSB, and
   error-cell losses for XLSX and invalid-date losses for standalone DBF; other loss kinds remain.
   XLSM shares the XLSX parser; macros are untested.
   Exports are checked by `never_silent_roundtrip.rs` _(open)_.
@@ -108,11 +108,15 @@ features build on.
 - Recovering a project with an invalid date
   ([#853](https://github.com/opengeos/RustGIS/issues/853) has the plan for dates; the date types,
   files, database providers and a time zone for a field's date-times without one are in).
-- Heights and measures in the formats and tools that still leave them out, and heights converted
-  between vertical systems, the rest of Phase 1 of
+- Heights and measures in the formats and tools that still leave them out, and a way to convert a
+  layer's heights to another vertical system, the rest of Phase 1 of
   [#726](https://github.com/opengeos/RustGIS/issues/726) (projects, GeoPackage, FlatGeobuf,
-  GeoParquet, PostGIS, ArcGIS layers and several tools keep both today, GeoJSON and TopoJSON heights
-  only).
+  GeoParquet, Shapefile, File Geodatabase, PostGIS, SQL Server, ArcGIS layers, CSV and workbook
+  WKT columns, GML, sources read through GDAL or DuckDB and several tools keep both today.
+  GeoJSON, TopoJSON and KML, LandXML, supported DXF entities and city-model lines keep heights.
+  [Data formats](docs/user-guide/data-formats.md) names the exceptions, such as measures in a
+  GeoParquet 1.1 export, multipatch measures and the curves of SQL Server or GDAL. Heights above
+  the ellipsoid are converted when a layer goes to another datum).
 - Persistent attribute joins and virtual fields. _Decide first_ (they change `Feature`; needs an
   issue).
 
@@ -167,8 +171,8 @@ In the order of the work: add data, style it, edit it, analyse it, lay it out an
 ### Add data
 - Georeferencer: a side-by-side window and more output formats
   ([#609](https://github.com/opengeos/RustGIS/issues/609)) (control points picked on the image
-  and the map, a transformation picker, each point's residual, moving the scan into place and
-  control point files are done).
+  and the map, a transformation picker, each point's residual, moving and turning the scan into
+  place, and control point files are done).
 - ArcGIS: browsing a signed-in portal's own content (Hub search, sign-in and adding by address
   work today); Esri JSON for layers that offer neither protocol buffers nor GeoJSON (older
   servers; GeoJSON is asked for whenever `supportedQueryFormats` lacks PBF, in
@@ -233,12 +237,12 @@ Before adding a tool, check whether the GeoLibre suite already has it (`gp.tools
 version must justify itself: no runner download, the selection honoured, geodesic distances and
 attributes kept.
 - Network analysis over a line layer (#2344). Built in today: shortest path, Service Area (lines
-  or polygons, also from a point) and OD Cost Matrix with one-way travel and travel time, streets from an
-  OpenStreetMap extract, walking and transit travel times, and online Directions. Still to come:
-  closest facility, isochrones through the map's right-click menu, barriers and turns; location-allocation and vehicle routing as a guided
-  workflow over the GeoLibre suite's network tools, once their results are checked against known
-  answers. Follow the [ribbon guidelines](docs/contributing.md#ribbon-guidelines) for where it
-  goes.
+  or polygons, also from a point) and OD Cost Matrix with one-way travel and travel time, streets
+  from an OpenStreetMap extract, walking and transit travel times, and online Directions. Still to
+  come: closest facility, isochrones through the map's right-click menu, barriers and turns;
+  location-allocation and vehicle routing as a guided workflow over the GeoLibre suite's network
+  tools, once their results are checked against known answers. Follow the [ribbon
+  guidelines](docs/contributing.md#ribbon-guidelines) for where it goes.
 - Emerging hot spots on the time slider (Hot Spot Analysis with Getis-Ord Gi\* is done).
 - Charts linked to the selection: histogram, scatter, bar and box plots of a layer's fields
   (Infographics draws bar charts by group and scatter plots of two fields, over the whole layer

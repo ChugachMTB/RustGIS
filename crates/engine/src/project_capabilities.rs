@@ -1,7 +1,7 @@
 //! Required capabilities at saved-document boundaries. The derived Project fields stay the
 //! serialization source of truth; the header is computed from the payload, never cached.
 
-use rustgis_map::{Layer, Map, raster::RasterRenderer};
+use rustgis_map::{Layer, Map, effects::Blend, raster::RasterRenderer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::{Borrow, Cow};
@@ -239,6 +239,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (styles.iter().any(|s| s.renderer.any_class_fills(sets_fill_level)), super::FILL_LEVELS),
         // And its classes' arrows: an older reader would apply the style with plain lines.
         (styles.iter().any(|s| s.renderer.any_class_strokes(rustgis_map::symbology::strokes_have_arrows)), super::LINE_ARROWS),
+        // And its classes' gradients: an older reader would apply the style in one colour.
+        (styles.iter().any(|s| s.renderer.any_class_strokes(rustgis_map::symbology::strokes_have_gradients)), super::LINE_GRADIENTS),
         // And its label guide line (#2262): an older reader would apply the style without it.
         (labels().any(|c| c.guide.is_some()), "label-guide"),
         // And its obstacle weight (#3526): an older reader would apply the style without it.
@@ -957,6 +959,8 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-section-line", command_uses_section_line),
     ("layout-profile-fills", command_uses_profile_fills),
     ("layout-section-scale", command_uses_section_scale),
+    ("layout-section-points", command_uses_section_points),
+    ("layout-profile-highlight", command_uses_profile_highlight),
     ("layout-bivariate", command_uses_bivariate),
     ("layout-bivariate-shares", command_uses_bivariate_shares),
     ("layout-text-size", command_uses_text_size),
@@ -972,6 +976,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-patch-size", command_uses_legend_patch_size),
     ("layout-legend-patch-shape", command_uses_legend_patch_shape),
     ("layout-legend-line-patch", command_uses_legend_line_patch),
+    ("layout-legend-scaling", command_uses_legend_scaling),
     ("layout-legend-wrap", command_uses_legend_wrap),
     ("layout-legend-font", command_uses_legend_font),
     ("layout-legend-level-style", command_uses_legend_level_style),
@@ -1021,6 +1026,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layer-shadow", command_casts_shadow),
     (super::FILL_LEVELS, command_sets_fill_levels),
     (super::LINE_ARROWS, command_draws_arrows),
+    (super::LINE_GRADIENTS, command_fades_lines),
     ("layer-glow", command_casts_glow),
     (super::MAP_THEMES, command_uses_themes),
     ("layer-tone", command_sets_tone),
@@ -1028,6 +1034,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("tile-resampling", command_resamples_tiles),
     ("tile-source-style", command_styles_tiles),
     ("pmtiles-flavour", command_chooses_flavour),
+    ("raster-mosaic-operator", command_settles_overlaps),
     ("tile-mask", command_masks_tiles),
     ("earth-engine-source", command_computes_in_earth_engine),
     ("earth-engine-composite", command_composites_in_earth_engine),
@@ -1065,6 +1072,8 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::FRAME_PICTURE_TEXT_SHADOW, command_shadows_frame_picture_text),
     (super::TABLE_DEFINITION_QUERY, command_sets_table_definition_query),
     ("layout-picture-clip", command_clips_picture),
+    (super::BLEND_ADD, command_blends_additively),
+    (super::FEATURE_BLEND, command_blends_features),
 ];
 
 /// A saved `layer.definitionQuery` targeting a standalone table via `"table"` (#4075): an older
@@ -1477,6 +1486,19 @@ fn command_draws_arrows(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A saved `layer.lineStrokes` step giving a stroke a gradient: an older reader would draw the
+/// stroke in one colour.
+fn command_fades_lines(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.lineStrokes" => params
+            .get("strokes")
+            .and_then(Value::as_array)
+            .is_some_and(|l| l.iter().any(|st| st.get("gradient").is_some_and(|v| !v.is_null()))),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_fades_lines)),
+        _ => false,
+    }
+}
+
 /// A saved `layer.shadow` step, whatever it sets (a shadow or none): an older reader has no such
 /// command, so the step would fail where it runs (#3734).
 fn command_casts_shadow(id: &str, params: &Value) -> bool {
@@ -1525,6 +1547,28 @@ fn command_uses_themes(id: &str, params: &Value) -> bool {
     match id {
         "map.theme.add" | "map.theme.apply" | "map.theme.update" | "map.theme.rename" | "map.theme.remove" | "map.themes" => true,
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_themes)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.blend`, `map.addTiles` or `map.setTiles` asking for the additive blend (#2521), read
+/// as the commands read it: an older reader refuses the mode, so the step would fail where it runs.
+fn command_blends_additively(id: &str, params: &Value) -> bool {
+    let adds = |key: &str| crate::cmd::ps(params, key).and_then(Blend::from_code) == Some(Blend::Add);
+    match id {
+        "layer.blend" => adds("mode") || adds("features"),
+        "map.addTiles" | "map.setTiles" => adds("blend"),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_blends_additively)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.blend` that sets how the features blend with each other (#2521): an older reader
+/// ignores the key, or refuses the step for want of a mode.
+fn command_blends_features(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.blend" => params.get("features").is_some_and(|v| !v.is_null()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_blends_features)),
         _ => false,
     }
 }
@@ -1684,6 +1728,16 @@ fn command_chooses_flavour(id: &str, params: &Value) -> bool {
     match id {
         "map.addTiles" => params.get("flavour").is_some_and(|v| !v.is_null()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_chooses_flavour)),
+        _ => false,
+    }
+}
+
+/// A mosaic whose overlaps don't go to the first input (#2595): an older reader warns that it
+/// ignores `operator` and keeps the first one's values.
+fn command_settles_overlaps(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.mosaic" => params.get("operator").is_some_and(|v| !v.is_null() && v != "first"),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_settles_overlaps)),
         _ => false,
     }
 }
@@ -2214,6 +2268,20 @@ fn command_uses_legend_line_patch(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A layout command that sizes a legend's point symbols or spaces its rows (#3736): an older reader
+/// ignores the keys and saves the legend again without them. Their defaults and `null` ask for what
+/// it draws.
+fn command_uses_legend_scaling(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => {
+            crate::cmd::layout::legend_scaling_param(params, Default::default()).is_ok_and(|s| !s.is_usual())
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"scaling\""], legend_scaling_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_scaling)),
+        _ => false,
+    }
+}
+
 /// A layout command that gives a legend a width to break its names and labels at (#3854): an
 /// older reader ignores `wrapWidth` and saves the legend again without it, drawing one line each. 0
 /// and `null` ask for what it draws.
@@ -2239,6 +2307,11 @@ fn legend_patch_shape_features(e: &rustgis_map::layout::Element) -> bool {
 /// Whether a layout element is a legend whose line rows aren't zigzags.
 fn legend_line_patch_features(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_line_patch_features()
+}
+
+/// Whether a layout element is a legend whose point symbols or rows aren't sized and spaced as usual.
+fn legend_scaling_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_scaling_features()
 }
 
 /// Whether a layout element is a legend whose patches aren't at the default size.
@@ -2487,7 +2560,7 @@ fn uses_section_line(e: &rustgis_map::layout::Element) -> bool {
 fn command_uses_section_line(id: &str, params: &Value) -> bool {
     let over_ground = |p: &Value| {
         p.get("direction").and_then(Value::as_str).is_some_and(|d| ["line", "path"].iter().any(|k| d.trim().eq_ignore_ascii_case(k)))
-            || ["from", "to", "where"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+            || ["from", "to", "where", "points"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
     };
     let exaggerated = params.get("exaggeration").is_some_and(|v| !v.is_null());
     match id {
@@ -2532,11 +2605,48 @@ fn command_uses_section_scale(id: &str, params: &Value) -> bool {
     }
 }
 
+/// A profile with a highlighted stretch (#5194).
+fn uses_profile_highlight(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::Profile(p) if p.highlight.is_some())
+}
+
+/// A layout command that gives a profile a `highlight` (#5194), which an older reader ignores.
+fn command_uses_profile_highlight(id: &str, params: &Value) -> bool {
+    let marked = params.get("highlight").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => {
+            marked && params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("profile"))
+        }
+        "layout.update" => marked,
+        // A layout file, read as each of these commands reads its own (`imported_layout_text`).
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"highlight\""], uses_profile_highlight),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_profile_highlight)),
+        _ => false,
+    }
+}
+
+/// A `layout.addElement` of a section line.
+fn adds_section(id: &str, params: &Value) -> bool {
+    id == "layout.addElement" && params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("section"))
+}
+
+/// A layout command that gives a path section its vertices as `points` (#5194), which an older
+/// reader refuses. (The section saved is a path as any other.)
+fn command_uses_section_points(id: &str, params: &Value) -> bool {
+    let given = |p: &Value| p.get("points").is_some_and(|v| !v.is_null());
+    match id {
+        "layout.addElement" => adds_section(id, params) && given(params),
+        "layout.update" => params.get("section").is_some_and(given),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_section_points)),
+        _ => false,
+    }
+}
+
 /// The keys of `layout.update` only a profile reads (#2863 part 2), besides a `section` given as a
 /// name, which a map frame takes as an object. A chart drawn as a range takes `min` too (#5314):
 /// an update doesn't say which it changes, and a reader that knows the range knows the profile.
 const PROFILE_ONLY_KEYS: &[&str] =
-    &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min", "exaggeration", "fills"];
+    &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min", "exaggeration", "fills", "highlight"];
 
 /// A layout command that adds, changes or brings in a profile beside a map frame (#2863 part 2): an
 /// older reader refuses the kind `profile` of `layout.addElement`, the keys of `layout.update` only
@@ -2806,7 +2916,10 @@ fn curves(e: &rustgis_map::layout::Element) -> bool {
 fn command_curves_line(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" | "layout.update" => {
-            params.get("shape").is_none_or(Value::is_null) && params.get("points").and_then(Value::as_array).is_some_and(|p| !p.is_empty())
+            // A section's `points` are its path's vertices, not a curve's (#5194).
+            !adds_section(id, params)
+                && params.get("shape").is_none_or(Value::is_null)
+                && params.get("points").and_then(Value::as_array).is_some_and(|p| !p.is_empty())
         }
         // As in [`command_marks_text`], an element written as a list names none of its fields.
         "layout.import" | "report.existingTemplate" => {
@@ -4629,6 +4742,10 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.tone.is_some(), "layer-tone"),
         // Only inside or outside a polygon layer's shapes: an older reader would tone it whole.
         (layer.tone.as_ref().is_some_and(|t| t.mask.is_some()), "layer-tone-mask"),
+        // Blended additively (#2521): an older reader doesn't know the mode.
+        (layer.blend == Blend::Add || layer.feature_blend == Blend::Add, super::BLEND_ADD),
+        // Its features blended with each other: an older reader would draw and save it without.
+        (layer.feature_blend != Blend::Normal, super::FEATURE_BLEND),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
         // Exclusions from Needs attention: an older reader would drop them on saving.
@@ -4645,6 +4762,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.keeps_fill_levels(), super::FILL_LEVELS),
         // An arrow along a line (#882 piece 9b): an older reader would draw a plain line.
         (layer.draws_arrows(), super::LINE_ARROWS),
+        // A gradient along a line (#2524): an older reader would draw one colour.
+        (layer.has_stroke_gradients(), super::LINE_GRADIENTS),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
         (label_obstacle(layer), "label-obstacles"),
@@ -4709,6 +4828,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut classes_off = false;
     let mut fill_levels = false;
     let mut arrows = false;
+    let mut gradients = false;
     let mut centre_outline = false;
     let (mut shadow, mut glow, mut tone, mut tone_mask) = (false, false, false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
@@ -4734,6 +4854,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
     let mut tile_mask = false;
+    let (mut additive, mut feature_blend) = (false, false);
     let mut earth_engine = false;
     let mut ascii_crs = false;
     let mut tiff_crs = false;
@@ -4791,6 +4912,9 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         crisp |= map.tiles.iter().any(|t| t.resampling != rustgis_map::raster::Resampling::Bilinear);
         // A tile layer masked by a polygon layer (#2530), which an older reader would draw whole.
         tile_mask |= map.tiles.iter().any(|t| t.mask.is_some());
+        let blends = map.layers.iter().flat_map(|l| [l.blend, l.feature_blend]);
+        additive |= blends.chain(map.tiles.iter().map(|t| t.blend)).any(|b| b == Blend::Add);
+        feature_blend |= map.layers.iter().any(|l| !l.feature_blend.is_normal());
         // What an Earth Engine layer shows (#5550), which an older reader would save it without:
         // once its map expired nothing could make it again, nor say where a raster's cells came from.
         earth_engine |= map.tiles.iter().any(|t| t.earth_engine.is_some()) || map.layers.iter().any(earth_engine_source);
@@ -4871,6 +4995,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         classes_off |= map.layers.iter().any(|layer| layer.renderer.has_off());
         fill_levels |= map.layers.iter().any(Layer::keeps_fill_levels);
         arrows |= map.layers.iter().any(Layer::draws_arrows);
+        gradients |= map.layers.iter().any(Layer::has_stroke_gradients);
         shared |= shares_embedded_files(map);
         legends |= map.tiles.iter().any(|tile| {
             tile.legends.iter().any(|legend| rustgis_data::login_address::inner(&legend.url).len() > rustgis_map::tiles::MAX_LEGEND_URL)
@@ -4931,6 +5056,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (classes_off, super::CLASSES_OFF),
         (fill_levels, super::FILL_LEVELS),
         (arrows, super::LINE_ARROWS),
+        (gradients, super::LINE_GRADIENTS),
         (guided, "label-guide"),
         (weighed, "label-weight"),
         (obstructing, "label-obstacles"),
@@ -4947,6 +5073,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (callout_lines, "label-callout-line"),
         (crisp, "tile-resampling"),
         (tile_mask, "tile-mask"),
+        (additive, super::BLEND_ADD),
+        (feature_blend, super::FEATURE_BLEND),
         (earth_engine, "earth-engine-source"),
         (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
@@ -5195,6 +5323,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(uses_section_line), "layout-section-line"),
         (elements().any(uses_profile_fills), "layout-profile-fills"),
         (elements().any(uses_section_scale), "layout-section-scale"),
+        (elements().any(uses_profile_highlight), "layout-profile-highlight"),
         (elements().any(is_bivariate), "layout-bivariate"),
         (elements().any(has_bivariate_shares), "layout-bivariate-shares"),
         (elements().any(|e| e.kind.has_custom_text_size()), "layout-text-size"),
@@ -5213,6 +5342,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_patch_features), "layout-legend-patch-size"),
         (elements().any(legend_patch_shape_features), "layout-legend-patch-shape"),
         (elements().any(legend_line_patch_features), "layout-legend-line-patch"),
+        (elements().any(legend_scaling_features), "layout-legend-scaling"),
         (elements().any(legend_wrap_features), "layout-legend-wrap"),
         (elements().any(legends_with_font), "layout-legend-font"),
         (elements().any(legends_with_styles), "layout-legend-level-style"),
@@ -5922,6 +6052,9 @@ mod tests {
             "layout-legend-line-patch" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "linePatch": "straight"})).unwrap();
             }
+            "layout-legend-scaling" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "legend", "rowGap": 2})).unwrap();
+            }
             "layout-legend-wrap" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "wrapWidth": 30})).unwrap();
             }
@@ -6005,6 +6138,7 @@ mod tests {
             "layout-legend-patch-size",
             "layout-legend-patch-shape",
             "layout-legend-line-patch",
+            "layout-legend-scaling",
             "layout-legend-wrap",
             "layout-legend-font",
             "layout-legend-level-style",
@@ -6480,6 +6614,19 @@ mod tests {
             let step = [ModelStep { tool: "merge".into(), params: json!({"inputs": literal}) }];
             assert_eq!(model_capabilities(&step, None), ["model-layer-lists"], "{literal}");
             assert!(requires("model-layer-lists", "model.new", json!({"steps": step})), "{literal}");
+        }
+    }
+
+    /// A saved mosaic that settles its overlaps otherwise than by the first input (#2595) keeps
+    /// asking for that once read and saved again.
+    #[test]
+    fn a_mosaic_operator_is_required_by_the_task_that_sets_it() {
+        let project = Project::from_json(include_str!("../../../schema/fixtures/raster_mosaic_operator.rgis")).unwrap();
+        assert_eq!(project.tasks[0].steps[0].params["operator"], "mean");
+        assert_eq!(serde_json::to_value(project).unwrap()["requires"], json!(["raster-mosaic-operator"]));
+        for (operator, needed) in [(json!("last"), true), (json!("first"), false), (json!(null), false)] {
+            let script = json!({"script": format!("raster.mosaic {}", json!({"inputs": ["a", "b"], "operator": operator}))});
+            assert_eq!(command_settles_overlaps("script.run", &script), needed, "{script}");
         }
     }
 
@@ -7006,6 +7153,7 @@ mod tests {
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-patch-shape"], "layout.update", json!({"element": 1, "patchShape": "rounded"})),
             (&["layout-legend-line-patch"], "layout.update", json!({"element": 1, "linePatch": "straight"})),
+            (&["layout-legend-scaling"], "layout.update", json!({"element": 1, "pointScale": 2})),
             (&["layout-legend-wrap"], "layout.update", json!({"element": 1, "wrapWidth": 30})),
             (&["layout-legend-font"], "layout.addElement", json!({"kind": "legend", "font": "serif"})),
             (&["layout-legend-level-style"], "layout.update", json!({"element": 1, "labelBold": true})),
@@ -7090,11 +7238,27 @@ mod tests {
             (&[], "labels.placement", json!({"lineStyle": "simple"})),
             (&[], "labels.placement", json!({"lineStyle": null})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
+            // Read in any case, as the commands read it; the modes before it need nothing.
+            (&["blend-add"], "layer.blend", json!({"layer": "Cities", "mode": "Add"})),
+            (&["feature-blend"], "layer.blend", json!({"layer": "Cities", "features": "screen"})),
+            (&["blend-add", "feature-blend"], "layer.blend", json!({"features": "add"})),
+            (&[], "layer.blend", json!({"mode": "screen", "features": null})),
+            (&["blend-add"], "map.addTiles", json!({"blend": "add"})),
+            (&["blend-add"], "map.setTiles", json!({"index": 0, "blend": "add"})),
+            (&[], "layer.blend", json!({"mode": "screen"})),
+            (&[], "layer.blend", json!({"mode": null})),
+            (&[], "layer.blend", json!({"mode": 4})),
+            (&[], "layer.blend", json!({"blend": "add"})),
+            (&[], "map.setTiles", json!({"index": 0, "blend": "multiply"})),
             (&["tile-source-style"], "map.setTiles", json!({"layers": ["roads"]})),
             (&["tile-source-style"], "map.setTiles", json!({"styleLayers": null})),
             (&[], "map.addTiles", json!({"layers": ["roads"]})),
             (&["pmtiles-flavour"], "map.addTiles", json!({"flavour": "light"})),
             (&[], "map.addTiles", json!({"flavour": null})),
+            (&["raster-mosaic-operator"], "raster.mosaic", json!({"inputs": ["a", "b"], "operator": "mean"})),
+            (&[], "raster.mosaic", json!({"inputs": ["a", "b"], "operator": "first"})),
+            (&[], "raster.mosaic", json!({"inputs": ["a", "b"], "operator": null})),
+            (&[], "raster.mosaic", json!({"inputs": ["a", "b"]})),
             (&["tile-mask"], "map.setTiles", json!({"index": 0, "mask": "Countries"})),
             (&["earth-engine-source"], "ee.add", json!({"expression": {"result": "0", "values": {"0": {}}}})),
             (&["earth-engine-source"], "ee.renew", json!({})),
@@ -7283,6 +7447,16 @@ mod tests {
             (&["layout-profile", "layout-section-line"], "layout.addElement", json!({"kind": "profile", "exaggeration": 5})),
             (&["layout-profile", "layout-profile-fills"], "layout.addElement", json!({"kind": "profile", "fills": {"layer": "Geology"}})),
             (&["layout-section-scale"], "layout.update", json!({"element": 2, "scale": "frame"})),
+            (
+                &["layout-profile", "layout-profile-highlight"],
+                "layout.addElement",
+                json!({"kind": "profile", "highlight": {"from": 1, "to": 2}}),
+            ),
+            (
+                &["layout-section", "layout-section-line", "layout-section-points"],
+                "layout.addElement",
+                json!({"kind": "section", "direction": "path", "points": [[0, 0], [1, 1]]}),
+            ),
             (&["layout-grid-labels-outside"], "layout.addElement", json!({"kind": "grid", "labelPosition": "outside"})),
             (&["layout-grid-step-y"], "layout.addElement", json!({"kind": "grid", "step": 10, "stepY": 5})),
             // Classify by bounds typed by hand (#4074): breaks alone mean manual, and manual alone
@@ -7296,6 +7470,9 @@ mod tests {
             // An arrow on a line stroke (#882 piece 9b); a null one draws the line as before.
             (&["line-arrows"], "layer.lineStrokes", json!({"strokes": [{"width": 1, "arrow": {"heads": "both"}}]})),
             (&[], "layer.lineStrokes", json!({"strokes": [{"width": 1, "arrow": null}]})),
+            // A gradient along a line stroke (#2524); a null one draws the line in one colour.
+            (&["line-gradients"], "layer.lineStrokes", json!({"strokes": [{"gradient": {"from": "#FF0000", "to": "#0000FF"}}]})),
+            (&[], "layer.lineStrokes", json!({"strokes": [{"gradient": null}]})),
             // A Z factor adjusted to the scale (#4000): only "adjusted", on a Shaded Relief, in a
             // step or a recorded preset; none, null and another renderer are what an older reader runs.
             (&["shaded-relief-z-scaling"], "raster.symbology", json!({"type": "shadedRelief", "zScaling": "adjusted"})),
@@ -7765,7 +7942,7 @@ mod tests {
         // The fixtures reach each layout capability this RustGIS reads (#3253 follow-up), not
         // a list kept by hand: one added to `CAPABILITIES` with no fixture fails here. A capability
         // only a command asks for, never a saved layout, is named in `ONLY_FOR_COMMANDS`.
-        const ONLY_FOR_COMMANDS: [&str; 7] = [
+        const ONLY_FOR_COMMANDS: [&str; 8] = [
             "layout-legend-class-texts",
             "layout-publication-language",
             "layout-publication-scale",
@@ -7773,6 +7950,8 @@ mod tests {
             "layout-publication-parts",
             "layout-publication-legend",
             "layout-publication-crs",
+            // A path section saved is a path as any other: only a command gives it as `points`.
+            "layout-section-points",
         ];
         for name in ONLY_FOR_COMMANDS {
             assert!(crate::project::CAPABILITIES.contains(&name), "{name} is exempt but is not a capability");

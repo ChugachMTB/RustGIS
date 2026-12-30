@@ -10,6 +10,9 @@ pub enum Blend {
     Normal,
     Multiply,
     Screen,
+    /// The two colours summed, up to white (QGIS's Addition; Plus or Linear Dodge elsewhere). A
+    /// document saving it requires `blend-add`.
+    Add,
     Overlay,
     Darken,
     Lighten,
@@ -17,13 +20,19 @@ pub enum Blend {
 }
 
 impl Blend {
-    pub const ALL: [Blend; 7] =
-        [Blend::Normal, Blend::Multiply, Blend::Screen, Blend::Overlay, Blend::Darken, Blend::Lighten, Blend::Difference];
+    /// Whether it is Normal, which a saved layer leaves out ([`crate::Layer::feature_blend`]).
+    pub fn is_normal(&self) -> bool {
+        *self == Blend::Normal
+    }
+
+    pub const ALL: [Blend; 8] =
+        [Blend::Normal, Blend::Multiply, Blend::Screen, Blend::Add, Blend::Overlay, Blend::Darken, Blend::Lighten, Blend::Difference];
     pub fn code(self) -> &'static str {
         match self {
             Blend::Normal => "normal",
             Blend::Multiply => "multiply",
             Blend::Screen => "screen",
+            Blend::Add => "add",
             Blend::Overlay => "overlay",
             Blend::Darken => "darken",
             Blend::Lighten => "lighten",
@@ -35,6 +44,8 @@ impl Blend {
             Blend::Normal => "Normal",
             Blend::Multiply => "Multiply",
             Blend::Screen => "Screen",
+            // Not "Add", which the interface's buttons say of adding something.
+            Blend::Add => "Additive",
             Blend::Overlay => "Overlay",
             Blend::Darken => "Darken",
             Blend::Lighten => "Lighten",

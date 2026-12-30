@@ -1618,6 +1618,9 @@ fn unservable(src: &dyn FeatureSource) -> Option<&'static str> {
             "the file is a local engineering drawing, with no place on the globe, which is read whole, not in place: add it again with Add Data",
         );
     }
+    if src.info().format == rustgis_data::source::GPKG_TABLE_FORMAT {
+        return Some("the table has no geometry column, so it is a standalone table: add it again with Add Data");
+    }
     (src.info().format == rustgis_data::source::parquet::TABLE_FORMAT)
         .then_some("the file has no geometry column any more, so it is a table: add it again with Add Data")
 }
@@ -2133,8 +2136,9 @@ impl SourceLayer {
             ..Default::default()
         };
         let mut conversion_notes = rustgis_data::loss::Notes::new();
+        #[cfg_attr(target_arch = "wasm32", expect(unused_mut, reason = "only the desktop converts files"))]
+        let mut conversion_zm_dropped = false;
         let declared_empty;
-        let conversion_zm_dropped;
         if let Some(g) = &self.gdal {
             #[cfg(target_arch = "wasm32")]
             {
@@ -2146,9 +2150,9 @@ impl SourceLayer {
                 let layer = table.unwrap_or(&g.layer);
                 let fresh = rustgis_data::source::gdal::convert_one_fresh(std::path::Path::new(path), layer, g.family, g.crs.as_deref())
                     .map_err(|e| format!("{path}: {e}"))?;
+                conversion_zm_dropped = fresh.notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedZm));
                 conversion_notes = fresh.notes;
                 declared_empty = fresh.empty;
-                conversion_zm_dropped = fresh.zm_dropped;
                 new.path = Some(fresh.path.display().to_string());
                 let handle = rustgis_data::source::fgb::FgbSource::open_converted_path(
                     &fresh.path,
@@ -2189,12 +2193,6 @@ impl SourceLayer {
                         .push(Note::tallied(None, Tally::new(Finder::Duckdb, Counted::OtherGeometryType, Some(out.other_family))));
                 }
                 let part = out.parts.first().ok_or_else(|| format!("{path}: the table returns no {}", d.family.label()))?;
-                if part.zm_dropped > 0 {
-                    conversion_notes.push(
-                        Note::loss(rustgis_data::loss::LossCode::DroppedZm, rustgis_data::zm_note(Some(part.zm_dropped)))
-                            .with_tally(Tally::new(Finder::Duckdb, Counted::ZmDropped, Some(part.zm_dropped))),
-                    );
-                }
                 declared_empty = part.count == 0;
                 new.path = Some(part.path.display().to_string());
                 let handle = rustgis_data::source::parquet::ParquetSource::open_converted_path(
@@ -2205,12 +2203,10 @@ impl SourceLayer {
                 )
                 .map_err(|e| format!("{path}: {e}"))?;
                 new.handle = Some(Arc::new(handle));
-                conversion_zm_dropped = part.zm_dropped > 0;
                 new.duckdb = Some(d);
             }
         } else {
             declared_empty = false;
-            conversion_zm_dropped = false;
             new.path = Some(path.into());
             new.table = table.map(String::from).or_else(|| self.table.clone());
             let lower = path.to_ascii_lowercase();
@@ -3995,6 +3991,13 @@ impl SourceLayer {
             return renumbered;
         }
         false
+    }
+
+    /// True when the opened source has no stable key ([`FeatureSource::numbers_rows`]) or a
+    /// renumber is pending, so view feature ids (numbered after spatial or query filtering) do not
+    /// match an unnarrowed whole-source traversal.
+    pub(crate) fn has_unstable_row_ids(&self) -> bool {
+        self.renumber_pending || self.handle.as_ref().is_some_and(|h| h.numbers_rows())
     }
 
     /// Drops disposable view rows while retaining decisions about the unchanged full source.

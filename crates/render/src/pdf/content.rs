@@ -483,14 +483,14 @@ impl Writer<'_, '_> {
     }
 
     /// Writes a group inside its clip, moved by its transform: as a transparency group when it has
-    /// an opacity or a blend mode, else straight into the content. A layer's items are marked as
+    /// an opacity or a blend mode, or its items blend with each other, else straight into the content. A layer's items are marked as
     /// its optional content group's (#1815). The layers inside a group that only clips and moves
     /// (a map frame's map layers and labels) are marked outside its clip, each run of its items
     /// clipped and moved on its own, which draws the same: a vector editor can't put a layer
     /// inside a clipping group, so it would flatten them.
     fn group(&mut self, out: &mut Vec<u8>, st: &mut State, g: &Group) {
         let outer = self.open_layer(out, g);
-        let composite = g.opacity < 0.999 || g.blend != Blend::Normal;
+        let composite = g.opacity < 0.999 || g.blend != Blend::Normal || g.isolated;
         let is_layer = |i: &Item| matches!(i, Item::Group(c) if c.layer.is_some());
         if self.layers.on && !composite && g.items.iter().any(is_layer) {
             for run in g.items.chunk_by(|a, b| !is_layer(a) && !is_layer(b)) {
@@ -545,10 +545,13 @@ impl Writer<'_, '_> {
         let form = self.doc.reserve();
         let mut inner = Vec::new();
         self.items(&mut inner, &mut State::default(), &g.items);
-        // Room for anything the group's items can draw, in their own space: the page seen
-        // through every transform above the group is not known here.
+        // As far as the group's items reach, in their own space (a reader may keep a picture that
+        // large for each of many thousands of features), else room for anything they can draw: the
+        // page seen through every transform above the group is not known here.
+        let bbox = crate::vector::reach(&g.items, Transform::identity())
+            .map_or("-1000000 -1000000 1000000 1000000".to_string(), |r| [r.left(), r.top(), r.right(), r.bottom()].map(fnum).join(" "));
         let dict = format!(
-            "/Type /XObject /Subtype /Form /BBox [-1000000 -1000000 1000000 1000000] /Group << /S /Transparency /CS /DeviceRGB /I true >> /Resources {} 0 R",
+            "/Type /XObject /Subtype /Form /BBox [{bbox}] /Group << /S /Transparency /CS /DeviceRGB /I true >> /Resources {} 0 R",
             self.resources
         );
         self.doc.stream(form, &dict, &inner, false);
@@ -800,12 +803,13 @@ fn function(stops: &[(f32, Color)], alpha: bool) -> String {
     format!("<< /FunctionType 3 /Domain [0 1] /Functions [{}] /Bounds [{}] /Encode [{encode}] >>", pieces.join(" "), bounds.join(" "))
 }
 
-/// The PDF name of a blend mode.
+/// The PDF name of a blend mode. PDF has none that sums colours: Screen is the nearest, and
+/// can be darker ([`super::say_additive`] says so).
 fn blend_name(b: Blend) -> &'static str {
     match b {
         Blend::Normal => "Normal",
         Blend::Multiply => "Multiply",
-        Blend::Screen => "Screen",
+        Blend::Screen | Blend::Add => "Screen",
         Blend::Overlay => "Overlay",
         Blend::Darken => "Darken",
         Blend::Lighten => "Lighten",

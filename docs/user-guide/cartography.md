@@ -585,6 +585,23 @@ into range with a `changed.repaired` loss notice. Reading a project, map, layer/
 also reports excess strokes under `dropped.over-limit`; each stack keeps its first 16.
 Finite marker angles wrap to the equivalent turn without a loss notice.
 
+A stroke can change colour along the line, to show the direction of a flow, a route or a river:
+by command, `"gradient"` on a stroke gives its colour at the line's first vertex and at its last.
+The colour follows the distance along the line, not its vertices, and stays where it is as the map
+zooms and pans. A line of several parts fades once, through its parts in turn; lines merged
+with **Merge features** each fade on their own, and so does each piece of one that the edge of a
+world map cuts. In a PDF or an SVG
+such a stroke is a picture, not a vector, and a notice says so. A shared web style, web layer, web
+map or web scene leaves out every stacked stroke, this one too, which a notice also says. Markers and arrows don't take a gradient, which the
+command says:
+
+```text
+layer.lineStrokes={"layer":"Rivers","strokes":[{"width":3,"gradient":{"from":"#B3E5FC","to":"#01579B"}}]}
+```
+
+A project with a gradient requires the `line-gradients` capability: an older RustGIS refuses to
+open it rather than draw one colour and save it without the gradient.
+
 A stroke can also draw an arrow along the line, as flows, routes and annotations are drawn, as
 QGIS's arrow line draws it: **Draw** › **Arrow**. Its body runs from a **Start width** at its tail
 to an **End width** where it meets the head (with heads at both ends, its end width throughout).
@@ -1452,7 +1469,7 @@ ribbon and the layer's right-click menu. A tab per topic shows one part at a tim
   empty, the layer shows none, and **Use the File's Credit** goes back to the file's
   (`layer.credit`).
 - **Display**: the visibility range (**Out Beyond**, **In Beyond**, **Clear Limits**),
-  **Transparency**, **Masking**, a raster's **Layer Blend** and **Tone** or a feature layer's
+  **Transparency**, **Layer Blend**, **Masking**, a raster's **Tone** or a feature layer's
   **Reference scale**, and the **Depth priority** that View › Scene › Raise and Lower Priority change (a
   higher one draws on top, whatever the layer order). A polygon layer also has its
   **Extrusion**, as Style › Extrusion, Faces and Light and Shadow set it: the **Type** (None,
@@ -1471,7 +1488,9 @@ ribbon and the layer's right-click menu. A tab per topic shows one part at a tim
   by (the list shows the fields whose values read as dates, with the share that does). Only the
   features whose date falls in the slider's window draw; the slider's span, step and playback are
   on [View › Time](workspace.md). For each date-time field, its [time zone](analysis.md#time-zones)
-  is set here too. Each change undoes on its own.
+  is set here too. Each change undoes on its own. A layer
+  [read in place](workspace.md) shows only the fields and dates of the features read for the view,
+  and a slider turned on by it spans those alone: **Load All Features** first for the whole layer.
 
 Open it with Layers › right-click › **Properties…** or **View › Windows › Layer Properties**;
 **Data › Definition Query** opens it on the Query tab, and **View › Windows › Details** (for a
@@ -1666,9 +1685,36 @@ for the same. A layer that isn't polygons, a field that one of them lacks, or (f
 that isn't extruded yet refuses the whole list and changes none; the message names those layers
 (a list whose first layer isn't polygons is refused as that one layer would be).
 
-For a raster layer, the **Style** tab also has **Layer Blend** (multiply, screen, overlay,
-darken, lighten, difference), **Swipe** (the layer shows only left of a divider you slide, to
-compare it with what's beneath), **Masking**, **Rotation** and **Tone**.
+**Layer Blend** sets how a raster or feature layer's colours combine with what is beneath it:
+**Normal**, **Multiply**, **Screen**, **Additive**, **Overlay**, **Darken**, **Lighten** or
+**Difference**. For a raster it is in **Style › Raster Effects**, for a feature layer in **Style ›
+Drawing Effects**, and for both on the Layer Properties pane's Display tab (`layer.blend`, with
+`"mode": "add"` for Additive). It is the whole layer that blends, as one picture: how its own
+features combine with each other is its **Feature Blend**.
+
+**Additive** sums the layer's colours and those beneath, up to white, so bright points or lines light
+up a dark basemap, and light it more where another additive layer crosses them. Other programs call
+it Addition (QGIS, whose layers are read and written so), Plus or Linear Dodge. Over white or a
+light basemap it shows little or nothing: use Multiply there. A PDF has no such mode, so it uses
+Screen, which can be darker, and the export says so
+([`approximated.pdf-blend`](loss-codes.md#approximated.pdf-blend)). An SVG has it as
+`plus-lighter`, which current web browsers draw; a program that doesn't know that mode may draw
+Screen or no blend.
+
+**Feature Blend** sets how a feature layer's features combine with each other where they overlap, in
+the same modes: at the end of the **Layer Blend** menu and on the Display tab (`layer.blend` with
+`"features": "add"`; QGIS's feature blending mode, read and written). With **Additive**, faint points
+or lines light up where many gather, and with **Multiply** they darken. Each feature is one picture,
+its outline over its fill as ever, drawn on the layer's own: features don't blend with the map
+beneath, which **Layer Blend** is for, so set both to Additive for lights that add to each other and
+to a dark basemap. In symbol levels, each feature's part at each level blends on its own. Labels,
+charts, the selection's highlight (but a displaced point's, drawn with its symbol), heat maps, bins
+and clusters aren't blended, nor are extruded polygons, which the drawing says
+([`dropped.effect`](loss-codes.md#dropped.effect)). Overlapping features take longer to draw so, and
+make a larger PDF or SVG, where each is a group of its own.
+
+For a raster layer, the **Style** tab also has **Swipe** (the layer shows only left of a divider you
+slide, to compare it with what's beneath), **Masking**, **Rotation** and **Tone**.
 
 **Tone** changes the colours of one raster or tile layer and of nothing above or below it:
 **Saturation** (-100 is grey), **Brightness** (-100 is black, 100 white) and **Contrast**, each 0 as

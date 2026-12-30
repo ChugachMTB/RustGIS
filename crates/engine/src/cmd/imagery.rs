@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustgis_analysis::georef::{self, Gcp, Kind};
-use rustgis_analysis::rasterops::{self, NODATA};
+use rustgis_analysis::rasterops::{self, NODATA, Overlap};
 use rustgis_analysis::warp;
 use rustgis_data::loss::LossCode;
 use rustgis_data::raster::{self, ColorHint, Crs, GeoTransform, Raster};
@@ -122,7 +122,7 @@ pub fn commands() -> Vec<C> {
         C::new("raster.mosaic", "Mosaic Rasters", "Analyze › Raster", raster_mosaic).inputs(mosaic_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).stays_in_project(mosaic_stays_in_project)
             .raster("Mosaic Rasters", mosaic_rasters_work)
             .params(
-            r#"{"inputs": [raster layer or file path, …] (two or more, in one coordinate system and cell size; where they overlap the first wins), "name"?: output, "path"?: GeoTIFF to write the mosaic to, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"inputs": [raster layer or file path, …] (two or more, in one coordinate system and cell size), "operator"?: "first"|"last"|"mean"|"min"|"max" (where they overlap, what a cell takes of the inputs with data there, band by band: the first input's value, the default, the last one's, or their mean (refused for a colour table or class names), least or greatest; with alpha, a see-through cell counts as data only with first; an operator but first takes inputs of one pixel type, and rounds to whole numbers in an integer one, saying how many), "name"?: output, "path"?: GeoTIFF to write the mosaic to, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         C::new("raster.editPixels", "Pixel Editor", "Imagery › Imagery Tools", edit_pixels).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"layer": raster name|id, "polygon": [[lon, lat], …], "value"?: number (no-data when omitted), "band"?: 1-based (all when omitted)}"#),
@@ -261,22 +261,26 @@ fn replace(s: &mut Session, layer: &str, r: Raster) -> CmdResult {
     replace_layer(s, layer, layer_of(r)?)
 }
 
-/// [`replace`], with the new pixels already in a layer (kept in a file, say, not embedded).
-fn replace_layer(s: &mut Session, layer: &str, mut new: rustgis_map::RasterLayer) -> CmdResult {
-    let id = s.map().layer_by_name(layer).map(|l| l.id).ok_or_else(|| format!("no raster layer '{layer}'"))?;
-    // A local engineering drawing's map and a raster with a place on the globe never go together,
-    // nor the other way round (#1971): a scan placed by longitude/latitude on a drawing's map, say.
-    // Refused, the map left as it is, rather than turned to the raster's kind.
+/// A replacement stays on its map: a local engineering drawing and a raster with a place on
+/// the globe never go together, nor the other way round (#1971).
+fn check_replacement_system(s: &Session, layer: &str, system: Crs) -> Result<(), String> {
     let engineering = s.map().projection == rustgis_map::Projection::Engineering;
-    if let Some(system) = super::navigate::raster_system(&new)
-        && (system == Crs::Engineering) != engineering
-    {
+    if (system == Crs::Engineering) != engineering {
         let why = if engineering {
             "a local engineering drawing's map, with no place on the globe, can't show it placed by longitude/latitude or another georeferenced system: add it to a map of its own"
         } else {
             "a local engineering drawing has no place on the globe, and this map shows layers with one: place it in the map's system, or add it to a map of its own"
         };
         return Err(format!("{layer}: {why}"));
+    }
+    Ok(())
+}
+
+/// [`replace`], with the new pixels already in a layer (kept in a file, say, not embedded).
+fn replace_layer(s: &mut Session, layer: &str, mut new: rustgis_map::RasterLayer) -> CmdResult {
+    let id = s.map().layer_by_name(layer).map(|l| l.id).ok_or_else(|| format!("no raster layer '{layer}'"))?;
+    if let Some(system) = super::navigate::raster_system(&new) {
+        check_replacement_system(s, layer, system)?;
     }
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     if let Some(old) = &l.raster {
@@ -959,7 +963,7 @@ impl WarpPlan {
             info["sourceFileSize"] = json!([file_width, file_height]);
         }
         if self.keep || self.from_file.is_some() {
-            // The fit's misses, as Check Fit gives them for these points, for the pane to show after Apply.
+            // The fit's misses, as the pane's own fit gives them for these points, for the pane to show after Apply.
             let per_point = georef::residuals(&fit, &self.points);
             info["rmse"] = pair(georef::rmse_of(&self.points, &per_point));
             info["residuals"] = per_point
@@ -1166,9 +1170,13 @@ fn warp_plan(
     super::exports::no_layer_file(s, p)?;
     keep_source_check(s, p)?;
     let (mut plan, path, new_layer, notes) = warp_plan_of(p, r)?;
+    let layer = raster_name(s.map(), p)?;
+    // Refuse before a warp writes or commits its file. A named result can get a map of its own (#6201).
+    if new_layer.is_none() {
+        check_replacement_system(s, layer, plan.options.crs)?;
+    }
     if p.get("keepSource") == Some(&Value::Bool(true)) {
         // Never the layer's own warped pixels: a missing layer is an error, not a second warp over the first.
-        let layer = raster_name(s.map(), p)?;
         let raster = s.map().layer_by_name(layer).and_then(|l| l.raster.clone()).ok_or("keepSource: no such raster layer")?;
         plan.keep = true;
         // A first fit warps the layer's own pixels (the file's, as it was read); a later one, or one of a turned scan (#5932),
@@ -1176,15 +1184,14 @@ fn warp_plan(
         if raster.georef.is_some() || raster.turn.is_some() {
             plan.from_file = Some(Box::new(raster));
         }
-    } else if let Some(raster) = raster_name(s.map(), p).ok().and_then(|n| s.map().layer_by_name(n)).and_then(|l| l.raster.clone()) {
+    } else if let Some(raster) = s.map().layer_by_name(layer).and_then(|l| l.raster.clone()) {
         // A fit with no keepSource of a fitted or turned scan (a new layer, or the layer's own raster replaced) is made from its
         // file, not from the pixels of its fit or turn.
         // A turn is only stored for a scan read from a file here or held in the project: one in a hand-edited project that isn't
         // is not read, as a keepSource's file isn't.
         if raster.turn.is_some() && !raster.is_keepable_scan() {
             return Err(format!(
-                "{}: it is turned but is not a scan read from a file on this computer or held in the project: it is not fitted from its file",
-                raster_name(s.map(), p)?
+                "{layer}: it is turned but is not a scan read from a file on this computer or held in the project: it is not fitted from its file"
             ));
         }
         if raster.georef.is_some() || raster.turn.is_some() {
@@ -2572,8 +2579,8 @@ fn gcp_write(s: &mut Session, p: &Value) -> CmdResult {
     let default = if pts.iter().filter(|g| g.on).count() < 3 { Kind::Similarity } else { Kind::Affine };
     let kind = if shift { None } else { Some(named.unwrap_or(default)) };
     // The residuals are the fit's, where one can be made: a file without them says 0, as QGIS does with no fit.
-    // A spline's fit is cubic in the points it uses (Check Fit makes it on a thread of its own). This is one fit, on the
-    // window's thread: past the size Check Fit bounds its spline work at, the file says 0 and the answer says so, rather
+    // A spline's fit is cubic in the points it uses (the pane's fit makes it on a thread of its own). This is one fit, on the
+    // window's thread: past the size the pane's fit bounds its spline work at, the file says 0 and the answer says so, rather
     // than hold the window on one solve of that size.
     const MAX_SPLINE_RESIDUALS: usize = georef::MAX_SPLINE_LEAVE_ONE_OUT;
     let too_big = kind == Some(Kind::Spline) && pts.iter().filter(|g| g.on).count() > MAX_SPLINE_RESIDUALS;
@@ -4142,8 +4149,25 @@ pub(crate) fn mosaic_stays_in_project(s: &Session, p: &Value) -> bool {
     inputs && !super::items::names_place(p, super::plugins::PLACE_KEYS, 0)
 }
 
+/// Which value `raster.mosaic` gives a cell where its inputs overlap: none is the first input's
+/// with data, as when no `operator` is given.
+fn mosaic_operator(p: &Value) -> Result<Option<Overlap>, String> {
+    match p.get("operator") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_str() {
+            Some("first") => Ok(None),
+            Some("last") => Ok(Some(Overlap::Last)),
+            Some("mean") => Ok(Some(Overlap::Mean)),
+            Some("min") => Ok(Some(Overlap::Min)),
+            Some("max") => Ok(Some(Overlap::Max)),
+            _ => Err(format!("operator is first, last, mean, min or max, not {v}")),
+        },
+    }
+}
+
 /// Merges rasters on one grid (tiles of an elevation model, say) into one, keeping their
-/// coordinate system and cell size; where they overlap, the first input with data wins.
+/// coordinate system and cell size; where they overlap, the first input with data wins, or
+/// another `operator` settles it ([`mosaic_operator`]).
 ///
 /// Made on another thread from the app, with progress and Cancel
 /// ([`mosaic_rasters_work`]).
@@ -4170,6 +4194,7 @@ impl MosaicInput {
 struct Tiles {
     /// The most values the mosaic may hold.
     max: i64,
+    overlap: Option<Overlap>,
     rs: Vec<Arc<Raster>>,
     /// Each input's place on the first one's grid, and the bounds of them all so far.
     places: Vec<(i64, i64)>,
@@ -4192,6 +4217,21 @@ impl Tiles {
             return Err(other_way_round((first, 1), (&r, self.rs.len() + 1)));
         }
         mosaic_matches(first, &r)?;
+        // Decimals, a value out of the first type's range or alpha on another scale have no place
+        // in it.
+        let whole = |r: &Raster| raster::whole_number_type(&r.data_type);
+        if self.overlap.is_some() && r.data_type != first.data_type && (whole(&r) || whole(first)) {
+            return Err(format!(
+                "{} is {}, {} {}: an operator other than first takes inputs of one pixel type, so make them Float32 with \
+                 Band Math first (the expression b1 keeps a band's values)",
+                r.name, r.data_type, first.name, first.data_type
+            ));
+        }
+        if self.overlap == Some(Overlap::Mean)
+            && (matches!(r.color, ColorHint::Palette(_)) || r.bands.iter().any(|b| !b.classes.is_empty()))
+        {
+            return Err(format!("{}'s values are classes, which have no mean: use the operator first, last, min or max", r.name));
+        }
         // Snapped to whole cells only when it is already within a hundredth of one.
         let (c, rr) = first.transform.to_pixel(r.transform.to_world(0.0, 0.0));
         let limit = f64::from(u32::MAX);
@@ -4227,9 +4267,10 @@ impl Tiles {
 
     /// The mosaic, named `given` or after its first input; what it has to say goes to `notes`. Its
     /// inputs' rows are counted, each band's, and Cancel is looked at about every [`MOSAIC_PIECE`]
-    /// cells copied; measuring the result ([`Raster::new`]'s statistics) doesn't look.
+    /// cells copied (with an operator, the mosaic's pieces are, as [`rasterops::mosaic_aligned`] makes
+    /// them); measuring the result ([`Raster::new`]'s statistics) doesn't look.
     fn join(self, given: String, notes: &mut Notes, losses: &mut Vec<rustgis_data::loss::Note>) -> Result<(Raster, usize), String> {
-        let Tiles { rs, places, from: (c0, r0), to: (c1, r1), .. } = self;
+        let Tiles { rs, places, from: (c0, r0), to: (c1, r1), overlap, .. } = self;
         let first = rs.first().ok_or("a mosaic needs two or more rasters")?;
         let (w, h) = (c1 - c0, r1 - r0);
         if w <= 0 || h <= 0 {
@@ -4238,52 +4279,32 @@ impl Tiles {
         let (w, h) = (w as u32, h as u32);
         let nodata = first.nodata.or(Some(NODATA as f64));
         let fill = nodata.map(|v| v as f32).unwrap_or(NODATA);
-        let mut bands = (0..first.band_count())
-            .map(|_| raster::filled(w as usize, h as usize, fill))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        let rows = rs.iter().map(|r| (r.height as usize).saturating_mul(r.band_count())).fold(0, usize::saturating_add);
-        rustgis_data::progress::begin(rows);
-        for (r, (pc, pr)) in rs.iter().zip(&places) {
-            let (dc, dr) = ((pc - c0) as usize, (pr - r0) as usize);
-            let (rows, width) = (r.height as usize, r.width as usize);
-            let piece = (MOSAIC_PIECE / width.max(1)).max(1);
-            for (out, b) in bands.iter_mut().zip(&r.bands) {
-                for start in (0..rows).step_by(piece) {
-                    let end = (start + piece).min(rows);
-                    for row in start..end {
-                        let (Some(src), Some(dst)) = (
-                            b.data.get(row * width..(row + 1) * width),
-                            out.get_mut((dr + row) * w as usize + dc..(dr + row) * w as usize + dc + width),
-                        ) else {
-                            continue;
-                        };
-                        for (d, v) in dst.iter_mut().zip(src) {
-                            // Earlier inputs keep their cells; later ones only fill the gaps.
-                            if (*d == fill || d.is_nan()) && r.is_valid(*v) {
-                                *d = *v;
-                            }
-                        }
-                    }
-                    rustgis_data::progress::step(end - start).map_err(|e| e.to_string())?;
+        let name = if given.is_empty() { format!("{}_mosaic", first.name) } else { given };
+        let at: Vec<(usize, usize)> = places.iter().map(|(pc, pr)| ((pc - c0) as usize, (pr - r0) as usize)).collect();
+        let size = (w as usize, h as usize);
+        let bands = match overlap {
+            None => first_wins(&rs, &at, size, fill)?,
+            Some(overlap) => {
+                let placed: Vec<(&Raster, (usize, usize))> = rs.iter().map(|r| &**r).zip(at).collect();
+                let rasterops::Aligned { bands, rounded, lost } =
+                    rasterops::mosaic_aligned(&placed, size, first.band_count(), overlap, fill)?;
+                if rounded > 0 {
+                    let text = format!("{name}: {rounded} value(s) rounded to whole numbers, which is what {} holds", first.data_type);
+                    losses.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::ChangedRounded, text));
                 }
+                if lost > 0 {
+                    let text =
+                        format!("{name}: {lost} value(s) equal {fill}, the mosaic's no-data value ({}'s), and read as no-data", first.name);
+                    losses.push(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedValue, text));
+                }
+                bands
             }
-        }
+        };
         let o = first.transform.to_world(c0 as f64, r0 as f64);
         let gt = GeoTransform { origin_x: o.x, origin_y: o.y, ..first.transform };
-        let mut out = Raster::new(
-            if given.is_empty() { format!("{}_mosaic", first.name) } else { given },
-            w,
-            h,
-            bands,
-            gt,
-            first.crs,
-            nodata,
-            first.color.clone(),
-            first.data_type.clone(),
-        )
-        .map_err(|e| e.to_string())?;
-        // Band metadata is the first input's, as its cells are where they overlap.
+        let mut out = Raster::new(name, w, h, bands, gt, first.crs, nodata, first.color.clone(), first.data_type.clone())
+            .map_err(|e| e.to_string())?;
+        // Band metadata is the first input's, whichever operator settles the overlaps.
         // A later input's differing metadata is reported below.
         out.bands.iter_mut().zip(&first.bands).for_each(|(o, i)| {
             o.copy_identity_from(i);
@@ -4334,6 +4355,41 @@ impl Tiles {
     }
 }
 
+/// `rs`, each `places` cells from the corner of a grid of `w` × `h`: a cell takes the first one's
+/// value with data there, or `fill`. Counts the inputs' rows, as [`Tiles::join`] says.
+fn first_wins(rs: &[Arc<Raster>], places: &[(usize, usize)], (w, h): (usize, usize), fill: f32) -> Result<Vec<Vec<f32>>, String> {
+    let mut bands = (0..rs.first().map_or(0, |r| r.band_count()))
+        .map(|_| raster::filled(w, h, fill))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let rows = rs.iter().map(|r| (r.height as usize).saturating_mul(r.band_count())).fold(0, usize::saturating_add);
+    rustgis_data::progress::begin(rows);
+    for (r, (dc, dr)) in rs.iter().zip(places) {
+        let (rows, width) = (r.height as usize, r.width as usize);
+        let piece = (MOSAIC_PIECE / width.max(1)).max(1);
+        for (out, b) in bands.iter_mut().zip(&r.bands) {
+            for start in (0..rows).step_by(piece) {
+                let end = (start + piece).min(rows);
+                for row in start..end {
+                    let (Some(src), Some(dst)) =
+                        (b.data.get(row * width..(row + 1) * width), out.get_mut((dr + row) * w + dc..(dr + row) * w + dc + width))
+                    else {
+                        continue;
+                    };
+                    for (d, v) in dst.iter_mut().zip(src) {
+                        // Earlier inputs keep their cells; later ones only fill the gaps.
+                        if (*d == fill || d.is_nan()) && r.is_valid(*v) {
+                            *d = *v;
+                        }
+                    }
+                }
+                rustgis_data::progress::step(end - start).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(bands)
+}
+
 /// About how many cells a mosaic copies between two looks at Cancel: whole rows, one at least.
 const MOSAIC_PIECE: usize = 1 << 20;
 
@@ -4360,7 +4416,8 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
     let given = name(p, String::new())?;
     let path = ps(p, "path").map(str::trim).filter(|p| !p.is_empty()).map(str::to_string);
     super::exports::not_own_source(s, path.as_deref())?;
-    let mut tiles = Tiles { max: raster::max_samples() as i64, rs: Vec::new(), places: Vec::new(), from: (0, 0), to: (0, 0) };
+    let overlap = mosaic_operator(p)?;
+    let mut tiles = Tiles { max: raster::max_samples() as i64, overlap, rs: Vec::new(), places: Vec::new(), from: (0, 0), to: (0, 0) };
     // What the work takes, from the first file on, up to an input that is neither a file nor a
     // layer: its error comes when the work gets there, as the inputs before it may have their own.
     let mut rest: Vec<Result<MosaicInput, String>> = Vec::new();
@@ -5817,7 +5874,7 @@ fn mosaic_sample_budget_is_coded_and_accepts_its_boundary() {
         .unwrap(),
     );
     for limit in [1, 2] {
-        let mut tiles = Tiles { max: limit, rs: Vec::new(), places: Vec::new(), from: (0, 0), to: (0, 0) };
+        let mut tiles = Tiles { max: limit, overlap: None, rs: Vec::new(), places: Vec::new(), from: (0, 0), to: (0, 0) };
         let result = tiles.take(image.clone());
         if limit == 1 {
             assert_eq!(ErrorCode::from_message(&result.unwrap_err()), Some(ErrorCode::MemoryBudgetExceeded));

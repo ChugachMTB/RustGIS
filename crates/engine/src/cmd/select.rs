@@ -704,6 +704,11 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
     let unselected = found.unselected;
     let applied = found.applied;
     let searched = partly_read(layer).map(|(_, read, total)| (read, total));
+    // Parsed again for the hint alone, against the fields: no row or geometry is read.
+    let counted_unit = (layer.dataset.geometry_type == rustgis_data::GeometryType::Polyline)
+        .then(|| rustgis_data::query::parse_fields(w, &layer.dataset).ok())
+        .flatten()
+        .and_then(|expr| rustgis_data::query::counted_unit(&expr));
     // Templates, so a translated interface says them in its language (the CLI keeps English).
     s.notify_text(NoticeText::format("{n} features selected", [("n", selected.to_string().into())]), false);
     if unselected > 0 {
@@ -734,6 +739,9 @@ fn by_attributes(s: &mut Session, p: &Value) -> CmdResult {
             ),
         ),
         None => {}
+    }
+    if let Some(unit) = counted_unit {
+        super::edit::say_counted_unit(s, unit);
     }
     Ok(json!({"selected": selected, "matched": applied}))
 }
@@ -1148,7 +1156,7 @@ pub(super) fn say_searched(s: &mut Session, partly: Vec<(String, u64, Option<u64
 
 /// A layer read in place that holds only part of its features: its name, how many it holds and,
 /// when known, how many it has. `None` for a layer read whole or in full for the view.
-pub(super) fn partly_read(l: &rustgis_map::Layer) -> Option<(String, u64, Option<u64>)> {
+pub fn partly_read(l: &rustgis_map::Layer) -> Option<(String, u64, Option<u64>)> {
     let src = l.source.as_ref()?;
     let read = l.dataset.features.len() as u64;
     let total = src.exact_count();

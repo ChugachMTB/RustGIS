@@ -28,6 +28,7 @@ mod label_line;
 mod label_places;
 pub mod layout;
 mod line_arrows;
+mod line_gradient;
 mod line_labels;
 mod line_markers;
 pub mod logo;
@@ -725,8 +726,8 @@ pub enum RenderOutput {
 
 /// Renders the map for the screen in the chosen backend. `Backend::Cpu` is exactly
 /// [`render`]; `Backend::Gpu` draws what it can as tessellated meshes and everything else
-/// (basemap, tiles, rasters, masked/blended/transparent layers) as CPU-rasterized images in
-/// the same z-order.
+/// (basemap, tiles, rasters, masked/transparent layers) as CPU-rasterized images in the same
+/// z-order. A frame with a blended layer is the CPU's ([`blends`]).
 /// A pass spanning a linked archive reload returns `None`; redraw against the new source.
 pub fn render_backend(map: &mut Map, view: &View, backend: Backend) -> Option<RenderOutput> {
     raster::with_screen_tiles(true, || render_with_backend(map, view, false, backend))
@@ -1499,6 +1500,8 @@ impl Ctx<'_> {
         let mut shifted: Vec<(f32, Option<tiny_skia::Path>)> = Vec::new();
         // The line in device pixels, made for the first stroke of markers.
         let mut runs: Option<Vec<line_markers::Run>> = None;
+        // How far along the line its places are, for the first stroke that fades along it.
+        let mut along: Option<line_gradient::Along> = None;
         // Whether a dashed stroke of the line was drawn solid: said once for the line.
         let mut solid = false;
         // Whether a stroke of the line left marks out, past what it draws.
@@ -1542,6 +1545,11 @@ impl Ctx<'_> {
             let stroke = line_stroke(st, (w * self.ppp).max(MIN_STROKE_PX));
             let steps = st.dash.and_then(|d| self.dash(&d, drawn));
             solid |= st.dash.is_some() && steps.is_none();
+            if let Some(g) = st.fade().filter(|g| g.from != g.to) {
+                let along = along.get_or_insert_with(|| line_gradient::Along::of(self, parts, starts.apart));
+                line_gradient::draw(pm, along, g, &stroke, steps.as_deref(), st.offset * self.ppp);
+                continue;
+            }
             let period: f32 = steps.iter().flatten().sum();
             // A dashed line cut into pieces: each piece starts its pattern where its line is. Only
             // while every piece has its start: one off would shift every later piece's dashes.
@@ -1899,6 +1907,7 @@ impl Ctx<'_> {
                                 .filter(|_| marks_show(st))
                                 .map(|m| rustgis_map::LineMarkers { outline: Some(SELECTION), ..m }),
                             arrow: st.arrow.filter(|_| arrow_shows(st)).map(|a| rustgis_map::LineArrow { outline: Some(SELECTION), ..a }),
+                            gradient: None,
                             ..*st
                         }
                     })
@@ -1987,10 +1996,21 @@ pub(crate) fn offset_path(path: &tiny_skia::Path, d: f32) -> Option<tiny_skia::P
 /// Like any offset that moves each vertex on its own, an offset larger than the segments on the
 /// inside of a bend can fold back into a small loop there.
 fn offset_polyline(pts: &[(f32, f32)], d: f32) -> Vec<(f32, f32)> {
-    let mut p: Vec<(f32, f32)> = Vec::with_capacity(pts.len());
-    for &q in pts.iter().filter(|q| q.0.is_finite() && q.1.is_finite()) {
-        if p.last().is_none_or(|l: &(f32, f32)| (l.0 - q.0).hypot(l.1 - q.1) > 1e-3) {
-            p.push(q);
+    offset_places(pts, d, |p| *p, |_, x, y| (x, y))
+}
+
+/// [`offset_polyline`], each point keeping the third number of the one it was shifted from (how far
+/// along its line that is).
+fn offset_polyline_at(pts: &[(f32, f32, f32)], d: f32) -> Vec<(f32, f32, f32)> {
+    offset_places(pts, d, |p| (p.0, p.1), |p, x, y| (x, y, p.2))
+}
+
+/// [`offset_polyline`] of places at `xy`, `moved` to where they are shifted.
+fn offset_places<P: Copy>(pts: &[P], d: f32, xy: impl Fn(&P) -> (f32, f32), moved: impl Fn(&P, f32, f32) -> P) -> Vec<P> {
+    let mut p: Vec<((f32, f32), P)> = Vec::with_capacity(pts.len());
+    for (q, of) in pts.iter().map(|p| (xy(p), *p)).filter(|(q, _)| q.0.is_finite() && q.1.is_finite()) {
+        if p.last().is_none_or(|(l, _)| (l.0 - q.0).hypot(l.1 - q.1) > 1e-3) {
+            p.push((q, of));
         }
     }
     // The unit normal to the right of a → b.
@@ -2000,12 +2020,12 @@ fn offset_polyline(pts: &[(f32, f32)], d: f32) -> Vec<(f32, f32)> {
         (-dy / l, dx / l)
     };
     let mut out = Vec::with_capacity(p.len() + 4);
-    let (Some(&[a, b]), Some(&z)) = (p.first_chunk::<2>(), p.last()) else { return out };
+    let (Some(&[(a, pa), (b, _)]), Some(&(z, pz))) = (p.first_chunk::<2>(), p.last()) else { return out };
     // Carry the previous segment normal forward; each segment is evaluated once.
     let mut n = normal(a, b);
-    out.push((a.0 + n.0 * d, a.1 + n.1 * d));
+    out.push(moved(&pa, a.0 + n.0 * d, a.1 + n.1 * d));
     for w in p.windows(3) {
-        let [v, b] = [w.get(1), w.get(2)].map(|x| x.copied().unwrap_or_default());
+        let (Some(&(v, pv)), Some(&(b, _))) = (w.get(1), w.get(2)) else { continue };
         let (na, nb) = (n, normal(v, b));
         n = nb;
         let (sx, sy) = (na.0 + nb.0, na.1 + nb.1);
@@ -2013,13 +2033,13 @@ fn offset_polyline(pts: &[(f32, f32)], d: f32) -> Vec<(f32, f32)> {
         if s2 >= 0.25 {
             // The mitre: along the bisector, 2d / |na + nb|² times na + nb.
             let k = 2.0 * d / s2;
-            out.push((v.0 + sx * k, v.1 + sy * k));
+            out.push(moved(&pv, v.0 + sx * k, v.1 + sy * k));
         } else {
-            out.push((v.0 + na.0 * d, v.1 + na.1 * d));
-            out.push((v.0 + nb.0 * d, v.1 + nb.1 * d));
+            out.push(moved(&pv, v.0 + na.0 * d, v.1 + na.1 * d));
+            out.push(moved(&pv, v.0 + nb.0 * d, v.1 + nb.1 * d));
         }
     }
-    out.push((z.0 + n.0 * d, z.1 + n.1 * d));
+    out.push(moved(&pz, z.0 + n.0 * d, z.1 + n.1 * d));
     out
 }
 
@@ -2156,6 +2176,8 @@ fn clip_line(pts: &[(f64, f64)], b: &Extent) -> Vec<(f64, Vec<(f64, f64)>)> {
 pub(crate) struct DashStarts {
     pieces: usize,
     at: Vec<f32>,
+    /// Whether each of the line's parts is a line of its own: features merged.
+    apart: bool,
 }
 
 impl DashStarts {
@@ -4566,6 +4588,26 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
     place_labels_with_previews(groups, fixed, obstacles, w, h, false, map.label_display.show_unplaced)
 }
 
+/// Whether a layer or web tile layer `view` shows blends with what is beneath it: then the map is
+/// drawn on the CPU. The GPU's scene has nothing to blend it with: what is beneath may be in
+/// meshes, tiles or the paper, which the picture it is drawn on doesn't hold.
+pub fn blends(map: &Map, view: &View) -> bool {
+    let normal = rustgis_map::effects::Blend::Normal;
+    if map.tiles.iter().any(|t| t.blend != normal && t.draws() && t.opacity > 0.0) {
+        return true;
+    }
+    if map.layers.iter().all(|l| l.blend == normal || !l.visible) {
+        return false;
+    }
+    // At any scale the frame draws at: a tilted view's bands have their own.
+    drawn_scales(map, view).into_iter().any(|scale| {
+        let held = map.held_by_group(scale);
+        map.layers
+            .iter()
+            .any(|l| l.blend != normal && l.visible && l.in_scale_range(scale) && !held.contains(&l.id) && map.layer_opacity(l) > 0.0)
+    })
+}
+
 /// Whether a turned or tilted `view` of `map` may be drawn on the GPU ([`gpu_turned`]): only
 /// what the GPU draws itself shows (no tiles, rasters, see-through, masked, swiped, blended or
 /// shadowed layers, aggregations, graphics or stacked line strokes; no view effects; extrusions only
@@ -4598,6 +4640,7 @@ pub fn gpu_may_turn(map: &Map, view: &View) -> bool {
             && l.mask.is_none()
             && l.raster_mask.is_none()
             && l.blend == rustgis_map::effects::Blend::Normal
+            && l.feature_blend == rustgis_map::effects::Blend::Normal
             && shadow::Beneath::of(l.shadow, l.glow).is_none()
             && map.swipe.is_none_or(|(id, _)| id != l.id)
             && l.aggregation.is_none()
@@ -4958,6 +5001,7 @@ fn stands_up(map: &Map, layer: &rustgis_map::Layer) -> bool {
         && layer.mask.is_none()
         && layer.raster_mask.is_none()
         && layer.blend == rustgis_map::effects::Blend::Normal
+        && layer.feature_blend == rustgis_map::effects::Blend::Normal
         && shadow::Beneath::of(layer.shadow, layer.glow).is_none()
         && map.swipe.is_none_or(|(id, _)| id != layer.id)
         // Marks and turned markers stay on the ground, drawn as the flat map draws them.
@@ -5673,6 +5717,9 @@ fn extrusions_tilted(
         if let Some(b) = shadow::Beneath::of(layer.shadow, layer.glow) {
             approximations::shadow_not_stood_up(&layer.name, b.what());
         }
+        if layer.feature_blend != rustgis_map::effects::Blend::Normal {
+            approximations::extruded_unblended(&layer.name);
+        }
         let mut rows = layer.drawn_rows_with(scale, env);
         // A masked or swiped layer's features stand up where its ground shows them.
         if let Some(shown) = standing.get(&layer.id) {
@@ -5685,7 +5732,7 @@ fn extrusions_tilted(
         let layer: &rustgis_map::Layer = layer;
         let styler = layer.styler_with(env.at_scale(Some(scale)));
         let geoms = layer.projected_cache();
-        // Below 1, `extrude_tilted_with_opacity` renders onto a pixmap sized to the layer's
+        // Below 1, or blended, `extrude_tilted_with_opacity` renders onto a pixmap sized to the layer's
         // clamped screen box and composites it once so back walls don't show through roofs.
         effects::extrude_tilted_with_opacity(
             pm,
@@ -5696,7 +5743,7 @@ fn extrusions_tilted(
             &x,
             |c| if engineering { 1.0 } else { flat.ground_per_unit(c) } * body,
             fog,
-            opacity,
+            (opacity, blend_mode(layer.blend)),
             |r| styler.symbol(r),
         );
     }
@@ -6125,10 +6172,9 @@ fn frame_water(map: &Map, view: &View, labels_to: &Labels) -> Option<(std::sync:
 }
 
 /// The see-through layers a GPU scene draws as pictures of their own, which the GPU places at
-/// the layer's opacity: those of normal blend and no mask, the first this many in the drawing
-/// order, on a map with no layer or tile layer of another blend (which blends with the picture
-/// being drawn under it). The others are composited into the picture being drawn, as a blended
-/// or masked layer is. A layer of its own is drawn once while only its transparency changes (`frame_cache`), but
+/// the layer's opacity: those with no mask, the first this many in the drawing order (one of
+/// another blend is never in a GPU scene: [`blends`]). The others are composited into the picture
+/// being drawn, as a masked layer is. A layer of its own is drawn once while only its transparency changes (`frame_cache`), but
 /// each is a picture of the whole view to upload and keep on the GPU, and it can split the
 /// picture under and over it in two; so a few, not every one.
 const GPU_ALONE: usize = 2;
@@ -6362,7 +6408,8 @@ fn draw_frame_attempt(
     let gpu = backend.is_gpu()
         && globe.is_none()
         && map.view.effects.is_none()
-        && map.view.color_vision == rustgis_map::view::ColorVision::Normal;
+        && map.view.color_vision == rustgis_map::view::ColorVision::Normal
+        && !blends(map, view);
     // The effective backend: the Gpu arm at the end only runs when the frame is compatible.
     let backend = if gpu { backend } else { Backend::Cpu };
     // GPU draw commands; between them, tiny-skia-only content accumulates in `pm` and is
@@ -6405,11 +6452,7 @@ fn draw_frame_attempt(
     // The worldview read once: the frame's key, the outline and its level must be of the same
     // one, though another thread may switch it mid-frame.
     let worldview = sample_data::view();
-    // Whether see-through layers may be drawn as pictures of their own (see `GPU_ALONE`): not on a
-    // map with a layer or tile layer of another blend, which blends with the picture under it,
-    // which must then hold what a see-through layer drew there.
     let normal = rustgis_map::effects::Blend::Normal;
-    let alone_allowed = gpu && !map.layers.iter().any(|l| l.blend != normal) && !map.tiles.iter().any(|t| t.blend != normal);
     // A screen frame starts from the picture kept of the last one, under its first changed layer
     // (see `frame_cache`), and keeps its own: a GPU scene's, with its commands so far.
     let mut cached = (!pm.is_recording()
@@ -6420,7 +6463,7 @@ fn draw_frame_attempt(
     .then(|| {
         let frame = frame_cache::Frame {
             backend,
-            alone: alone_allowed,
+            alone: gpu,
             map: rustgis_map::look::MapLook::of(map),
             view: *view,
             tile_detail: rustgis_tiles::template::detail(view.pixels_per_point as f32),
@@ -6573,7 +6616,7 @@ fn draw_frame_attempt(
     let mut runs = Runs::default();
     // The see-through layers drawn as pictures of their own so far (see `GPU_ALONE`); none unless
     // `alone_allowed`.
-    let mut gpu_alone = if alone_allowed { 0 } else { GPU_ALONE };
+    let mut gpu_alone = if gpu { 0 } else { GPU_ALONE };
     // A GPU frame standing in for a turned or tilted view ([`gpu_turned`]) is of no use with a
     // picture in it: that view is then drawn on the CPU whole. So it stops at the first layer
     // that would leave one, rather than draw the rest (#2540).
@@ -6773,8 +6816,11 @@ fn draw_frame_attempt(
                 let recording = pm.is_recording();
                 // The lowest of them masked or toned.
                 let lowest = which.iter().rev().find(|i| mask_of(i).is_some() || tone_of(i).is_some());
-                if lowest.is_some() || (recording && which.iter().any(blended)) {
-                    // A recording's pixels hold nothing of the vectors under them, so a blended
+                // On the globe and in another projection, tiles are warped from a mosaic, which
+                // holds nothing of what is under them.
+                let blends_alone = recording || globe.is_some() || !matches!(flat, rustgis_map::projection::Flat::Mercator);
+                if lowest.is_some() || (blends_alone && which.iter().any(blended)) {
+                    // Nor do a recording's pixels hold the vectors under them. So there a blended
                     // tile layer is drawn alone (over nothing its blend leaves it as it is) and
                     // placed with its blend; the others go on the pixels in their turn. A masked
                     // one (#2530) is drawn alone too, on the CPU, cut by its mask, as a masked
@@ -6784,7 +6830,7 @@ fn draw_frame_attempt(
                     // over any drawn alone is too: in a mosaic without that one it would blend with
                     // nothing and cover it.
                     let alone = |i: &usize| {
-                        mask_of(i).is_some() || tone_of(i).is_some() || (blended(i) && (recording || lowest.is_some_and(|l| i < l)))
+                        mask_of(i).is_some() || tone_of(i).is_some() || (blended(i) && (blends_alone || lowest.is_some_and(|l| i < l)))
                     };
                     let mut run: Vec<usize> = Vec::new();
                     for next in which.iter().rev().map(Some).chain([None]) {
@@ -7219,6 +7265,8 @@ fn draw_frame_attempt(
         let draws = shows || !layer.selection.is_empty();
         let mask = masks.iter().find(|(id, _)| *id == layer.id).map(|(_, m)| m);
         let (blend, layer_blend) = (blend_mode(layer.blend), layer.blend);
+        // How its features are drawn over each other (#2521).
+        let feature_blend = if layer.raster.is_none() { layer.feature_blend } else { rustgis_map::effects::Blend::Normal };
         // A vector layer's drop shadow and outer glow (#3734), cast from its own drawing: none from
         // one that shows nothing (no opacity, or a colour with no alpha), nor under a layer that
         // shows nothing, so neither is drawn on a canvas of its own for it.
@@ -7226,10 +7274,11 @@ fn draw_frame_attempt(
         // A raster's own tone (#5200), given to its pixels before they are composited.
         let tone = if layer.raster.is_some() { post::Adjust::of(layer.tone.as_ref()) } else { None };
         // Drawn on its own and composited when it is see-through, masked, blended, toned or casts
-        // a shadow.
+        // a shadow, or its features blend with each other, which must not reach what is beneath.
         let mut offscreen = opacity < 0.999
             || mask.is_some()
             || layer.blend != rustgis_map::effects::Blend::Normal
+            || feature_blend != rustgis_map::effects::Blend::Normal
             || drop_shadow.is_some()
             || tone.is_some();
         // On the GPU, a picture of its own placed at its opacity (see `GPU_ALONE`).
@@ -7667,7 +7716,12 @@ fn draw_frame_attempt(
         }
         // LOD is chosen for the entire layer, not separately for each chunk. Both the
         // activation threshold and the required saving must match an ordinary whole read.
-        let thin_tol = view.lod_tolerance();
+        // A line that fades along its length is drawn from its full shape: thinning shortens a
+        // winding stretch more than a straight one, which would move its colours with the zoom.
+        // One too large for memory to hold so draws from its thinned copy alone where it has one, as
+        // any other, which it says.
+        let whole = layer.fades_along_lines() && globe.is_none();
+        let thin_tol = if whole && layer.merge_fits_projected() { 0.0 } else { view.lod_tolerance() };
         let mut thin_complete = false;
         if globe.is_none()
             && layer.geometry_type() != GeometryType::Point
@@ -7740,7 +7794,8 @@ fn draw_frame_attempt(
             shadow_left_out = true;
             drop_shadow = None;
             // Drawn on its own only for its shadow: drawn directly instead.
-            if opacity >= 0.999 && mask.is_none() && layer.blend == rustgis_map::effects::Blend::Normal {
+            let normal = rustgis_map::effects::Blend::Normal;
+            if opacity >= 0.999 && mask.is_none() && layer.blend == normal && feature_blend == normal {
                 (offscreen, gpu_own) = (false, false);
             }
         }
@@ -7753,6 +7808,7 @@ fn draw_frame_attempt(
             (true, false, None) => Canvas::new(w, h)?,
             (false, ..) => Canvas::new(1, 1)?,
         };
+        target.pictured = pm.is_recording() && !records;
         if let Some(s) = drop_shadow.filter(|_| records) {
             target.keep_past(crate::shadow::Pad::of(s, ctx.ppp * size_factor));
         }
@@ -7773,6 +7829,7 @@ fn draw_frame_attempt(
         let mut clusters = effects::ClusterGroups::default();
         // Or its points displaced around their groups' middles.
         let mut displaced = effects::DisplacedGroups::default();
+        displaced.blend = feature_blend;
         let mut cluster_base: Option<Rgba> = None;
         // A streamed layer's selected features, by id, for its chunks to draw where its selection
         // isn't a pass of its own ([`selection_apart`]). Highlights are painted directly after the
@@ -7905,6 +7962,11 @@ fn draw_frame_attempt(
                 merge_room_and_display(merges_here, display_wanted, merges_here && display_wanted && layer.merge_fits_projected(), || {
                     layer.prepare_display(&flat, thin_tol, complete_source)
                 });
+            if whole && display_only {
+                approximations::fade_thinned(&layer.name);
+            }
+            // With no thinned copy to draw from alone, its full shapes are held in any case.
+            let thin_tol = if whole && !display_only { 0.0 } else { thin_tol };
             // Without a display copy the exact geometry is already what the labels read.
             let project_per_row = keeps_points && display_only;
             if globe.is_some() {
@@ -8413,6 +8475,9 @@ fn draw_frame_attempt(
                     drawn_here = false;
                 } else if let Some(x) = extrude.filter(|_| !matches!(labels_to, Labels::Shared)) {
                     let px_per_m = view.pixels_per_point / (ground_res * body);
+                    if feature_blend != rustgis_map::effects::Blend::Normal {
+                        approximations::extruded_unblended(&layer.name);
+                    }
                     // The diagrams go over the extruded polygons (#1596): after the spool draws them
                     // all, or straight after these.
                     if let Some(spool) = &mut extrusions {
@@ -8438,7 +8503,7 @@ fn draw_frame_attempt(
                     // layer's diagrams.
                     let mut drew_any = false;
                     dest.begin_bands();
-                    let mut stroke_paths = stroke_paths::Paths::default();
+                    let mut stroke_paths = stroke_paths::Paths::of(merged.is_some());
                     // Symbol levels: lines with stacked strokes, points and polygons with stacked
                     // fills or an outline level wait, and go down a level at a time after the rest
                     // (each batch of a streamed layer on its own); a point with no marks of its own
@@ -8523,6 +8588,7 @@ fn draw_frame_attempt(
                             continue;
                         }
                         drew_any = true;
+                        dest.next_feature(feature_blend);
                         // A picture draws in its row's turn, so graphics keep their order. (On the globe
                         // the geometry and `px` are both longitude/latitude, so the corners land right.)
                         if layer.graphics && rustgis_map::graphics::kind(ds_ptr, row) == "picture" {
@@ -8664,6 +8730,8 @@ fn draw_frame_attempt(
                         }
                         let Some((g, turn, row, capped)) = stacked.get_mut(f) else { continue };
                         let g: &Geometry = g;
+                        // (In levels, each feature's part at each level blends on its own.)
+                        dest.next_feature(feature_blend);
                         since_look += rustgis_map::lod::vertices(g);
                         let e = drawn_extents.get(*row).copied().unwrap_or_else(|| g.extent());
                         let splat =
@@ -8720,6 +8788,7 @@ fn draw_frame_attempt(
                             points.iter().for_each(|c| ctx.marks(dest, *c, sym, &one, *turn, None));
                         }
                     }
+                    dest.end_features();
                     // A second batch of a layer read in place that draws in levels: its levels went
                     // down after the first batch's, all of them. (Or only points and lines, drawn at
                     // once over the polygons of a batch before.)
@@ -11307,6 +11376,7 @@ pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode
         Blend::Normal => tiny_skia::BlendMode::SourceOver,
         Blend::Multiply => tiny_skia::BlendMode::Multiply,
         Blend::Screen => tiny_skia::BlendMode::Screen,
+        Blend::Add => tiny_skia::BlendMode::Plus,
         Blend::Overlay => tiny_skia::BlendMode::Overlay,
         Blend::Darken => tiny_skia::BlendMode::Darken,
         Blend::Lighten => tiny_skia::BlendMode::Lighten,
@@ -19371,21 +19441,21 @@ mod tests {
     }
 
     #[test]
-    fn gpu_backend_interleaves_cpu_image_for_blended_layer() {
+    fn gpu_backend_interleaves_cpu_image_for_masked_layer() {
         let mut m = Map::new("Map");
         // Layers draw bottom-up: the last one in the list first.
         square_layer(&mut m, "a", 0.0, 0.0, 10.0);
         let b = square_layer(&mut m, "b", 20.0, 0.0, 10.0);
         square_layer(&mut m, "c", 40.0, 0.0, 10.0);
         if let Some(l) = m.layer_mut(b) {
-            l.blend = rustgis_map::effects::Blend::Multiply;
+            l.mask = Some("a".into());
         }
         let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera: Camera::world(), sky: false };
         let Some(RenderOutput::Gpu(scene)) = render_backend(&mut m, &view, Backend::Gpu) else { panic!("gpu scene") };
         let kinds = cmd_kinds(&scene);
-        let last_image = kinds.iter().rposition(|k| *k == "image").expect("the blended layer's cpu image");
-        assert!(kinds[..last_image].contains(&"mesh"), "a mesh below the blended layer: {kinds:?}");
-        assert!(kinds[last_image + 1..].contains(&"mesh"), "a mesh above the blended layer: {kinds:?}");
+        let last_image = kinds.iter().rposition(|k| *k == "image").expect("the masked layer's cpu image");
+        assert!(kinds[..last_image].contains(&"mesh"), "a mesh below the masked layer: {kinds:?}");
+        assert!(kinds[last_image + 1..].contains(&"mesh"), "a mesh above the masked layer: {kinds:?}");
     }
 
     /// On the GPU too a tile layer draws at its place among the map's layers (#808).
@@ -26432,6 +26502,11 @@ mod heat_tests;
 
 #[cfg(test)]
 mod layer_tone_tests;
+
+#[cfg(test)]
+mod additive_blend_tests;
+#[cfg(test)]
+mod feature_blend_tests;
 
 #[cfg(test)]
 mod transparent_tests;

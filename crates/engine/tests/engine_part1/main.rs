@@ -2363,6 +2363,7 @@ fn line_strokes_stack_and_survive_save_and_undo() {
             dash: None,
             markers: None,
             arrow: None,
+            gradient: None,
         },
         LineStroke {
             color: Some(Rgba::rgb(0xFF, 0x8C, 0)),
@@ -2374,6 +2375,7 @@ fn line_strokes_stack_and_survive_save_and_undo() {
             dash: None,
             markers: None,
             arrow: None,
+            gradient: None,
         },
         LineStroke { offset: -2.0, ..LineStroke::default() },
     ];
@@ -12764,9 +12766,9 @@ fn a_fitted_scan_answers_its_residuals_and_generates_the_definitive_layer_from_i
     let mut s = world();
     s.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
     let answer = s.run("raster.georeference", &call(json!({"keepSource": true}), 10.0)).unwrap();
-    // The residuals are the ones Check Fit gives for the same points and transformation.
+    // The residuals are the ones the pane's fit gives for the same points and transformation.
     let checked = s.run("raster.gcpFit", &json!({"points": points(10.0), "transform": "affine", "leaveOneOut": false})).unwrap();
-    assert_eq!(answer["residuals"], checked["residuals"], "Apply answers what Check Fit would");
+    assert_eq!(answer["residuals"], checked["residuals"], "Apply answers what the fit would");
     assert_eq!(answer["rmse"], checked["rmse"], "and its summary line, which the pane shows above the table");
     assert_eq!(answer["residuals"].as_array().map(Vec::len), Some(6));
 
@@ -13775,39 +13777,28 @@ fn gdal_formats_open_when_gdal_is_installed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Adding a file through GDAL says the Z or M values its conversion drops, counting only the
-/// features that had them; a file without any says nothing (#2671). Skipped without GDAL.
+/// Adding a file through GDAL keeps the heights of the features that have them, saying nothing
+/// (#726). Skipped without GDAL.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn gdal_import_says_the_z_and_m_values_it_drops() {
+fn gdal_import_keeps_heights() {
     if !rustgis_data::source::gdal::test_runs().unwrap() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("rustgis-engine-gdal-zm-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for (name, second, lossy) in [("survey", "[7.1,45.1,250]", true), ("flat", "[7.1,45.1]", false)] {
-        let path = dir.join(format!("{name}.geojsonl"));
-        std::fs::write(
-            &path,
-            format!(
-                "{{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":[7,45]}}}}\n\
-                 {{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":{second}}}}}\n"
-            ),
-        )
-        .unwrap();
-        let mut s = new_session(Project::default());
-        let mark = s.notice_mark();
-        s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
-        let notices = s.notices_since(mark);
-        let zm: Vec<_> = notices.iter().filter(|n| n.text.contains("Z or M")).collect();
-        if lossy {
-            assert_eq!(zm.len(), 1, "{notices:?}");
-            assert!(zm[0].text.contains("Z or M coordinates on 1 source feature(s)"), "{}", zm[0].text);
-            assert_eq!(zm[0].loss(), Some(rustgis_data::loss::LossCode::DroppedZm));
-        } else {
-            assert!(zm.is_empty(), "{notices:?}");
-        }
-    }
+    let point =
+        |at: &str| format!("{{\"type\":\"Feature\",\"properties\":{{}},\"geometry\":{{\"type\":\"Point\",\"coordinates\":{at}}}}}\n");
+    let survey = dir.join("survey.geojsonl");
+    std::fs::write(&survey, point("[7,45]") + &point("[7.1,45.1,250]")).unwrap();
+    let mut s = new_session(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": survey.display().to_string()})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(!notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedZm)), "{notices:?}");
+    let layer = &s.map().layers[0].dataset;
+    let heights: Vec<_> = layer.features.iter().filter_map(|f| f.zm()?.z().map(<[f64]>::to_vec)).collect();
+    assert!(!layer.zm_dropped && heights == [vec![250.0]], "{heights:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

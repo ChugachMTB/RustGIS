@@ -134,6 +134,10 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 set by a saved `layer.tone` step),
 `layer-tone-mask` (a tone applied only inside or outside a polygon layer, stored as `tone.mask` or
 given as `mask` by a saved `layer.tone` step),
+`blend-add` (a layer or tile layer of additive blend, stored as `"blend": "Add"` or set by a saved
+`layer.blend`, `map.addTiles` or `map.setTiles` step),
+`feature-blend` (a layer whose features blend with each other, stored as `feature_blend` or set as
+`features` by a saved `layer.blend` step),
 `layer-credit` (a layer's own credit, stored as `credit` or set by a saved `layer.credit` step),
 `unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
 `keep_order` on a layer or in a saved style, or brought by a saved `style.add`, `style.import`,
@@ -387,6 +391,10 @@ itself and `map.addTiles` already keep both and need nothing new.
 A saved `map.addTiles` step choosing a Protomaps basemap `flavour` requires `pmtiles-flavour`.
 An older reader would replay it with the automatic style. The tile layer itself keeps ordinary
 `styleLayers` and needs no new capability.
+
+A saved `raster.mosaic` step whose `operator` isn't `first` requires `raster-mosaic-operator`. An
+older reader would warn that it ignores the key and keep the first input's value in every overlap.
+`"first"` and `null` need nothing.
 
 Projects and map files that keep what an Earth Engine layer shows (`earthEngine` on a tile layer or a
 raster read from a box, written by `ee.add`) require `earth-engine-source`, as do saved `ee.add` steps
@@ -738,6 +746,10 @@ Projects with a section that has `ticks`, or a profile at its frame's scale (`sc
 `frame_scale`), require `layout-section-scale` (#5194), and so do the saved commands and layout
 files that give them.
 
+A profile with a `highlight` (#5194) requires `layout-profile-highlight`, and so do the saved
+commands and layout files that give one. A saved command that gives a path section its `points`
+requires `layout-section-points`; the section it saves is a path as any other.
+
 A profile with `fills` (#5194) requires `layout-profile-fills`, and so do the saved commands and
 layout files that give it one.
 
@@ -841,6 +853,13 @@ the legend again without it (#3736). Saved `layout.addElement` and `layout.updat
 `linePatch` is `straight` require it too; `zigzag` and `null` need nothing. A saved
 `layout.import` or `report.existingTemplate` carrying such a legend requires it as well, and a
 layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose point symbols or rows aren't sized and spaced as usual (`scaling` on a
+legend element) require `layout-legend-scaling`, so an older reader refuses them instead of saving
+the legend again without it (#3736). Saved `layout.addElement` and `layout.update` commands whose
+`pointSymbols` is `text`, or whose `pointScale` or `rowGap` isn't 1, require it too; `null` needs
+nothing. A saved `layout.import` or `report.existingTemplate` carrying such a legend requires it as
+well, and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend whose names and labels are broken at a width (`wrap_width` on a legend
 element) require `layout-legend-wrap`, so an older reader refuses them instead of drawing one line

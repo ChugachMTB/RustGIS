@@ -165,6 +165,8 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-section-line",
     "layout-profile-fills",
     "layout-section-scale",
+    "layout-section-points",
+    "layout-profile-highlight",
     "layout-bivariate",
     "layout-bivariate-shares",
     NATIVE_COORDINATES,
@@ -185,6 +187,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-patch-size",
     "layout-legend-patch-shape",
     "layout-legend-line-patch",
+    "layout-legend-scaling",
     "layout-legend-wrap",
     "layout-legend-font",
     "layout-legend-level-style",
@@ -238,9 +241,11 @@ pub const CAPABILITIES: &[&str] = &[
     CLASSES_OFF,
     FILL_LEVELS,
     LINE_ARROWS,
+    LINE_GRADIENTS,
     "tile-resampling",
     "tile-source-style",
     "pmtiles-flavour",
+    "raster-mosaic-operator",
     "tile-mask",
     "earth-engine-source",
     "earth-engine-composite",
@@ -293,7 +298,15 @@ pub const CAPABILITIES: &[&str] = &[
     TABLE_DEFINITION_QUERY,
     "shaded-relief-tones",
     "layout-picture-clip",
+    BLEND_ADD,
+    FEATURE_BLEND,
 ];
+/// A layer whose features blend with each other (`Layer::feature_blend`, #2521): an older reader
+/// would draw them over one another and save the project again without it.
+pub(crate) const FEATURE_BLEND: &str = "feature-blend";
+/// A layer or tile layer of additive blend (`Blend::Add`, #2521): an older reader doesn't know the
+/// mode, so it can't read the layer.
+pub(crate) const BLEND_ADD: &str = "blend-add";
 /// A standalone table with a definition query (`Table::definition_query`, #4075): an older reader
 /// would open the table without it and save the project again without the query.
 pub(crate) const TABLE_DEFINITION_QUERY: &str = "table-definition-query";
@@ -366,6 +379,9 @@ pub(crate) const FILL_LEVELS: &str = "fill-levels";
 /// A line drawn with an arrow along it (`LineStroke::arrow`, #882 piece 9b): an older reader
 /// would draw the stroke as a plain line and save the project without the arrow.
 pub(crate) const LINE_ARROWS: &str = "line-arrows";
+/// A line stroke that keeps a gradient along its line (`LineStroke::gradient`, #2524): an older
+/// reader would draw the stroke in one colour and save the project without the gradient.
+pub(crate) const LINE_GRADIENTS: &str = "line-gradients";
 /// A point layer drawn displaced (`Aggregation::displacement`, #882 piece 8c): an older reader
 /// would draw it as bins and save it so.
 pub(crate) const POINT_DISPLACEMENT: &str = "point-displacement";

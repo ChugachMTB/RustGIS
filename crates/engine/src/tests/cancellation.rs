@@ -117,6 +117,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("raster.project", json!({"layer": dem, "crs": 32632, "cellSize": 200, "extent": "Squares", "resampling": "mode"})),
         ("raster.rasterize", json!({"layer": "Squares", "field": "name", "cellSize": 0.0005, "path": out("burned.tif")})),
         ("raster.mosaic", json!({"inputs": ["dem_later", out("tile.tif"), dem], "path": out("mosaic.tif")})),
+        ("raster.mosaic", json!({"inputs": ["dem_later", dem], "operator": "mean"})),
         ("stac.addMosaic", json!({"path": out("tiles.json")})),
         (
             "dl.classify",
@@ -185,6 +186,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     }
 
     let stac = super::serve_stac_items(&["a", "b"]).0;
+    let atlas = super::extract_session(session(&s), &super::serve_ranges(super::extract_fixture()).0);
     let exports = [
         ("data.convert", json!({"layer": "Cities", "format": "geojson", "path": out("converted.geojson")})),
         ("share.exportLayer", json!({"layer": "Cities", "path": out("cities.geojson")})),
@@ -203,6 +205,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("share.exportMap", json!({"path": out("map.pdf"), "width": 64, "height": 48})),
         ("map.exportOrbit", json!({"path": out("orbit.zip"), "frames": 3, "width": 64, "height": 64, "dpi": 48})),
         ("map.exportBlock", json!({"path": out("block.glb"), "texture": 256})),
+        ("map.extractTiles", json!({"name":"Atlas","bounds":[0,0,12,45],"minZoom":1,"maxZoom":1,"path":out("east.pmtiles")})),
         ("animation.export", json!({"path": out("animation.zip"), "fps": 2, "width": 64, "height": 64})),
         ("layout.export", json!({"path": out("layout.pdf"), "dpi": 36})),
         ("report.export", json!({"path": out("report.pdf"), "dpi": 36})),
@@ -321,7 +324,9 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         if block {
             s.run("map.terrain", &json!({"layer": dem, "block": {}})).unwrap();
         }
-        let input = if *command == "offline.package" {
+        let input = if *command == "map.extractTiles" {
+            &atlas
+        } else if *command == "offline.package" {
             &field
         } else if p["band"] == "all" {
             &bands
@@ -564,12 +569,21 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     }
     // Original TIFF headers share the read queue and both cancellation sweeps.
     read(&s, "raster.imageGrid", &json!({"layer": dem}));
-    // Check Fit and Compare All of the Georeference pane are made ahead on a thread, a Cancel stopping them.
+    // The fit and Compare All of the Georeference pane are made ahead on a thread, a Cancel stopping them.
     read(
         &s,
         "raster.gcpFit",
         &json!({"compare": true, "points": [[0, 0, 10.0, 45.0], [10, 0, 10.01, 45.0], [0, 10, 10.0, 44.99], [10, 10, 10.01, 44.99]]}),
     );
+    // A search area widened is made ahead on a thread, a Cancel stopping it between the buffer's pieces (#5956).
+    // The search itself is refused as it lands (nothing listens there), so `stac.search` is exempt below.
+    {
+        let line: Vec<[f64; 2]> = (0..40).map(|i| [10.0 + f64::from(i) * 0.001, 45.0 + f64::from(i % 2) * 0.001]).collect();
+        let shape = json!({"type": "LineString", "coordinates": line});
+        read(&s, "stac.exportScript", &json!({"as": "bash", "intersects": shape, "buffer": 50}));
+        std::fs::write(out("search-area.geojson"), shape.to_string()).unwrap();
+        read(&s, "stac.area", &json!({"path": out("search-area.geojson"), "buffer": 50}));
+    }
     // A warp of a raster through its control points is made ahead on a thread, a Cancel reaching its rows.
     read(
         &s,
@@ -1144,6 +1158,10 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
 
     // Reads made ahead that aren't run here, and why.
     let exempt = [
+        (
+            "stac.search",
+            "it makes its search area ahead as stac.exportScript does, which runs here; its landing asks a STAC API, which the sweep's fixtures don't hold (a_widened_search_area_is_made_ahead covers it)",
+        ),
         (
             "layer.addDatabase",
             "it reads a PostGIS, MySQL or SQL Server database, which CI doesn't run, or converts a DuckDB file, which this sweep's fixtures don't hold (making one needs the duckdb program); both look at Cancel between tables (postgis_live tests in rustgis-engine, convert_file_tables)",

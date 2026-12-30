@@ -679,7 +679,8 @@ The gallery also offers these tile layers.
 Present PMTiles metadata must be complete, decodable and a JSON object; malformed metadata or a
 stored metadata section over **16 MiB** refuses ordinary loading, repair and reload rather than
 silently losing credits or source-layer information. RustGIS's PMTiles writer enforces the same
-metadata limit. This is not a limit on the archive's total size; absent metadata remains supported.
+metadata limit, and gzips an archive's directories and metadata, as some other readers take no other
+form. This is not a limit on the archive's total size; absent metadata remains supported.
 MBTiles metadata names and values must be text: unreadable or NULL metadata cells also produce an
 error rather than being silently skipped. Native MBTiles loading, repair and reload refuse more
 than **1,000 metadata rows** rather than silently omitting later rows.
@@ -751,7 +752,7 @@ the south. Use `"tms": true` in `map.addTiles` for a direct template. RustGIS re
 it ignores that option on adding a layer, opening a project or importing a map. A GeoLibre
 layer's TMS setting does not override a TileJSON. Without a scheme, the default is XYZ.
 
-A blend mode (Multiply, Screen, Overlay, Darken, Lighten, Difference) combines a tile layer with
+A blend mode (Multiply, Screen, Additive, Overlay, Darken, Lighten, Difference) combines a tile layer with
 what is drawn beneath it (tile layers, the basemap, and map layers when it's placed over them): stack imagery over a hillshade and set it to Multiply to
 let the terrain show through. Overlays stay over the basemaps; choosing a built-in basemap
 removes the web basemaps but keeps the overlays. Tile layers are saved with the project, and
@@ -770,6 +771,35 @@ alone, whichever it is (a WMS layer too). Tiles are not
 selectable or editable; a tile not yet loaded may need another click once it arrives.
 **Reload** in the Basemap gallery (`map.reloadWebLayers`) clears cached tiles and styles and
 fetches them again.
+
+### Taking a region offline
+
+Right-click a PMTiles layer added by web address and choose **Extract PMTiles…**.
+Use the map view or type west, south, east and north in degrees. Choose the first
+and last zoom (0–24). RustGIS requests whole tiles that intersect the box, including
+every source layer, not just visible features. Check that the provider allows
+downloads. Split a box at the antimeridian. For more than 4,096 tile addresses or
+a file too large for memory, take a smaller area or fewer zooms.
+RustGIS reports zoom levels outside the source range and saves only available
+tiles. If the selection has no tiles, it writes no file. The extract keeps the
+archive credit and source layer descriptions, not the original download URLs
+or whole-archive statistics, which would describe the wrong area.
+Use a stable archive URL. An extract compares each range with the header's strong
+ETag or, failing that, Last-Modified, and stops when they differ. If the file changed,
+reload the layer and try again. Drawing the map doesn't compare them. Without a visible validator it cannot detect in-place replacement;
+on the web the server must expose the ETag through CORS for that check.
+
+On desktop choose a `.pmtiles` file, then **Add as basemap**, **Add as overlay**
+or **Save only**. The online layer stays in the map: hide or remove it for offline use.
+Undo removes the added layer, not the file. The web app downloads `extract.pmtiles`;
+open it on desktop or serve it at a web address supporting byte ranges and CORS.
+The web app cannot open a local PMTiles file.
+
+For example, `map.extractTiles` with `{"name":"Atlas","bounds":[10,43,12,45],
+"minZoom":7,"maxZoom":10,"path":"/maps/area.pmtiles"}` writes the file.
+On desktop give a filesystem path, not a `file:` URL. Add it with
+`map.addTiles` using the file path as `url` and `"overlay":true` for an overlay.
+In the browser give only the file name as `path`.
 
 ### Reloading a local tile archive (desktop)
 
@@ -1304,11 +1334,13 @@ Mode** switches it by hand.
 **View › Display › GPU Rendering** (beta) draws supported parts of the flat map on the GPU
 for smoother navigation on large datasets. Unsupported geometry and layer effects fall back
 to the CPU. Raster tiles and opaque vector tile styles can be drawn directly on the GPU on a
-north-up Web Mercator map; translucent or blended tiles use cached pictures during navigation.
+north-up Web Mercator map; translucent tiles use cached pictures during navigation.
 
 GPU Rendering is off by default and remembered across sessions (`ui.map.gpu` is the command;
 `RUSTGIS_GPU=1` forces it on for development). The globe, view effects and colour-vision
-simulation stay on the CPU, and exports are unaffected. A rotated or tilted map uses the GPU
+simulation stay on the CPU, as does a map showing a layer or tile layer with a blend mode other than
+Normal, and exports are unaffected. A layer with a feature blend is drawn on the CPU, as a picture
+among what the GPU draws. A rotated or tilted map uses the GPU
 only when every visible layer can be drawn there: tiles, rasters, terrain, transparency,
 masking, swipe, blending, aggregation, graphics, stacked strokes, fills or labels with icons keep it
 on the CPU. Extrusions use the GPU only on a tilted map. In the desktop app, if the graphics

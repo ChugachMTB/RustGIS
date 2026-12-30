@@ -110,6 +110,21 @@ fn unique_values_on_points_read_back_as_written() {
     assert!(near(back.min_scale, 250_000.0) && near(back.max_scale, 5_000.0), "{:?} {:?}", back.min_scale, back.max_scale);
 }
 
+/// Every blend is written as the number that reads back as it, with nothing to say (#2521).
+#[test]
+fn every_blend_reads_back_as_written() {
+    for blend in crate::effects::Blend::ALL {
+        let mut l = layer(GeometryType::Point);
+        l.blend = blend;
+        let (back, report) = round_trip(&l);
+        assert_eq!((back.blend, back.feature_blend, report.notes.len()), (blend, crate::effects::Blend::Normal, 0), "{:?}", report.notes);
+        // And how its features blend with each other, on its own.
+        (l.blend, l.feature_blend) = (crate::effects::Blend::Normal, blend);
+        let (back, report) = round_trip(&l);
+        assert_eq!((back.blend, back.feature_blend, report.notes.len()), (crate::effects::Blend::Normal, blend, 0), "{:?}", report.notes);
+    }
+}
+
 /// A line of stacked strokes in levels: a casing under a dashed, shifted core, each with its cap,
 /// join and level; one taking the class's colour and width.
 #[test]
@@ -1845,6 +1860,27 @@ fn label_settings_left_out_are_said() {
         "{:?}",
         codes(&poly_written)
     );
+}
+
+/// A gradient along a line is written in its middle colour, said; a stroke in one colour, one whose
+/// gradient is of one colour, or one drawn as markers, which don't take a gradient, says nothing.
+#[test]
+fn a_gradient_along_a_line_is_written_in_its_middle_colour() {
+    let mut l = layer(GeometryType::Polyline);
+    let gradient = Some(crate::LineGradient { from: Rgba::rgb(255, 0, 0), to: Rgba::rgb(0, 0, 255) });
+    let line = LineStroke { width: Some(2.0), gradient, ..LineStroke::default() };
+    l.line_strokes = vec![line, line];
+    let written = write_style(&l).unwrap();
+    let said = "its colour gradients along lines, written in the colour halfway along";
+    assert_eq!(codes(&written), [(Some(LossCode::ApproximatedQgisExport), said)]);
+    let (back, _) = round_trip(&l);
+    assert_eq!((back.line_strokes[0].color, back.line_strokes[0].gradient), (Some(Rgba::rgb(128, 0, 128)), None));
+    let one = crate::LineGradient { from: Rgba::rgb(255, 0, 0), to: Rgba::rgb(255, 0, 0) };
+    let plain = LineStroke { gradient: None, ..line };
+    for plain in [plain, LineStroke { gradient: Some(one), ..line }, LineStroke { markers: Some(Default::default()), ..line }] {
+        l.line_strokes = vec![plain];
+        assert_eq!(codes(&write_style(&l).unwrap()), [], "{plain:?}");
+    }
 }
 
 /// Markers and hash marks along a line, and arrows, read back as written: their places, interval,

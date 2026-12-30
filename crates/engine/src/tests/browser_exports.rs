@@ -41,7 +41,279 @@ const TESTED_AS_FILE_COMMANDS: &[&str] = &[
     "project.package",
     "map.package",
     "gp.package",
+    "map.extractTiles", // Asynchronous ranges: pmtiles_extract_download_matches_the_file below.
 ];
+
+#[test]
+fn pmtiles_extract_reports_source_only_metadata_but_regenerates_extent_and_zooms() {
+    use crate::render::rustgis_tiles::pmtiles::{self, NewArchive, TileType};
+    let files = Files::new();
+    let path = files.path().join("region.pmtiles");
+    let archive = NewArchive {
+        tile_type: TileType::Mvt,
+        gzipped_tiles: false,
+        bounds: [-180., -85., 180., 85.],
+        metadata: json!({"tiles":["https://example.invalid/{z}/{x}/{y}"],"tilestats":{"layerCount":1},"bounds":[-180,-85,180,85],"minzoom":0,"maxzoom":8,"center":[0,0,0],"attribution":"Survey"}),
+    };
+    let bytes = pmtiles::write(vec![(1, 1, 0, vec![42])], &archive).unwrap();
+    let mut s = super::extract_session(Session::new(Project::default()), &super::serve_ranges(bytes).0);
+    let mark = s.notice_mark();
+    s.run("map.extractTiles", &json!({"name":"Atlas","bounds":[0,0,12,45],"minZoom":1,"maxZoom":1,"path":path})).unwrap();
+    let info = pmtiles::read_info_local(path.to_str().unwrap()).unwrap();
+    assert_eq!(info.metadata, json!({"attribution":"Survey"}));
+    assert_eq!((info.bounds, info.min_zoom, info.max_zoom), ([0., 0., 12., 45.], 1, 1));
+    let notices = s.notices_since(mark);
+    let losses: Vec<_> = notices.iter().filter(|n| n.loss().is_some()).collect();
+    assert_eq!(losses.len(), 1);
+    assert_eq!(losses[0].loss(), Some(rustgis_data::loss::LossCode::DroppedPmtilesMetadata));
+    assert!(
+        losses[0].text.contains("region.pmtiles")
+            && losses[0].text.contains("2 metadata fields")
+            && losses[0].text.contains("tiles, tilestats")
+    );
+}
+
+#[test]
+fn pmtiles_extract_download_matches_the_file() {
+    use crate::cmd::gp::extract;
+    use crate::render::rustgis_tiles::pmtiles;
+    let files = Files::new();
+    let (url, sent) = super::serve_ranges(super::extract_fixture());
+    let mut desktop = super::extract_session(Session::new(Project::default()), &url);
+    let params = json!({"name":"Atlas","bounds":[0,0,12,45],"minZoom":1,"maxZoom":1,"path":"east.pmtiles"});
+    let path = files.path().join("east.pmtiles");
+    let file = path.to_str().unwrap();
+    desktop.run("project.saveAs", &json!({"path":files.path().join("atlas.rgis")})).unwrap();
+    let mut args = params.clone();
+    args["minZoom"] = json!(1.0);
+    args["maxZoom"] = json!(1.0);
+    let undo = desktop.undo_depth();
+    let mark = desktop.notice_mark();
+    let answer = desktop.run("map.extractTiles", &args).unwrap();
+    assert_eq!(std::path::Path::new(answer["path"].as_str().unwrap()), path);
+    assert!(desktop.notices_since(mark).iter().all(|n| n.loss().is_none()));
+    assert_eq!(answer["skippedZooms"], json!([]));
+    assert_eq!(desktop.undo_depth(), undo);
+    assert_eq!(answer["tiles"], 1);
+    assert!(sent.load(Ordering::Relaxed) < 32 << 10, "must not download the western tile");
+    let info = pmtiles::read_info_local(file).unwrap();
+    assert_eq!(info.tile_type, pmtiles::TileType::Png);
+    assert_eq!(info.bounds, [0.0, 0.0, 12.0, 45.0]);
+    assert_eq!(info.attribution(), "Survey");
+    let mut web = super::extract_session(Session::new(Project::default()), &url);
+    web.queue_gp_files = true;
+    let pending = web.run("map.extractTiles", &params).unwrap();
+    assert!(web.take_gp_files().is_empty());
+    assert!(web.run("map.extractTiles", &params).is_err());
+    assert!(web.acknowledge_gp_file(pending["download"].as_u64().unwrap(), None).is_err());
+    while extract::progress(&web).is_some() {
+        extract::advance(&mut web, false).unwrap();
+    }
+    let (name, bytes, delivered) = deliver(&mut web, &pending, None);
+    assert_eq!(name, "east.pmtiles");
+    assert_eq!(bytes, std::fs::read(file).unwrap());
+    assert_eq!(delivered.unwrap()["tiles"], 1);
+
+    let mark = web.notice_mark();
+    let mut wider = params.clone();
+    wider["minZoom"] = json!(0);
+    wider["maxZoom"] = json!(3);
+    let pending = web.run("map.extractTiles", &wider).unwrap();
+    while extract::progress(&web).is_some() {
+        extract::advance(&mut web, false).unwrap();
+    }
+    let (_, bytes, delivered) = deliver(&mut web, &pending, None);
+    assert_eq!(bytes, std::fs::read(file).unwrap());
+    assert_eq!(delivered.unwrap()["skippedZooms"], json!([0, 2, 3]));
+    let notices = web.notices_since(mark);
+    let losses: Vec<_> = notices.iter().filter(|n| n.loss().is_some()).collect();
+    assert_eq!(losses.len(), 1);
+    assert_eq!(losses[0].loss(), Some(rustgis_data::loss::LossCode::DroppedPmtilesZooms));
+    assert!(losses[0].text.contains("east.pmtiles") && losses[0].text.contains("[0, 2, 3]"));
+    web.run("map.extractTiles", &params).unwrap();
+    assert!(extract::advance(&mut web, true).unwrap_err().contains("cancelled"));
+    assert!(web.take_gp_files().is_empty());
+    assert_eq!(web.waiting_download_count(), 0);
+    web.download_cap = Some(8);
+    web.run("map.extractTiles", &params).unwrap();
+    let error = loop {
+        if let Err(e) = extract::advance(&mut web, false) {
+            break e;
+        }
+        assert!(extract::progress(&web).is_some());
+    };
+    assert!(error.contains("smaller"), "{error}");
+    assert!(web.take_gp_files().is_empty());
+}
+
+#[test]
+fn pmtiles_extract_refuses_file_urls_before_requesting_the_archive() {
+    let (url, requests) = super::serve_ranged_files(vec![("/world.pmtiles".into(), super::extract_fixture())]);
+    let mut s = super::extract_session(Session::new(Project::default()), &url);
+    for path in ["file:///maps/a.pmtiles", "FiLe:/maps/a.pmtiles"] {
+        let args = json!({"index":0,"bounds":[0,0,12,45],"minZoom":1,"maxZoom":1,"path":path});
+        let error = s.run("map.extractTiles", &args).unwrap_err();
+        assert!(requests.lock().unwrap().is_empty(), "{path} reached the server");
+        assert!(error.contains("plain filesystem path") && error.contains("file:"), "{error}");
+    }
+}
+
+/// Every command that writes a file refuses a `file:` URL for it, in the same words and before it
+/// does anything (#6330).
+#[test]
+fn commands_that_write_a_file_refuse_a_file_url() {
+    use crate::policy::{AgentAccess, Call, Effect, Effects, Outcome, Revocation, Scope};
+    struct Live;
+    impl Revocation for Live {
+        fn allows(&self, _: Effects) -> bool {
+            true
+        }
+    }
+    let files = Files::new();
+    let good = files.path().join("saved.rgis");
+    let mut s = Session::new(crate::sample::world_project());
+    let layer = s.map().layers[0].name.clone();
+    let said = "give a plain filesystem path for the output, not a file: URL";
+    let urls = ["file:///maps/a.gpkg", "FiLe:/maps/a.gpkg", " file://maps/a.gpkg"];
+    let extra_path_commands =
+        ["project.save", "project.saveAs", "project.sessionScript", "gp.historyCode", "gp.historyScript", "stac.exportScript"];
+    for command in [
+        "share.exportLayer",
+        "share.exportMap",
+        "share.export3d",
+        "layout.export",
+        "project.save",
+        "project.saveAs",
+        "project.package",
+        "project.saveTemplate",
+        "project.sessionScript",
+        "gp.historyCode",
+        "gp.historyScript",
+        "stac.exportScript",
+        "layer.save",
+        "map.save",
+        "map.package",
+        "map.extractTiles",
+        "data.convert",
+        "raster.mosaic",
+    ] {
+        for url in urls {
+            let error = s.run(command, &json!({"layer": layer, "path": url})).unwrap_err();
+            assert_eq!(error, said, "{command} {url}");
+        }
+    }
+    for (command, key) in [("layout.publication", "coverage"), ("stac.download", "folder")] {
+        for url in urls {
+            let error = s.run(command, &json!({key: url})).unwrap_err();
+            assert_eq!(error, said, "{command} {url}");
+        }
+    }
+    // Every writer in the shared destination list, plus the separate path writers and `snapshot`,
+    // is refused at admission before command execution.
+    let scope = Scope::agent(AgentAccess::CliYes, false, "cli", None, std::sync::Arc::new(Live));
+    for command in crate::cmd::exports::AT_PATH.iter().copied().chain(extra_path_commands) {
+        for url in urls {
+            let call = Call::command(command, json!({"path": url}));
+            match s.review(&scope, &call) {
+                Outcome::Refused(error) => assert_eq!(error, said, "{command} {url}"),
+                Outcome::Allowed | Outcome::NeedsApproval(_) => panic!("{command} {url} was not refused"),
+            }
+        }
+    }
+    for url in urls {
+        let call = Call::adapter("snapshot", Effects::NONE.with(Effect::Files), json!({"save_path": url}));
+        match s.review(&scope, &call) {
+            Outcome::Refused(error) => assert_eq!(error, said, "snapshot {url}"),
+            Outcome::Allowed | Outcome::NeedsApproval(_) => panic!("snapshot {url} was not refused"),
+        }
+    }
+    assert!(matches!(
+        s.review(&scope, &Call::adapter("snapshot", Effects::NONE.with(Effect::Files), json!({"save_path": files.path().join("map.png")}))),
+        Outcome::Allowed
+    ));
+    assert!(matches!(s.review(&scope, &Call::adapter("snapshot", Effects::NONE, json!({}))), Outcome::Allowed));
+    let tool =
+        json!({"tool": "vectorToPmtiles", "params": {"input": layer, "minZoom": 0, "maxZoom": 0, "output": "file:///maps/a.pmtiles"}});
+    assert_eq!(s.run("gp.run", &tool).unwrap_err(), said);
+    // Reading from one is as before, and a plain path is written.
+    let read = s.run("layer.addData", &json!({"path": "file:///no/such.geojson"})).unwrap_err();
+    assert_ne!(read, said);
+    s.run("project.saveAs", &json!({"path": good})).unwrap();
+    assert!(good.is_file());
+    s.run("project.save", &json!({})).unwrap();
+}
+
+/// A place that can't be written is refused before the archive is asked for a tile (#6330).
+#[test]
+fn pmtiles_extract_looks_at_the_output_folder_first() {
+    let files = Files::new();
+    let (url, requests) = super::serve_ranged_files(vec![("/world.pmtiles".into(), super::extract_fixture())]);
+    let mut s = super::extract_session(Session::new(Project::default()), &url);
+    let mut run = |path: &str| {
+        let args = json!({"index":0,"bounds":[0,0,12,45],"minZoom":1,"maxZoom":1,"path":path});
+        let error = s.run("map.extractTiles", &args).unwrap_err();
+        assert!(requests.lock().unwrap().is_empty(), "{path} reached the server");
+        error
+    };
+    let missing = files.path().join("no such folder").join("t.pmtiles");
+    let error = run(missing.to_str().unwrap());
+    assert!(error.contains("folder"), "{error}");
+    let regular_file = files.path().join("notes.txt");
+    std::fs::write(&regular_file, "text").unwrap();
+    let under_file = regular_file.join("t.pmtiles");
+    let error = run(under_file.to_str().unwrap());
+    assert!(error.contains("folder"), "{error}");
+    let elsewhere = if cfg!(windows) { ["/maps/t.pmtiles", "\\maps\\t.pmtiles"] } else { ["C:\\maps\\t.pmtiles", "C:/maps/t.pmtiles"] };
+    for path in elsewhere {
+        let error = run(path);
+        assert!(error.contains("full path on this computer"), "{path}: {error}");
+        assert!(!std::path::Path::new(path).exists(), "{path}");
+    }
+}
+
+#[test]
+fn pmtiles_extract_refuses_invalid_or_incomplete_requests_without_replacing_a_file() {
+    let files = Files::new();
+    let path = files.path().join("mine.pmtiles");
+    std::fs::write(&path, "original").unwrap();
+    let (url, sent) = super::serve_ranges(super::extract_fixture());
+    let mut s = super::extract_session(Session::new(Project::default()), &url);
+    let p = json!({"index":0,"bounds":[0,0,12,45],"minZoom":1,"maxZoom":1,"path":path});
+    for (key, bad) in [
+        ("bounds", json!([170, 0, -170, 10])),
+        ("bounds", json!([0, 86, 10, 89])),
+        ("bounds", json!([0, 0, 0, 1])),
+        ("minZoom", json!(2)),
+        ("minZoom", json!(-1.0)),
+        ("minZoom", json!(0.5)),
+        ("maxZoom", json!(1.5)),
+        ("maxZoom", json!(25.0)),
+        ("maxZoom", json!(24)),
+        ("path", json!("not.png")),
+        ("path", json!(url::Url::from_file_path(&path).unwrap().as_str())),
+    ] {
+        let mut args = p.clone();
+        args[key] = bad;
+        assert!(s.run("map.extractTiles", &args).is_err(), "{args}");
+    }
+    // The archive another layer of the map draws from.
+    let open = files.path().join("open.pmtiles");
+    std::fs::write(&open, super::extract_fixture()).unwrap();
+    s.run("map.addTiles", &json!({"id":"local","name":"Local","url":open})).unwrap();
+    let mut args = p.clone();
+    args["index"] = json!(null);
+    args["name"] = json!("Atlas");
+    args["path"] = json!(open);
+    let error = s.run("map.extractTiles", &args).unwrap_err();
+    assert!(error.contains("the archive of tile layer 'Local'"), "{error}");
+    assert_eq!(std::fs::read(&open).unwrap(), super::extract_fixture());
+    assert_eq!(sent.load(Ordering::Relaxed), 0);
+    let mut data = super::extract_fixture();
+    data.pop();
+    let mut cut = super::extract_session(Session::new(Project::default()), &super::serve_ranges(data).0);
+    assert!(cut.run("map.extractTiles", &p).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"original");
+}
 
 /// The declared background exports these tests list.
 fn declared_exports() -> impl Iterator<Item = &'static str> {

@@ -556,7 +556,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   Commands also add a section over the ground (#5194): `"direction":"line"` with `"from"` and
   `"to"` (`[longitude, latitude]`), or `"direction":"path"` with `"layer"` (a line layer of the
   frame's map) and `"where"` (matching one feature):
-  `layout.addElement={"kind":"section","direction":"path","layer":"Ridges","where":"name = 'A'"}`.
+  `layout.addElement={"kind":"section","direction":"path","layer":"Ridges","where":"name = 'A'"}`;
+  or with `"points"`, the line's own `[longitude, latitude]` vertices.
   It runs straight in longitude/latitude between its places, and a path keeps a copy of the
   feature's vertices (up to 10,000), which editing the layer doesn't change. It is drawn only
   when all of it is inside the frame, and isn't dragged. Its two names are placed whole inside the
@@ -607,6 +608,15 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   draws there count (its definition query, filters and classes switched off), the layer shown or
   not. `"labels": true` writes each part's label where it fits: the value of `"field"`, by default
   the class's label in the legend. `"fills": null` removes them.
+  `"highlight": {"from": 2.5, "to": 4, "label": "Fault zone"}` marks the stretch between two
+  distances in km from the section's A end: its own colour (`"color"`, a translucent orange by
+  default) under the curve and on it, and the label over it. A stretch past the section's end is
+  drawn to the end or not at all, and a label with no room is left out; notices say each.
+  `"highlight": null` removes it. The frame's section line isn't marked.
+  The **Profile** pane's **Add to Layout** button puts the line it has profiled on a layout (the one
+  open, or one picked), on a frame of the map being shown: a path section of the line's vertices and
+  its profile under the frame, or over the frame's lower part where the page has no room under it (kept on the page, so it covers more of a short frame).
+  Both are added in one undo step. With imperial measurement units the profile's distances are in feet, or miles from 1 mile.
   The axes' numbers take the layout's decimal mark and have their thousands apart.
   `layout.update` changes them, the frame aside:
   `layout.update={"element":7,"section":"B","thickness":40,"min":null}`.
@@ -808,7 +818,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     adds columns first. Under a fit, **Text size** is the size the text shrinks from. **Columns**
     is the fewest columns a fit that adds columns starts at; under **Shrink the text** the rows are
     laid in exactly the columns set. Both stay settable. The title keeps its size, and point
-    symbols keep the size the map draws them at (a row is never shorter than its symbol), but a web
+    symbols keep the size the map draws them at (a row is never shorter than its symbol) unless
+    **Point symbols** (below) has them follow the text, but a web
     layer's legend picture and the length and height of line and polygon swatches shrink with the
     text. A fitted legend is drawn just as a manual one of the size and columns it fitted to, in
     the layout view and every export, and it fits itself again on every draw, so when the map's
@@ -825,8 +836,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     as one block: the markers one inside another, the largest first, on a common base, each with a
     thin line from its top to its value. A marker that shows and has no
     outline (each such mark of a stack of markers) gets a thin one in the legend's ink. The markers
-    keep the size the map draws them at, and the block is never split between columns. Class rows
-    stay as rows.
+    keep the size the map draws them at, unless scaled (**Point symbols**, below), and the block is
+    never split between columns. Class rows stay as rows.
   - **Wrapped names and labels** (`"wrapWidth"`: 5 to 2000 mm; 0, the default, for none): a layer
     name or class label wider than this is broken into lines, at spaces and inside a longer word.
     Its row grows by them, its patch beside the first one, and the legend's columns, its fit and its
@@ -853,13 +864,32 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     `layout.update {"element": 3, "linePatch": "straight"}`. It also draws the rows whose patch
     (**Patches**, below) is a `"line"`. Rows keep their height and columns their width. `null` gives
     the zigzag back.
+  - **Point symbols** (`"pointSymbols"`: `"map"` or `"text"`; the map's size unless set) and **Point
+    scale** (`"pointScale"`, 0.5 to 4, 1 unless set; in percent in the Format pane): how large the
+    legend draws every point layer's symbols, nested sizes too. `"map"` keeps the size the map draws
+    them at; `"text"` multiplies it by the text size over 9 points, so on a poster the symbols grow
+    with the text: `layout.update {"element": 3, "textSize": 24, "pointSymbols": "text"}`. Under a
+    fit it is the size the text shrinks to. The point scale multiplies either. The whole symbol
+    grows, its outline too, and so do its row and the column of symbols, up to 2048 points. A legend
+    of sizes no longer matches the map when they aren't drawn at its size. `null` gives each its
+    default back.
+  - **Row spacing** (`"rowGap"`, 0.5 to 3, 1 unless set; in percent in the Format pane): how far
+    apart the rows of layers and classes are. At 2 a plain row is twice as tall, and a taller one
+    (a large symbol, a broken name) has as much more space round it; below 1 rows come closer, but
+    stop where their texts or the ink of their symbols would touch. With the usual symbols and Segoe
+    UI, a layer's row stops at about 95 percent of its height and a class's at about 90, so lower
+    values change nothing more; a name broken into lines stays as far from the next as its lines are
+    from each other. A block of nested sizes or a heat map's bar takes
+    the space round it, not inside, and never less than now. The title, headings, names over
+    classes, web layers' legend pictures and the gap between columns don't change. The columns, the
+    fit and the cut-off notice count the new heights. `null` gives the usual back.
   - **Patch size** (`"patchWidth"` 4 to 100 and `"patchHeight"` 3 to 100, in points at the default
     text size; 16 and 9 unless set; **Patch width** and **Patch height** in the Format pane):
     how wide and how tall the patch of a line or polygon row, or of a classified raster's class, is.
     They grow and shrink with the legend's text size, as its rows do. A taller patch makes the
     rows of lines, polygons and raster classes taller (a row is never shorter than the default's), and a wider one
     widens the column of patches, so the labels stay lined up. A point symbol keeps the size the
-    map draws it at, and its column is as wide as the wider of it and the patch; a layer's name
+    map draws it at unless **Point symbols** (above) scales it, and its column is as wide as the wider of it and the patch; a layer's name
     and a web layer's legend picture don't change, and a nested block keeps its marker sizes, though its
     markers and labels move with the widened column. The column is as wide as the patch even for a
     legend of point layers only, which draws no patch: the width is the legend's, so it leaves that
@@ -1070,12 +1100,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     or the legend's edge begins, so it doesn't cover its label, another column or what lies past
     the legend). A
     point symbol keeps the size the map draws it at, its row growing only when the symbol needs it,
-    so a legend of proportional symbols still matches the map. `"textSize": null` gives the default
+    so a legend of proportional symbols still matches the map, unless `"pointSymbols"` is `"text"`
+    or `"pointScale"` isn't 1.
+    `"textSize": null` gives the default
     back. A size its box no longer holds says what the legend loses, and so does a box made too
     small for a legend with a size of its own (see Columns for when a legend says so).
   - **Point symbols**: a point layer's symbol is drawn as the map draws it: its marker or the
     stacked marks of its class or layer, its size and outline, the transparency of the layer and
-    its groups, and its reference scale at the frame's scale, unturned. A row has one symbol, so
+    its groups, and its reference scale at the frame's scale, unturned, at that size unless scaled (above). A row has one symbol, so
     it leaves out what changes from feature to feature (a symbol by expression, a marker's
     rotation by a field), and it doesn't take the layer's blend mode. The row and the column of
     symbols grow to hold a large one, up to 2048 points, past which the symbol is cut. A legend
@@ -1145,7 +1177,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     above 1, `"columnBreaks"` and the fits that add columns are refused beside it, and checking it
     in Format takes them off in the same step. A row wider than the box closes up, as columns do;
     **Shrink the text** (`"adjustSize"`) makes the text smaller, down to 4 points, to fit it. Point
-    symbols keep their size, so a row can still be wider than the box, which is then said.
+    symbols keep their size unless they follow the text, so a row can still be wider than the box,
+    which is then said.
   - **Labels**: a legend can show a layer under a label instead of its name, so a layer named for
     a plugin or a script (`BrasilData: Setores censitários 2022 (MG)`, `setores_mg_2022_clip`)
     reads well on the page while it keeps its name everywhere else. Scripts give
@@ -1799,7 +1832,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   A PDF keeps the page as vectors: text, shapes, surrounds and map frames (their features, labels
   and grids, turned with the frame) stay sharp at any zoom or print size, and linear and radial
   gradient fills are PDF gradients. What is pixels by nature is a picture in it at the export's
-  `dpi`, keeping its layer's opacity and blend mode: rasters, web tile layers, pictures, legend
+  `dpi`, keeping its layer's opacity and blend mode (Additive as Screen, which the export says): rasters, web tile layers, pictures, legend
   images from map services, a masked layer, and a frame that is tilted, on the globe or with view
   effects. Hatch and dot fills, shapeburst fills, and sweeping, repeating or reflected gradients
   are pictures cut to their shape. The `dpi` also sets how fine the vectors' detail is kept, as a

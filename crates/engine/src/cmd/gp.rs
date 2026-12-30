@@ -13,6 +13,8 @@ use super::{need_layers, ps};
 use crate::project_log::now_ms;
 use crate::{CmdResult, CommandSpec as C, GpRecord, OnACopy, Session};
 
+pub mod extract;
+
 pub fn commands() -> Vec<C> {
     vec![
         C::new("gp.run", "Run Tool", "Analyze › Geoprocessing", run).roles(&[crate::ParamRole { key: "params", role: crate::Role::ToolParams }]).effects(crate::policy::Effects::NONE).on_a_copy(OnACopy::UnlessItTouchesFiles).params(r#"{"tool": tool id, "params": {...} (a layer by name; a standalone table by name or id)}"#),
@@ -2448,7 +2450,8 @@ fn gather_inputs(snap: &Snapshot<'_>, spec: Option<&rustgis_analysis::ToolSpec>,
 }
 
 /// A tool given `"selectedOnly": false` (Check Geometry's, as Needs attention's Check again runs
-/// it): its input's selection set aside in the run's copy of the map, so the rows the run gives it
+/// it, or Export Features'): its input's selection set aside in the run's copy of the map and
+/// tables, so the rows the run gives it
 /// ([`Inputs::query_rows`](rustgis_analysis::Inputs::query_rows)) are those the layer's definition
 /// query keeps, never the selection's, which the engine reads into one list with the query. The
 /// tool reads `selectedOnly` itself. The value is read as the tool reads it (`"false"` is false);
@@ -2459,11 +2462,21 @@ fn without_selection<'a>(mut snap: Snapshot<'a>, spec: Option<&rustgis_analysis:
     let whole =
         spec.filter(takes).and_then(|t| rustgis_analysis::resolve_params(t, params).ok()).and_then(|p| p.get("selectedOnly")?.as_bool())
             == Some(false);
-    let input = params.get("input").and_then(Value::as_str);
-    let Some(name) = input.filter(|_| whole && declares_layer(spec, "input")) else { return snap };
-    let Some(id) = snap.map.layer_by_name(name).filter(|l| !l.selection.is_empty()).map(|l| l.id) else { return snap };
-    if let Some(layer) = snap.map.to_mut().layer_mut(id) {
-        layer.selection.clear();
+    let Some(input) = params.get("input").filter(|_| whole && declares_layer(spec, "input")) else { return snap };
+    // A name is a layer's, else a standalone table's; a number is a table's id.
+    let layer = input.as_str().and_then(|name| snap.map.layer_by_name(name));
+    if let Some((id, selected)) = layer.map(|l| (l.id, l.selected_count() > 0)) {
+        if selected && let Some(layer) = snap.map.to_mut().layer_mut(id) {
+            layer.clear_selection();
+        }
+        return snap;
+    }
+    let table = match input.as_str() {
+        Some(name) => crate::project::find_table(&snap.tables, name),
+        None => snap.tables.iter().position(|t| input.as_u64() == Some(u64::from(t.id))),
+    };
+    if let Some(i) = table.filter(|i| !snap.tables[*i].selection.is_empty()) {
+        snap.tables.to_mut()[i].selection.clear();
     }
     snap
 }
@@ -5020,7 +5033,8 @@ impl Inputs for MapInputs<'_> {
     /// had the selection set aside before its rows were read ([`without_selection`]), so these are
     /// what the definition query (and an environment extent) keeps.
     fn query_rows(&self, layer: &str) -> &[usize] {
-        let Some(l) = self.snap.map.layer_by_name(layer) else { return &[] };
+        // A standalone table's selection was set aside the same way.
+        let Some(l) = self.snap.map.layer_by_name(layer) else { return self.selection(layer) };
         self.rows.get(&l.name.to_ascii_lowercase()).map_or(&[], Vec::as_slice)
     }
     fn projection_name(&self) -> Option<String> {
@@ -6468,7 +6482,7 @@ pub(crate) struct PendingFile {
 impl PendingFile {
     /// Whether an export command made it ([`queue_export`]).
     pub(crate) fn is_export(&self) -> bool {
-        matches!(self.from, Delivery::Export(_))
+        !matches!(self.from, Delivery::Tool { .. })
     }
 }
 
@@ -6478,6 +6492,8 @@ enum Delivery {
     Tool { record: Box<GpRecord>, losses: Vec<LossMessage> },
     /// What the export says and does once its file is out, its bytes moved to the queue.
     Export(Box<super::exports::Wrote>),
+    /// The download has an identity but still needs more ranges.
+    Extract(Box<extract::Job>),
 }
 
 /// Queues a tool's file output for download under the name its `output` parameter gives (a name,
@@ -6568,7 +6584,7 @@ fn file_delivered(s: &mut Session, p: &Value) -> CmdResult {
     let id = p.get("id").and_then(Value::as_u64).ok_or("id is required")?;
     let i = s.file_outputs.iter().position(|f| f.id == id).ok_or("no pending file with that id")?;
     s.gp_file_owner(&s.file_outputs[i].continuation)?;
-    if s.file_outputs[i].bytes.is_some() {
+    if s.file_outputs[i].bytes.is_some() || matches!(s.file_outputs[i].from, Delivery::Extract(_)) {
         return Err("the file has not been handed to the download service".into());
     }
     let file = s.file_outputs.remove(i);
@@ -6578,6 +6594,7 @@ fn file_delivered(s: &mut Session, p: &Value) -> CmdResult {
     }
     let (mut record, losses) = match file.from {
         Delivery::Tool { record, losses } => (*record, losses),
+        Delivery::Extract(_) => return Err("PMTiles extraction is still running".into()),
         Delivery::Export(wrote) => {
             // An export leaves the project as it is: no Undo step for finishing one.
             s.request_only = true;
@@ -13058,7 +13075,7 @@ mod env_extent_tests {
         for (declared, left) in [(&TEXT, 1), (&LAYER, 0)] {
             let spec = ToolSpec { id: "plugin.demo", name: "Demo", toolbox: "Plugins", summary: "", params: declared, run: dummy };
             let snap = without_selection(Snapshot::of(&s), Some(&spec), &params);
-            assert_eq!(snap.map.layer_by_name("A").unwrap().selection.len(), left);
+            assert_eq!(snap.map.layer_by_name("A").unwrap().selected_count(), left);
         }
     }
 

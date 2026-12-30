@@ -26,25 +26,24 @@ pub(super) fn swatch(
     scale: f64,
     room: (f32, PatchSize, (f32, f32)),
 ) {
-    swatch_as(pm, cell, (l, l.geometry_type()), sym, opacity, scale, room);
+    swatch_as(pm, cell, (l, l.geometry_type()), sym, opacity, l.size_factor(scale), room);
 }
 
 /// [`swatch`] drawn as a feature of the shape `gt`, which a legend's own patch can give a line or
-/// polygon layer's row (#3735).
+/// polygon layer's row (#3735), at `k` times its symbol's size ([`LegendOptions::size_factor`]).
 pub(super) fn swatch_as(
     pm: &mut Canvas,
     (x, y, w, h): (f32, f32, f32, f32),
     (l, gt): (&rustgis_map::Layer, GeometryType),
     (s, strokes, fills): (&rustgis_map::Symbol, &[rustgis_map::LineStroke], &[rustgis_map::fills::FillLayer]),
     opacity: f32,
-    scale: f64,
+    k: f32,
     (ppp, across, (lead, gap)): (f32, PatchSize, (f32, f32)),
 ) {
     // A layer of no opacity shows nothing, so it needs no picture and says nothing.
     if opacity <= 0.0 || opacity.is_nan() {
         return;
     }
-    let k = l.size_factor(scale);
     // A line drawn as a box has its strokes on the box's edge.
     let edge = if gt == GeometryType::Polygon && l.geometry_type() == GeometryType::Polyline {
         in_levels(l, strokes)
@@ -684,7 +683,12 @@ pub(super) fn flat_swatch(
     for st in edge {
         let (c, w) = st.resolve(s);
         let mut stroke = crate::line_stroke(st, (w * at.1).max(crate::MIN_STROKE_PX));
-        stroke.dash = st.dash.and_then(|d| crate::dash_steps(&d, at.1, &p)).and_then(|steps| tiny_skia::StrokeDash::new(steps, 0.0));
+        let steps = st.dash.and_then(|d| crate::dash_steps(&d, at.1, &p));
+        if let Some(g) = st.fade().filter(|g| g.from != g.to) {
+            crate::line_gradient::draw(pm, &crate::line_gradient::Along::of_path(&p), g, &stroke, steps.as_deref(), 0.0);
+            continue;
+        }
+        stroke.dash = steps.and_then(|steps| tiny_skia::StrokeDash::new(steps, 0.0));
         pm.stroke_path(&p, &paint(c, 1.0), &stroke, Transform::identity(), None);
     }
 }
