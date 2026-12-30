@@ -3184,6 +3184,55 @@ fn last_in_sight(near: Coord, far: Coord, see: impl Fn(Coord) -> Option<(f64, f6
 /// The arrow keys, in the order their owners are listed.
 const ARROWS: [egui::Key; 4] = [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown];
 
+/// Whether two ends of a line's parts on the screen meet, to within rounding.
+fn ends_meet(a: (f64, f64), b: (f64, f64)) -> bool {
+    (b.0 - a.0).hypot(b.1 - a.1) < 0.01
+}
+
+/// Whether an arrow's step from `here` to `on` is no jump: along one of the line's parts, or to one joined to it near
+/// the label, straight or by other parts there, such as a spur where the two meet. `reach`: the longest step.
+fn joined(parts: &[Vec<(f64, f64)>], here: &OnLine, on: &OnLine, reach: f64) -> bool {
+    if on.part == here.part {
+        return true;
+    }
+    let Some((from, to)) = parts.get(here.part).zip(parts.get(on.part)) else { return false };
+    let apart = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
+    let ends = |part: &Vec<(f64, f64)>| [part.first().copied(), part.last().copied()].into_iter().flatten();
+    // The other parts' ends near the label, by squares as wide as ends that meet can be apart: a line may have
+    // thousands there, zoomed far out.
+    let square = |p: (f64, f64)| ((p.0 / 0.01).floor() as i64, (p.1 / 0.01).floor() as i64);
+    let mut left: std::collections::HashMap<(i64, i64), Vec<((f64, f64), usize)>> = Default::default();
+    for (i, part) in parts.iter().enumerate().filter(|(i, _)| *i != here.part && *i != on.part) {
+        for end in ends(part).filter(|end| apart(here.point, *end) < 2.0 * reach + 0.01) {
+            left.entry(square(end)).or_default().push((end, i));
+        }
+    }
+    let close = apart(here.point, on.point) <= reach;
+    let mut joints: Vec<(f64, f64)> = ends(from).collect();
+    while let Some(joint) = joints.pop() {
+        let near = apart(here.point, joint);
+        if near > 2.0 * reach {
+            continue;
+        }
+        if ends(to).any(|end| ends_meet(end, joint)) && (close || near.max(apart(joint, on.point)) <= reach) {
+            return true;
+        }
+        // Each end met leads on to its part's ends, once.
+        let (x, y) = square(joint);
+        for at in (x - 1..=x + 1).flat_map(|x| (y - 1..=y + 1).map(move |y| (x, y))) {
+            let Some(there) = left.get_mut(&at) else { continue };
+            there.retain(|&(end, i)| {
+                let met = ends_meet(end, joint);
+                if met {
+                    joints.extend(parts.get(i).into_iter().flat_map(ends));
+                }
+                !met
+            });
+        }
+    }
+    false
+}
+
 /// The arrow keys, with the Move Label tool: the label last slid, while it is in view, moves a quarter
 /// of its text's height along its line, the way of the arrow. Whether the arrows are its: the map
 /// then stays. `owns` says which of `ARROWS` are the map's, as [`crate::inuse::held_in`] has them.
@@ -3219,43 +3268,14 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     let parts = labelled.on_screen(app, rect);
     let length: f64 = parts.iter().flat_map(|p| p.iter().zip(p.iter().skip(1))).map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1)).sum();
     let step = f64::from(size) * 1.33 / 4.0;
-    // How far apart two places on the screen are, and whether ends there meet, to within rounding.
-    let apart = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
-    let meet = |a, b| apart(a, b) < 0.01;
     // Round a loop's start; any other line's label stops at its ends.
-    let looped = matches!(parts.as_slice(), [part] if part.first().zip(part.last()).is_some_and(|(a, b)| meet(*a, *b)));
+    let looped = matches!(parts.as_slice(), [part] if part.first().zip(part.last()).is_some_and(|(a, b)| ends_meet(*a, *b)));
     let there = |share: f64| share_on_line(&parts, if looped && !(0.0..=1.0).contains(&share) { share.rem_euclid(1.0) } else { share });
     let Some(here) = labelled.place_of(app, rect, &parts, &kept) else { return true };
-    // Whether a step is no jump: along one part, or to one joined to it near the label, straight or by other parts
-    // there, such as a spur where the two meet.
-    let reach = step * 1.01;
-    let ends = |part: &Vec<(f64, f64)>| [part.first().copied(), part.last().copied()].into_iter().flatten();
-    let joined = |on: &OnLine| {
-        let mut seen = vec![here.part];
-        let mut joints: Vec<(f64, f64)> = parts.get(here.part).into_iter().flat_map(ends).collect();
-        while let Some(joint) = joints.pop() {
-            let near = apart(here.point, joint);
-            if near > 2.0 * reach {
-                continue;
-            }
-            for (i, part) in parts.iter().enumerate() {
-                if seen.contains(&i) || !ends(part).any(|end| meet(end, joint)) {
-                    continue;
-                }
-                if i != on.part {
-                    seen.push(i);
-                    joints.extend(ends(part));
-                } else if apart(here.point, on.point) <= reach || near.max(apart(joint, on.point)) <= reach {
-                    return true;
-                }
-            }
-        }
-        on.part == here.part
-    };
     // How far the arrow's way each step takes it: none over a gap between the line's parts.
     let gain = |on: OnLine| {
         let (east, south) = (on.point.0 - here.point.0, on.point.1 - here.point.1);
-        joined(&on).then_some((east * dx + south * dy, on))
+        joined(&parts, &here, &on, step * 1.01).then_some((east * dx + south * dy, on))
     };
     let steps = [-step, step].into_iter().filter_map(|d| gain(there(here.share + d / length)?));
     // An arrow square to the line, or past where it turns back, moves it neither way.
