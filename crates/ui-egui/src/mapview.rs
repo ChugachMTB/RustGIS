@@ -3120,6 +3120,17 @@ impl LabelledLine {
             at.x += turn;
             ahead.x += 360.0 * ((at.x - ahead.x) / 360.0).round();
         }
+        // (At a projection's edge, rounding can put it on the map's other side: then it is just short of the edge.)
+        if matches!(app.session.map().projection, Projection::Custom(_)) {
+            let there = |d: f64| {
+                let (x, y) = (point.0 + d * way.0, point.1 + d * way.1);
+                let c = ground(x, y)?;
+                let c = Coord::new(c.x + rustgis_engine::render::turn_to_line(&self.parts, c).unwrap_or(0.0), c.y);
+                let drawn = lonlat_to_screen(app, rect, c)? - rect.min;
+                ((drawn - vec2(x as f32, y as f32)).length() < 1.0).then_some(c)
+            };
+            at = [0.0, -0.01, 0.01].into_iter().find_map(there).unwrap_or(at);
+        }
         let seen: rustgis_engine::render::Seen<'_> = &|part| part_on_screen(app, rect, part);
         let share = rustgis_engine::render::share_on_ground(&self.parts, at, ahead, along, uneven(app).then_some(seen));
         Some((at, share.unwrap_or(along)))
@@ -3139,7 +3150,7 @@ fn uneven(app: &RustGisApp) -> bool {
 }
 
 /// The runs of a line's part as the map shows them (from the view's corner), cut where they go out of sight:
-/// over the globe's edge, or behind a tilted view's camera.
+/// over the globe's edge, behind a tilted view's camera, or at a projection's edge.
 fn part_on_screen(app: &RustGisApp, rect: Rect, part: &[Coord]) -> Vec<Vec<(f64, f64)>> {
     if let Some(g) = &globe(app, rect) {
         return rustgis_engine::render::globe_line_on_screen(g, part);
@@ -3148,10 +3159,11 @@ fn part_on_screen(app: &RustGisApp, rect: Rect, part: &[Coord]) -> Vec<Vec<(f64,
     let (w, h) = (f64::from(rect.width()), f64::from(rect.height()));
     let see = |c: Coord| map.camera.try_to_screen(c, w, h).filter(|(x, y)| x.is_finite() && y.is_finite());
     let mut runs = Vec::new();
-    let part: Vec<Option<Coord>> = part.iter().map(|c| map.to_map(*c)).collect();
-    for run in part.split(Option::is_none) {
+    // (Cut as the map cuts what it draws; a place the projection can't show is NaN.)
+    let Geometry::Line(pieces) = map.flat().project(&Geometry::Line(vec![part.to_vec()])) else { return runs };
+    for run in pieces.iter().flat_map(|piece| piece.split(|c| c.x.is_nan())) {
         let (mut on, mut last): (Vec<(f64, f64)>, Option<(Coord, bool)>) = (Vec::new(), None);
-        for c in run.iter().flatten().copied() {
+        for c in run.iter().copied() {
             let at = see(c);
             match last {
                 Some((was, false)) if at.is_some() => on.extend(last_in_sight(c, was, see)),
@@ -11870,6 +11882,78 @@ mod tests {
             }
         }
         assert!(stuck.is_empty(), "{stuck:#?}");
+    }
+
+    /// Where a projection's edge cuts a line, a label slid along either piece is kept on the line, dropped at the
+    /// piece's end or short of it, is drawn there, and moves by the arrow keys as far as the edge.
+    #[test]
+    fn a_label_slides_along_a_line_its_maps_edge_cuts() {
+        let robinson = json!({"type": "robinson"});
+        let turned = json!({"type": "robinson +lon_0=180"});
+        let over_180 = [[170.0, 10.0], [175.0, 11.0], [180.0, 12.0], [185.0, 13.0], [190.0, 14.0]];
+        let back_over_180 = over_180.map(|[x, y]| [x - 360.0, y]);
+        let over_0 = [[-10.0, 50.0], [-5.0, 51.0], [1.0, 52.0], [5.0, 53.0]];
+        let mut wrong = Vec::new();
+        for (projection, line, edge) in
+            [(&robinson, &over_180[..], 180.0), (&robinson, &back_over_180[..], -180.0), (&turned, &over_0[..], 0.0)]
+        {
+            let (first, last) = (line[0][0], line[line.len() - 1][0]);
+            for (along, by) in
+                [(0.3, -10.0), (0.3, 10.0), (0.3, -300.0), (0.3, 300.0), (0.8, -10.0), (0.8, 10.0), (0.8, -300.0), (0.8, 300.0)]
+            {
+                let mut h = trail_harness(line);
+                h.state_mut().run("map.projection", projection.clone()).unwrap();
+                h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
+                let at = ridge_moved(&h).unwrap().at;
+                let center = h.state().session.map().to_map(Coord::new(at[0], at[1])).unwrap();
+                h.state_mut().session.map_mut().camera = Camera::new(center, 25_000.0);
+                h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
+                ridge(&mut h);
+                let was = selection_screen(&h, at).x;
+                drag_ridge(&mut h, vec2(by, 0.0), egui::Modifiers::NONE);
+                // The ends of the piece it is on.
+                let piece = if along < 0.5 { [first, edge] } else { [edge, last] };
+                let mut check = |h: &mut TestUi<'_>, how: &str| {
+                    let m = ridge_moved(h).unwrap();
+                    let (x, y) = (m.at[0], m.at[1]);
+                    let on = line.windows(2).find(|w| (w[0][0] - 1e-4..=w[1][0] + 1e-4).contains(&x));
+                    let off = on.map(|w| y - w[0][1] - (w[1][1] - w[0][1]) * (x - w[0][0]) / (w[1][0] - w[0][0]));
+                    let share = (x - first) / (last - first);
+                    let place = selection_screen(h, m.at);
+                    let label = ridge(h);
+                    if off.is_none_or(|off| off.abs() > 0.05)
+                        || x < piece[0] - 1e-4
+                        || x > piece[1] + 1e-4
+                        || (m.line.unwrap().along - share).abs() > 0.01
+                        || (label - place).length() > 60.0
+                    {
+                        wrong.push(format!("{first} {along} {by} {how}: {m:?}, drawn at {label:?}, its place at {place:?}"));
+                    }
+                    (x, place.x)
+                };
+                let (x, now) = check(&mut h, "dropped");
+                let end = if by > 0.0 { piece[1] } else { piece[0] };
+                let there = if by.abs() > 100.0 { (x - end).abs() < 0.01 } else { (now - was - by).abs() < 3.0 };
+                let mut missed = Vec::new();
+                for (key, way) in [(egui::Key::ArrowLeft, -1.0), (egui::Key::ArrowRight, 1.0)] {
+                    let before = ridge_moved(&h).unwrap().at[0];
+                    h.key_press(key);
+                    h.step();
+                    let (after, _) = check(&mut h, &format!("{key:?}"));
+                    // (Less than a step from the edge, it stays.)
+                    let end = if way > 0.0 { piece[1] } else { piece[0] };
+                    let (moved, left) = ((after - before) * way, (end - before) * way);
+                    if moved < -0.01 || (left > 1.4 && moved < 0.5) {
+                        missed.push(format!("{first} {along} {by} {key:?}: from {before} to {after}"));
+                    }
+                }
+                if !there {
+                    missed.push(format!("{first} {along} {by}: dropped at {x}, {} points along", now - was));
+                }
+                wrong.append(&mut missed);
+            }
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
     }
 
     /// An arrow pressed as soon as the label classes are put in another order still steps by its own label's size.
