@@ -10906,7 +10906,7 @@ mod tests {
         assert!(moved(&h).is_empty(), "the Shift-click left no step of its own");
     }
 
-    use rustgis_engine::map::line_place::LineSide;
+    use rustgis_engine::map::line_place::{LineSide, nearest_on_line};
     type TestUi<'a> = egui_kittest::Harness<'a, RustGisApp>;
 
     /// A line named Ridge labelled along it, five points off, with the Move Label tool on.
@@ -11501,68 +11501,131 @@ mod tests {
         }
     }
 
-    /// On one of two legs that run one way over the same ground, with a part of the line before them out of sight,
-    /// a label stays on its own: picked up, shown as it is dragged, dropped, drawn there, and moved by an arrow key.
-    fn check_a_label_keeps_its_leg_of_two_that_run_one_way(view: &str, how: Value, hidden: [[f64; 2]; 2]) {
-        let line = [hidden.to_vec(), vec![[1.0, 2.0], [3.0, 2.0]], vec![[1.0, 2.0], [3.0, 2.0], [3.0, 6.0]]];
+    /// On one of two legs that run one way over the same ground, `line`'s start out of sight, a label stays on
+    /// its own: picked up, shown as it is dragged, dropped, drawn there, picked up again and moved by an arrow
+    /// key. Each leg's label is taken `from` a place `to` another where both legs pass; `res` is the map's.
+    fn check_a_label_keeps_its_leg_of_two_that_run_one_way(
+        (view, how): (&str, Value),
+        res: f64,
+        line: &[Vec<[f64; 2]>],
+        moves: [([f64; 2], [f64; 2]); 2],
+    ) {
         let on_plane = |p: &[f64; 2]| rustgis_engine::geom::lonlat_to_merc_unclamped(Coord::new(p[0], p[1]));
         let ground: Vec<Vec<_>> = line.iter().map(|part| part.iter().map(on_plane).map(|m| (m.x, m.y)).collect()).collect();
+        // The first (0) or the last (1) of the legs that pass a place, and whether that is the one it is on.
+        let leg = |parts: &[Vec<(f64, f64)>], at, which, same| nearest_on_line(parts, at, Some(which), same).unwrap();
+        let is_on = |parts: &[Vec<(f64, f64)>], on: &OnLine, which, same| {
+            let [own, other] = [which, 1.0 - which].map(|k| leg(parts, on.point, k, same));
+            assert!(own.part != other.part || (own.at - other.at).abs() > 4.0 * same, "both legs pass: {on:?}");
+            own.part == on.part && (own.at - on.at).abs() <= 2.0 * same
+        };
+        let globe = view == "map.projection";
         let mut wrong = Vec::new();
-        for leg in [1, 2] {
+        for (which, (from, to)) in [0.0, 1.0].into_iter().zip(moves) {
             let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+            h.state_mut().run("labels.placement", json!({"layer": "Trails", "position": "curved", "lineOffset": 5})).unwrap();
             let shape = json!({"type": "MultiLineString", "coordinates": line});
             h.state_mut().run("edit.setGeometry", json!({"layer": "Trails", "row": 0, "geometry": shape})).unwrap();
             h.state_mut().run(view, how.clone()).unwrap();
-            h.state_mut().run("map.zoomToExtent", json!({"extent": [-1, -1, 5, 5]})).unwrap();
-            let middle = (0..=100_000)
-                .map(|k| f64::from(k) / 1e5)
-                .find(|k| share_on_line(&ground, *k).is_some_and(|on| on.part == leg && on.point.0 >= on_plane(&[2.0, 2.0]).x));
-            let place = json!({"layer": "Trails", "row": 0, "along": middle.unwrap(), "side": "left"});
-            h.state_mut().run("labels.move", place).unwrap();
-            // Nearly to where the legs part.
-            let by = selection_screen(&h, [2.9, 2.0]).x - selection_screen(&h, [2.0, 2.0]).x;
-            let at = hold_ridge(&mut h, vec2(by, 0.0), egui::Modifiers::NONE);
-            let m = h.state().map.moving_label.as_ref().unwrap();
-            let runs = m.along.as_ref().unwrap().on_screen(h.state(), h.state().map.view_rect.unwrap().0);
-            assert_eq!(runs.iter().filter(|run| run.len() > 1).count(), 2, "its first part is out of sight");
-            let shown = share_on_line(&runs, m.place.unwrap().along).unwrap();
-            if (runs[shown.part].last() == runs.last().unwrap().last()) != (leg == 2) {
-                wrong.push(format!("{leg} picked up as another: {shown:?}"));
+            let pitch = h.state().session.map().camera.pitch;
+            h.state_mut().session.map_mut().camera = Camera { pitch, ..Camera::new(on_plane(&to), res) };
+            let start = on_plane(&from);
+            let along = leg(&ground, (start.x, start.y), which, 1.0).share;
+            h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
+            let was = ridge(&mut h);
+            let by = selection_screen(&h, to) - was;
+            let at = hold_ridge(&mut h, by, egui::Modifiers::NONE);
+            let rect = h.state().map.view_rect.unwrap().0;
+            assert!(lonlat_to_screen(h.state(), rect, Coord::new(line[0][0][0], line[0][0][1])).is_none(), "its start is in sight");
+            // The leg it is shown on, and the label there.
+            let shown = |h: &TestUi<'_>| {
+                let m = h.state().map.moving_label.as_ref().unwrap();
+                let held = m.along.as_ref().unwrap();
+                let runs = held.on_screen(h.state(), rect);
+                let on = share_on_line(&runs, m.place.unwrap().along).unwrap();
+                let label = rustgis_engine::render::slide_label(&m.label, &runs, held.how, m.place, on.point).unwrap().label;
+                (is_on(&runs, &on, which, 0.5), on, label)
+            };
+            let (right, on, label) = shown(&h);
+            if !right {
+                wrong.push(format!("{which} picked up as another: {on:?}"));
             }
-            let how = m.along.as_ref().unwrap().how;
-            let slid = rustgis_engine::render::slide_label(&m.label, &runs, how, m.place, shown.point).unwrap().label;
             selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
             let kept = |h: &TestUi<'_>| share_on_line(&ground, ridge_moved(h).unwrap().line.unwrap().along).unwrap();
             let dropped = kept(&h);
-            if dropped.part != leg {
-                wrong.push(format!("{leg} dropped on {}, from {shown:?}", dropped.part));
+            if !is_on(&ground, &dropped, which, 1.0) {
+                wrong.push(format!("{which} dropped on another: {dropped:?}, from {on:?}"));
             }
-            // (Only the second bends there, too much for its name to curve.)
+            // (A tilted view draws it nearer its line than a drag shows it: there, only as straight or as curved.)
             ridge(&mut h);
             let drawn = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap();
-            if [&slid, drawn].iter().any(|l| l.angle.is_some() != (leg == 2)) {
-                wrong.push(format!("{leg} shown as {slid:?}, drawn as {drawn:?}"));
+            let off = vec2(drawn.x - label.x, drawn.y - label.y).length();
+            if label.angle.is_some() != drawn.angle.is_some() || (globe && off > 1.0) {
+                wrong.push(format!("{which} shown as {label:?}, drawn as {drawn:?}"));
             }
+            // As picked up again, and where other legs aren't nearer than the name is long, dragged again.
+            let was = ridge(&mut h);
+            let (_, layer, feature, class) = h.state().map.slid_label.clone().unwrap();
+            let held = labelled_line(h.state(), layer, feature, &class).unwrap();
+            let runs = held.on_screen(h.state(), rect);
+            let on = held.place_of(h.state(), rect, &runs, &ridge_moved(&h).unwrap()).unwrap();
+            if !is_on(&runs, &on, which, 0.5) {
+                wrong.push(format!("{which} picked up again as another: {on:?}"));
+            }
+            if res < 5000.0 {
+                // (Less than a few points is no drag.)
+                let by = selection_screen(&h, to) - was;
+                let at = hold_ridge(&mut h, by * (8.0 / by.length()).max(1.0), egui::Modifiers::NONE);
+                let (right, on, _) = shown(&h);
+                if !right {
+                    wrong.push(format!("{which} dragged again on another: {on:?}"));
+                }
+                selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+            }
+            let dropped = kept(&h);
+            ridge(&mut h);
             h.key_press(egui::Key::ArrowLeft);
             h.step();
             let nudged = kept(&h);
-            if nudged.part != dropped.part || nudged.at >= dropped.at {
-                wrong.push(format!("{leg} nudged from {dropped:?} to {nudged:?}"));
+            if !is_on(&ground, &nudged, which, 1.0) || nudged.at >= dropped.at {
+                wrong.push(format!("{which} nudged from {dropped:?} to {nudged:?}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// The legs as two parts of a line, after one that is `hidden`.
+    fn legs_after(hidden: [[f64; 2]; 2]) -> [Vec<[f64; 2]>; 3] {
+        [hidden.to_vec(), vec![[1.0, 2.0], [3.0, 2.0]], vec![[1.0, 2.0], [3.0, 2.0], [3.0, 6.0]]]
+    }
+
+    /// The legs in one part of a line that starts `hidden` and goes over itself, and moves to where both pass:
+    /// on the first time round, and from `south` on the last leg back onto the second.
+    fn laps_after(hidden: [[f64; 2]; 2], south: f64) -> ([Vec<[f64; 2]>; 1], [([f64; 2], [f64; 2]); 2]) {
+        let round = [[-1.0, 60.0], [-1.0, 0.0], [1.0, 0.0], [1.0, 10.0], [-1.0, 10.0], [-1.0, 0.0], [1.0, 0.0], [1.0, -10.0]];
+        ([hidden.into_iter().chain(round).collect()], [([-0.5, 0.0], [0.0, 0.0]), ([1.0, south], [0.0, 0.0])])
+    }
+
     #[test]
     fn a_label_keeps_its_leg_of_two_that_run_one_way_on_the_globe() {
-        let hidden = [[-178.0, -60.0], [-178.0, 60.0]];
-        check_a_label_keeps_its_leg_of_two_that_run_one_way("map.projection", json!({"type": "globe"}), hidden);
+        let globe = || ("map.projection", json!({"type": "globe"}));
+        let res = rustgis_engine::geom::MERCATOR_R / 4000.0;
+        let legs = legs_after([[-178.0, -60.0], [-178.0, 60.0]]);
+        check_a_label_keeps_its_leg_of_two_that_run_one_way(globe(), res, &legs, [([2.0, 2.0], [2.9, 2.0]); 2]);
+        for (res, south) in [(res, -2.0), (res * 10.0, -10.0)] {
+            let (laps, moves) = laps_after([[-150.0, 0.0], [-150.0, 60.0]], south);
+            check_a_label_keeps_its_leg_of_two_that_run_one_way(globe(), res, &laps, moves);
+        }
     }
 
     #[test]
     fn a_label_keeps_its_leg_of_two_that_run_one_way_in_a_tilted_view() {
-        let behind = [[2.0, -60.0], [2.0, -40.0]];
-        check_a_label_keeps_its_leg_of_two_that_run_one_way("map.setPitch", json!({"pitch": 60}), behind);
+        let tilted = || ("map.setPitch", json!({"pitch": 60}));
+        let res = rustgis_engine::geom::MERCATOR_R / 4000.0;
+        let legs = legs_after([[2.0, -60.0], [2.0, -40.0]]);
+        check_a_label_keeps_its_leg_of_two_that_run_one_way(tilted(), res, &legs, [([2.0, 2.0], [2.9, 2.0]); 2]);
+        let (laps, moves) = laps_after([[-40.0, -60.0], [-40.0, 60.0]], -2.0);
+        check_a_label_keeps_its_leg_of_two_that_run_one_way(tilted(), res, &laps, moves);
     }
 
     /// An arrow pressed as soon as the label classes are put in another order still steps by its own label's size.
