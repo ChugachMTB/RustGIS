@@ -835,17 +835,23 @@ fn blank_paper(ui: &mut Ui, app: &mut RustGisApp) {
 /// to undo. Drawn in the menu or gallery itself, as a colour button's picker is a popup of its own
 /// and opening it would close them.
 fn opaque_picker(ui: &mut Ui, app: &mut RustGisApp, current: rustgis_engine::map::Rgba) -> Option<rustgis_engine::map::Rgba> {
+    let (response, picked) = opaque_choice(ui, current);
+    if picked.is_some() {
+        crate::widgets::one_step_per_press(app, &response);
+    }
+    picked
+}
+
+/// [`opaque_picker`] for a colour that isn't an edit to undo: the picker, and the colour picked.
+fn opaque_choice(ui: &mut Ui, current: rustgis_engine::map::Rgba) -> (egui::Response, Option<rustgis_engine::map::Rgba>) {
     let mut c = crate::theme::c32(current);
     let picked = ui.scope(|ui| egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque));
     let [r, g, b, _] = c.to_srgba_unmultiplied();
     let colour = rustgis_engine::map::Rgba::rgb(r, g, b);
     // egui's round trip through its own colour model can report a change that isn't one: only a
     // colour that differs is picked, and only then is an undo step begun.
-    if !picked.inner || colour == current.with_alpha(255) {
-        return None;
-    }
-    crate::widgets::one_step_per_press(app, &picked.response);
-    Some(colour)
+    let changed = picked.inner && colour != current.with_alpha(255);
+    (picked.response, changed.then_some(colour))
 }
 
 /// [`opaque_picker`] keeping the colour's transparency: a translucent colour stays so, its red,
@@ -4077,25 +4083,25 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
     });
 }
 
-/// Export Layout. Where files are downloaded there is no save dialog to pick a format in, so the
-/// button opens a menu of the resolution and the formats (#3461); elsewhere it opens that dialog.
+/// Choose the format before opening the desktop save dialog or downloading the file.
 fn export_layout_button(ui: &mut Ui, app: &mut RustGisApp, label: &str, desc: &str) {
-    if app.services.download.is_none() {
-        big(ui, app, "export", label, desc, "ui.exportLayout", Value::Null, false, false);
-        return;
-    }
     big_form_menu(ui, app, "export", label, desc, |ui, app| {
+        let downloads = app.services.download.is_some();
+        let (default, resolutions): (u32, &[u32]) = if downloads { (150, &[96, 150, 300]) } else { (200, &[96, 150, 200, 300]) };
+        let mut dpi = app.ui.layout_export_dpi.unwrap_or(default);
         ui.label(tl!("Resolution"));
         ui.horizontal(|ui| {
-            for dpi in [96, 150, 300] {
-                let text = crate::i18n::fmt("{dpi} dpi", &[("dpi", &dpi.to_string())]);
-                ui.radio_value(&mut app.ui.layout_export_dpi, dpi, text);
+            for &choice in resolutions {
+                let text = crate::i18n::fmt("{dpi} dpi", &[("dpi", &choice.to_string())]);
+                if ui.radio_value(&mut dpi, choice, text).changed() {
+                    app.ui.layout_export_dpi = Some(dpi);
+                }
             }
         });
         ui.separator();
-        for (format, label) in [("pdf", "PDF"), ("png", "PNG"), ("svg", "SVG")] {
-            let params = json!({"format": format, "dpi": app.ui.layout_export_dpi});
-            menu_item(ui, app, "", label, "ui.exportLayout", params);
+        for (format, download, save) in [("pdf", "PDF", "PDF…"), ("png", "PNG", "PNG…"), ("svg", "SVG", "SVG…")] {
+            let params = json!({"format": format, "dpi": dpi});
+            menu_item(ui, app, "", if downloads { download } else { save }, "ui.exportLayout", params);
         }
     });
 }
@@ -4927,6 +4933,52 @@ fn start_project_menu(app: &mut RustGisApp, ui: &mut Ui) {
     });
     start_projection_menu(app, ui);
     start_extent_menu(app, ui);
+    start_basemap_menu(app, ui);
+}
+
+/// Settings › Start-up › Basemap: what new maps are drawn on, and the blank one's paper colour.
+fn start_basemap_menu(app: &mut RustGisApp, ui: &mut Ui) {
+    let chosen = app.ui.start_basemap;
+    let current = chosen.map_or(tl!("Follow Theme"), |(b, _)| tl!(b.label()));
+    let label = format!("{}\n{current}", tl!("Basemap"));
+    let tip = "The basemap of new maps, and of the sample at start: the theme's, or one you choose. Open projects keep theirs.";
+    big_form_menu(ui, app, "basemap", &label, tip, move |ui, app| {
+        // The menu stays open, for the colour of Blank.
+        if ui.radio(chosen.is_none(), tl!("Follow Theme")).clicked() {
+            let _ = app.run("ui.startup", json!({"basemap": "theme"}));
+        }
+        for b in Basemap::ALL {
+            if ui.radio(chosen.is_some_and(|(c, _)| c == b), tl!(b.label())).clicked() {
+                let _ = app.run("ui.startup", json!({"basemap": b.code()}));
+            }
+        }
+        if let Some((Basemap::Blank, paper)) = chosen {
+            ui.separator();
+            egui::CollapsingHeader::new(tl!("Paper color")).id_salt("start_paper").show(ui, |ui| start_paper(ui, app, paper));
+        }
+    });
+}
+
+/// The paper colour of new blank maps: saved when the pointer lets go, not at each step of a drag.
+/// A drag the menu closed on (Escape) is dropped: its colour is of a frame before the last.
+fn start_paper(ui: &mut Ui, app: &mut RustGisApp, saved: Option<rustgis_engine::map::Rgba>) {
+    let id = ui.scope_id().with("dragged_paper");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let kept = ui.data(|d| d.get_temp::<(u64, rustgis_engine::map::Rgba)>(id));
+    let dragged = kept.filter(|(at, _)| frame.saturating_sub(*at) <= 1).map(|(_, c)| c);
+    let current = dragged.or(saved).unwrap_or_else(|| crate::theme::rgba(Tokens::get(ui.ctx()).canvas));
+    let picked = opaque_choice(ui, current).1.or(dragged);
+    if let Some(c) = picked {
+        if ui.input(|i| i.pointer.any_down()) {
+            ui.data_mut(|d| d.insert_temp(id, (frame, c)));
+        } else {
+            ui.data_mut(|d| d.remove::<(u64, rustgis_engine::map::Rgba)>(id));
+            let _ = app.run("ui.startup", json!({"color": c.hex()}));
+        }
+    }
+    if ui.add_enabled(saved.is_some(), egui::Button::new(tl!("Use theme color"))).clicked() {
+        let _ = app.run("ui.startup", json!({"color": null}));
+    }
 }
 
 /// Settings › Start-up › Extent: the full extent or a saved view.
@@ -7287,6 +7339,61 @@ mod tests {
 
     use super::*;
     use egui_kittest::kittest::Queryable;
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn the_desktop_layout_export_menu_opens_a_save_picker_for_png() {
+        use base64::Engine;
+        use egui_kittest::kittest::NodeT;
+
+        let mut app = cities();
+        app.run("layout.new", json!({"name": "Study Area", "template": "blank"})).unwrap();
+        let width = app.session.project.layouts[0].width;
+        app.services.path_picker = true;
+        let inbox: crate::PathInbox = Default::default();
+        app.services.path_inbox = Some(inbox.clone());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let recorded = requests.clone();
+        app.services.open_async = Some(Box::new(move |purpose| recorded.lock().unwrap().push(purpose.to_owned())));
+
+        let mut h = tab_harness(app, layout_groups);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Export").click();
+        h.run();
+        assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(h.get_by_label("200 dpi").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        assert!(h.query_by_label("PDF…").is_some(), "PDF must show that it opens a save dialog");
+        h.get_by_label("SVG…");
+        h.get_by_label("96 dpi").click();
+        h.run();
+        assert_eq!(h.state().ui.layout_export_dpi, Some(96));
+        h.get_by_label("PNG…").click();
+        h.run();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let (kind, rest) = requests[0].split_once(':').unwrap();
+        assert_eq!(kind, "save");
+        let (_, prompt) = rest.split_once(':').unwrap();
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(prompt).unwrap();
+        let prompt: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(prompt["name"], "Study Area.png");
+        assert_eq!(prompt["exts"], json!(["png"]));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Study Area.png");
+        inbox.lock().unwrap().push(crate::PickedPaths::new(requests[0].clone(), vec![path.clone()]));
+        drop(requests);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| h.state_mut().logic(ui.ctx()));
+        output.textures_delta.clear();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::exportjob::land(h.state_mut()) {
+            assert!(std::time::Instant::now() < deadline, "the layout export did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: export completion is polled by the app frame
+        }
+        let pixels = image::open(&path).unwrap().width() as f64;
+        assert!((pixels - width / 25.4 * 96.0).abs() <= 1.0, "{pixels} px at 96 dpi");
+    }
 
     /// A plugin command's sign-in line says which sign-in, and where to give it when it's missing
     /// (#2378).

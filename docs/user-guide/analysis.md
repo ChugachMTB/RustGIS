@@ -674,31 +674,44 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 - *Keeps them*: Export Features, Set Values To Null, Join Field, Calculate Geometry Attributes,
   Near, Spatial Join (the target's), Summarize Within (the polygons'), Zonal Statistics, Hot Spot
   Analysis, Polygon To Line, Split Line At Vertices, Feature Vertices To Points, Simplify and
-  Unsplit Line. Simplify keeps those of the vertices it keeps, and chooses them by x and y alone,
-  so a rise or dip along a straight stretch can go. A line Unsplit Line makes has heights when
-  every line in it had them; where two ends that meet have different ones, it keeps the first
-  line's, with a notice.
-- *Keeps them where every input has them*: Merge. When a layer merged has none, those of the others
-  are dropped, with a notice. Minimum Bounding Geometry gives a hull the values of the vertices it
-  runs through (where several are at one place, the first's), and the one hull of a whole layer has
-  them when every feature in it does.
-- *Keeps those of the features it leaves unchanged*: Repair Geometry, Check Geometry and Bend
-  Lines. A repaired or bent feature has none, nor has one written without its geometry, with a
-  notice.
+  Merge. Simplify keeps those of the vertices it keeps, and chooses them by x and y alone,
+  so a rise or dip along a straight stretch can go. Merge keeps the values in each row.
+- *Keeps the first row's values at shared vertices*: Minimum Bounding Geometry and Unsplit Line.
+  A hull corner takes its source vertex's values. A joined line keeps the values along each part.
+  The run counts conflicts where two input rows give different values at a shared vertex.
+- Check Geometry keeps the values of features it can still write with their geometry. Repair
+  Geometry restores values from the original vertices and edges of a repaired feature. The run
+  reports values it could not keep, including those of features written without geometry.
+- Bend Lines keeps values on copied parts, at the ends of bent lines and where a new arc
+  vertex lies on its source line. Other arc vertices have no source values.
+- Trace Network, Service Area's line output and Flowpath Characteristics keep the input line's
+  vertex values and interpolate where an output ends between two vertices.
 - *Keeps source values and interpolates along source edges*: Clip, Erase, Intersect, Identity,
   Union, Symmetrical Difference, Update and Split. Where both layers give a value the input
   feature's value takes precedence. A cut vertex can use the other layer's value when both layers
   record the same vertical system. A vertex without a source value is left empty. The run counts
-  interpolated and missing values.
+  interpolated and missing values, and points that lose a second value at the same place in the
+  source feature.
+- Dissolve keeps and interpolates values along its members' edges, taking the first row's value
+  where they disagree. Feature Envelope To Polygon and Feature To Point take values at source
+  vertices or along source edges. A point off every source edge, such as a polygon's label point,
+  has no value. These tools count a point once if it loses a value where the source feature
+  passes through that point more than once.
 - *Interpolates them along the edge*: Points Along Lines, with a notice. Between a vertex with a
   height and one without, a point has none.
-- *Drops them*, with a notice: every other tool that makes features from its input's, such as
-  Buffer and Dissolve, which work in x and y.
+- Buffer and Service Area polygons drop source heights and measures with a notice because their
+  outlines follow no source point or edge.
+- *Drops them*, with a notice: tools that write grid cells, such as A5 Grid and Aggregate Points
+  to A5, and Vector to PMTiles, whose tiles hold only x and y.
 
 No tool makes up a height, and one the data doesn't give is never written as 0. A result's heights
 are recorded in the vertical system of the layer they came from. Heights are not converted: when
 a tool such as Merge reads heights in different ones, the result's vertical system is unknown, with
 a notice.
+
+If a tool cannot fit the source lookup in its memory allowance, it writes the geometry and counts
+the features whose heights or measures it could not keep. For Dissolve, use a grouping field or
+run with fewer input features to keep the values.
 
 **Raster to PMTiles** (`rasterToPmtiles`) writes Web Mercator tiles using the raster's current
 bands, colors, mask and resampling. Choose **Tile Format**: PNG (the default) or lossless WebP
@@ -714,7 +727,8 @@ for the rest: export again once they are in (a large export may take a few tries
 nothing is written.
 
 **Vector to PMTiles** (`vectorToPmtiles`) writes a single-layer MVT archive in standard Web
-Mercator. Choose `minZoom` and `maxZoom` from 0 to 16; `sourceLayer` defaults to the input
+Mercator. Tile geometry stores only x and y. A notice counts input features with heights or
+measures. Choose `minZoom` and `maxZoom` from 0 to 16; `sourceLayer` defaults to the input
 layer's name. The output file is saved atomically on desktop or downloaded in the browser.
 Without `output`, CLI, script and task calls write `<layer>.pmtiles` in the process's working
 directory, where `<layer>` is the layer's name without any folder part; an existing destination
@@ -2443,6 +2457,14 @@ needs different list syntax, and check the tool's own help for what a weight fie
   (`Flow streams`, `Flow basins`). A name a layer or table already has gets a number
   (`Contours 2`), and a name you typed that gets one is said in the messages. From the command
   line it is the same `output` key: `"params":{"input":"dem","output":"Slope 30 m"}`.
+- RustGIS refuses tools that write an output folder because it can't keep the files
+  inside it. Run those tools directly in GeoLibre on your computer. Set `--output_dir`
+  (`--output_directory` for LiDAR tools such as **Select Tiles By Polygon**) to the folder you want.
+  For example, **Raster to XYZ Tiles** and **Split By Attributes** can run as
+  `geolibre raster_to_tiles --input=dem.tif --output_dir=tiles --min_zoom=3 --max_zoom=4`
+  and `geolibre split_by_attributes --input=features.geojson --fields=group --output_dir=groups`
+  (where `group` is a field in the input). For a single tile archive, use RustGIS's built-in
+  **Raster to PMTiles** (`rasterToPmtiles`).
 - Each run is a separate `geolibre` process, so a tool that fails can't take RustGIS down.
 - From the command line: `gp.run={"tool":"geolibre:slope","params":{"input":"dem"}}`;
   `gp.tools` lists every tool's parameters, `gp.geolibre` shows the runner in use and
@@ -3130,7 +3152,7 @@ commands described here aren't on the tab or part of the extension, and run whet
   Each output cell is taken back through the fit, after reprojection, to the image and sampled there
   with `nearest`, `bilinear` (the default) or `cubic`; cells that fall outside the image are no
   data, or see-through for a colour image, which gains an alpha band for it (a grey byte image
-  becomes grey with alpha; alpha is 0–255 in every pixel type). An image warped into a geographic
+  becomes grey with alpha, and the added band uses 0–255). An image warped into a geographic
   `crs` gets square cells in degrees, and one that would span more than 180° of longitude is
   refused: give a projected `crs`. The cell is about the source pixel's size on the ground unless
   `cellSize` (output units) says otherwise. Without `cellSize`, a warped picture past this computer's
@@ -3138,16 +3160,24 @@ commands described here aren't on the tab or part of the extension, and run whet
   is refused. The limit follows the free memory, counting a warp still under way, so a second warp may
   come out coarser than it would alone, or be refused. The result replaces the layer's raster, or
   becomes a new layer with `name`; `path` also writes it as a cloud-optimised GeoTIFF, which then is the layer's
-  file (`cog: false` writes a plain GeoTIFF instead). On a fitted scan, `name` with `path` makes the layer from the
-  scan's file and writes that file in one step, leaving the scan as it is. A `path` can't be a file the session reads:
-  the layer's own file, another layer's or table's source, or the open project.
+  file. If the cloud-optimised writer would leave out bands, the command stops before writing.
+  Use `"cog": false` for a plain GeoTIFF with every band. A `UInt16` grey image with alpha is written
+  as `Float32` in that file, with alpha divided by 65535 to preserve opacity. A byte image can
+  need floats too, for example when a turn leaves empty corners with no no-data marker. The
+  all-band writer reports that type change and [any change of alpha scale](loss-codes.md#changed.alpha-scale).
+  On a fitted scan,
+  `name` with `path` makes the layer from the scan's file and writes the result in one step,
+  leaving the scan as it is. A `path` can't be the layer's own file, another layer's or table's
+  source, or the open project.
   A raster opened from an overview is warped at that reduced resolution, and the result says
   so. Class names are kept with `nearest`; under `bilinear` or `cubic` they are removed with a
   notice naming the affected bands, because the values can be mixed. Palette images use `nearest`.
-  In the pane the control points are a table: **Add Row** adds a row (its box switches the point
-  in use or out, a point out is left out of every fit), and each row is the column and row in the
-  raster's file and the longitude and latitude, in WGS 84 whatever the map uses, where it belongs. A point
-  is `[column, row, x, y]` or `[column, row, x, y, on]`, with `on` `true`, `false`, `1` or `0`
+  In the Georeference section the control points are a table in the dock under the map once there is a point (an empty
+  table takes no room from the map; **Hide Table** and **Show Table** put it away and bring it back), in a tab beside the
+  attribute table (which stays open and comes back when the section is left; a table in its own window stays there):
+  **Add Row** adds a row (its box switches the point in use or out, a point out is left out of every fit), and each row is the
+  column and row in the raster's file and the longitude and latitude, in WGS 84 whatever the map uses, where it
+  belongs. A point is `[column, row, x, y]` or `[column, row, x, y, on]`, with `on` `true`, `false`, `1` or `0`
   (another value is refused), and more than 1000 points are refused, with or without `transform`. The
   **Transformation** list picks the fit (*Shift and scale only*, the default, places the layer itself;
   any other warps it). Applying on a scan laid over the view (a picture with no place of its own, from a
@@ -3218,7 +3248,12 @@ commands described here aren't on the tab or part of the extension, and run whet
   Data Source relinks it, keeping the fit.
   The pane fits the points by itself with the chosen transformation, once they, the transformation, the points' system and the scan have
   stayed as they are for a moment (so typing a cell makes one fit), and shows the RMSE and each point's residual and
-  leave-one-out error (the browser leaves the leave-one-out error to **Compare All**); it asks for no fit while fewer points are switched on than the transformation needs, a cell isn't a number yet or
+  leave-one-out error (the browser leaves the leave-one-out error to **Compare All**); in the table each point of the fit has its offset
+  in the file's pixels along the columns and rows (*dX*, *dY*), the length of it (*Residual*, with a bar as long as the
+  furthest point's) and the error of the fit made without it (*Without*); the furthest point is in the warning colour,
+  and a dash is a point the fit can't place (or whose error without it isn't known). As the dock narrows *Without* goes first,
+  then *dX* and *dY*, then the bar. A click on a row selects its row, as a click on its mark does, and a click on a mark
+  brings its row into view in the table. The pane asks for no fit while fewer points are switched on than the transformation needs, a cell isn't a number yet or
   there are more than 1000 points, and says why. A spline of more than 250 points isn't fitted by
   itself: use **Compare All** or Apply. A fit stopped with Cancel waits for a point, the layer or the points' system to change
   (not for another transformation) and says so. **Compare All** shows the RMSE and leave-one-out

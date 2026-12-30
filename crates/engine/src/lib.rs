@@ -160,7 +160,7 @@ pub(crate) enum ScopedRead {
     Package,
     /// Both callers have an export's file written off the window on native targets.
     Export,
-    /// Both callers select a STAC search area that is widened or read from a file on native targets.
+    /// Both callers select a STAC search, or a search area that is widened or read from a file, on native targets.
     SearchArea,
 }
 
@@ -299,6 +299,7 @@ impl CommandSpec {
             #[cfg(not(target_arch = "wasm32"))]
             refuses_without_thread,
             ahead,
+            opens: None,
         };
         self.off_the_window = match self.off_the_window {
             // Adding a feature can prepare an elevation read or a standalone table write.
@@ -315,14 +316,20 @@ impl CommandSpec {
         self.scoped_read = ScopedRead::Export;
         self
     }
-    /// What an export opens in the session before its preparation function reads it (a saved login
-    /// is read, as a request to it reads it): it needs the session to change, which `start` can't.
-    /// It runs where the export starts, on the command's own run and where the app starts it.
+    /// What an export or a read ahead opens in the session before its preparation function (a saved
+    /// login is read, as a request to it reads it): it changes the accounts the work is bound to, so
+    /// it comes before they are recorded. An export's runs where the export starts, on the command's
+    /// own run and where the app starts it; a read's where the read is prepared.
     pub(crate) const fn opens(mut self, opens: cmd::exports::Opens) -> Self {
-        debug_assert!(matches!(self.off_the_window, OffTheWindow::Export { .. }), "opens follows export");
-        if let OffTheWindow::Export { name, start, .. } = self.off_the_window {
-            self.off_the_window = OffTheWindow::Export { name, start, opens: Some(opens) };
-        }
+        debug_assert!(
+            matches!(self.off_the_window, OffTheWindow::Export { .. } | OffTheWindow::Read(_)),
+            "opens follows export or read_ahead"
+        );
+        self.off_the_window = match self.off_the_window {
+            OffTheWindow::Export { name, start, .. } => OffTheWindow::Export { name, start, opens: Some(opens) },
+            OffTheWindow::Read(read) => OffTheWindow::Read(cmd::reads::ReadSpec { opens: Some(opens), ..read }),
+            other => other,
+        };
         self
     }
     /// A raster command's progress label and the preparation function that captures its inputs.
@@ -1039,13 +1046,24 @@ fn run_target(params: &Value) -> Option<String> {
     format_run_target(name)
 }
 
-/// An undo or redo step: the project before it, the layout open then, its label, who made it,
-/// which state of the project it is ([`Session::dirty`]), and the identities of its feature
-/// allocations for memory accounting. File origins accompany changes made by the command only:
-/// undoing an ordinary edit must not undo a subsequent Save As.
+/// The layout and other open items remembered with an undo/redo step.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize))]
+struct OpenViews {
+    layout: Option<usize>,
+    report: Option<usize>,
+    presentation: Option<usize>,
+    notebook: Option<usize>,
+}
+
+/// An undo or redo step: the project before it, the views open then, its label, who made it,
+/// which state of the project it is ([`Session::dirty`]), the identities of its feature
+/// allocations for memory accounting, and its pending S3 connection choices. File origins
+/// accompany changes made by the command only: undoing an ordinary edit must not undo a
+/// subsequent Save As.
 type Step = (
     Project,
-    Option<usize>,
+    OpenViews,
     &'static str,
     Option<String>,
     u64,
@@ -1053,7 +1071,63 @@ type Step = (
     (policy::Trust, policy::Trust, policy::Trust),
     construction::Cache,
     undo_memory::SnapshotMemory,
+    Vec<s3_connections::PendingS3>,
 );
+
+/// Work handed to the engine by a front end, pending or ready for its command. All of it
+/// belongs to one open project, so replacement and rollback move it together. The session
+/// keeps the id counter: late answers must never match new work.
+#[derive(Default)]
+struct ProjectWork {
+    /// Data downloads of this project under way (Home › Add › Add Data › From URL), by id.
+    downloading: Vec<u64>,
+    /// Downloads that landed, waiting for `layer.addDownload`.
+    downloaded: Vec<(u64, std::sync::Arc<Vec<u8>>)>,
+    /// Where downloads connected, as the front end saw it ([`Session::download_read_at`]).
+    downloaded_reach: Vec<(u64, render::rustgis_tiles::address::Reach)>,
+    /// Downloads that landed already read (an ArcGIS layer's protocol buffer pages, joined),
+    /// waiting for `layer.addDownload` too.
+    landed_reads: Vec<(u64, LandedRead)>,
+    /// Windows of cloud-optimised GeoTIFFs the app read off the frame, waiting for
+    /// `layer.addDownload` too.
+    landed_windows: Vec<(u64, cmd::layer::CogWindow)>,
+    /// PDF pages the app drew off the frame from a download whose bytes landed with them, waiting
+    /// for `layer.addDownload` too (#2336).
+    #[cfg(not(target_arch = "wasm32"))]
+    landed_pages: Vec<(u64, cmd::raster::PreparedDownload)>,
+    /// Query results the app ran off the frame (the SQL pane), waiting for `layer.addSql {"ran"}`:
+    /// the id, the query and database (label) they came from, and the result.
+    #[cfg(not(target_arch = "wasm32"))]
+    sql_results: Vec<(u64, String, Option<String>, rustgis_data::source::duckdb::Output)>,
+    /// Trends and summaries the app worked out off the frame, waiting for `cube.trend {"ran"}` or
+    /// `cube.reduce {"ran"}`: the id, the command, the layers and how many dates (see
+    /// [`cmd::cube::land_for`]).
+    trend_results: Vec<(u64, &'static str, cmd::cube::Kept)>,
+    /// Rasters the app made on a thread for an Analysis workflow, waiting for its command with
+    /// `{"ran"}` (see [`cmd::workflows::raster_land`]).
+    raster_results: Vec<(u64, cmd::workflows::Made)>,
+    /// The ids of the Analysis workflows running on a thread (see
+    /// [`cmd::workflows::raster_start`]), apart from the downloads'.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    raster_runs: Vec<(u64, policy::Continuation)>,
+}
+
+impl ProjectWork {
+    fn has_download(&self, id: u64) -> bool {
+        self.downloading.contains(&id)
+            || self.downloaded.iter().any(|(n, _)| *n == id)
+            || self.landed_reads.iter().any(|(n, _)| *n == id)
+            || self.landed_windows.iter().any(|(n, _)| *n == id)
+    }
+
+    fn discard_download_data(&mut self, id: u64) {
+        self.downloaded.retain(|(n, _)| *n != id);
+        self.landed_reads.retain(|(n, _)| *n != id);
+        self.landed_windows.retain(|(n, _)| *n != id);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.landed_pages.retain(|(n, _)| *n != id);
+    }
+}
 
 /// What a project holds in the session beside itself: what [`Session::clear_history`] forgets
 /// when another project starts, and what opening one sets (its file, layer, tool…). When another
@@ -1088,6 +1162,7 @@ struct PutAside {
     layer_selection_of: Option<u32>,
     table_layer: Option<u32>,
     table_standalone: Option<u32>,
+    s3_pending: Vec<s3_connections::PendingS3>,
     tool: Tool,
     measurements: Vec<serde_json::Value>,
     topology_errors: Vec<TopologyIssue>,
@@ -1107,15 +1182,9 @@ struct PutAside {
     #[cfg(feature = "geolibre")]
     started: Vec<(u64, rustgis_geolibre::Job, serde_json::Value, u64, policy::Continuation)>,
     plugin_runs: Vec<cmd::gp::StartedRun>,
-    downloading: Vec<u64>,
-    downloaded: Vec<(u64, std::sync::Arc<Vec<u8>>)>,
-    downloaded_reach: Vec<(u64, render::rustgis_tiles::address::Reach)>,
+    work: ProjectWork,
     url_requests: Vec<UrlRequest>,
     policy_work: policy::downloads::Work,
-    landed_reads: Vec<(u64, LandedRead)>,
-    landed_windows: Vec<(u64, cmd::layer::CogWindow)>,
-    #[cfg(not(target_arch = "wasm32"))]
-    landed_pages: Vec<(u64, cmd::raster::PreparedDownload)>,
     /// Its database layers opening off the frame: said as they land if it comes back.
     #[cfg(not(target_arch = "wasm32"))]
     opening_databases: Vec<cmd::connections::OpeningDatabase>,
@@ -1126,11 +1195,6 @@ struct PutAside {
     url_waits: cmd::plugins::fetch::UrlWaits,
     /// A style of the project still loading, which mustn't move the next one's view.
     style_view: Option<(rustgis_map::TileLayer, Camera, u64)>,
-    #[cfg(not(target_arch = "wasm32"))]
-    sql_results: Vec<(u64, String, Option<String>, rustgis_data::source::duckdb::Output)>,
-    trend_results: Vec<(u64, &'static str, cmd::cube::Kept)>,
-    raster_results: Vec<(u64, cmd::workflows::Made)>,
-    raster_runs: Vec<(u64, policy::Continuation)>,
     edit_counts: std::collections::HashMap<u32, cmd::design::EditCounts>,
     /// Deferred raster reads of the put-aside project: finalized only if the replacement commits.
     abandoned_open_reads: Vec<project_log::LandedOpenInput>,
@@ -1243,6 +1307,8 @@ pub struct Session {
     pub(crate) basemap_choices: u64,
     /// Basemap for new maps in a themed interface. Headless sessions inherit the active map's basemap.
     pub new_map_basemap: Option<rustgis_map::Basemap>,
+    /// The paper colour new maps get when `new_map_basemap` is the blank one; none is the theme's.
+    pub new_map_paper: Option<rustgis_map::Rgba>,
     pub path: Option<PathBuf>,
     /// What was run in this session (#797), whatever project was open: kept in memory only, so
     /// a saved or shared project carries none of it.
@@ -1700,22 +1766,7 @@ pub struct Session {
     /// What running session plugins were last told of the map, to send them events.
     #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "session plugins run on the desktop only"))]
     pub(crate) plugin_watch: cmd::plugins::Watch,
-    /// Data downloads of this project under way (Home › Add › Add Data › From URL), by id.
-    downloading: Vec<u64>,
-    /// Downloads that landed, waiting for `layer.addDownload`.
-    pub(crate) downloaded: Vec<(u64, std::sync::Arc<Vec<u8>>)>,
-    /// Where downloads connected, as the front end saw it ([`Session::download_read_at`]).
-    pub(crate) downloaded_reach: Vec<(u64, render::rustgis_tiles::address::Reach)>,
-    /// Downloads that landed already read (an ArcGIS layer's protocol buffer pages, joined),
-    /// waiting for `layer.addDownload` too.
-    pub(crate) landed_reads: Vec<(u64, LandedRead)>,
-    /// Windows of cloud-optimised GeoTIFFs the app read off the frame, waiting for
-    /// `layer.addDownload` too.
-    pub(crate) landed_windows: Vec<(u64, cmd::layer::CogWindow)>,
-    /// PDF pages the app drew off the frame from a download whose bytes landed with them, waiting
-    /// for `layer.addDownload` too (#2336).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) landed_pages: Vec<(u64, cmd::raster::PreparedDownload)>,
+    work: ProjectWork,
     /// Downloads a command asked for where nothing may wait (the browser): the parameters of
     /// `layer.addUrl` calls, for the front end to fetch and add (see [`Session::take_url_requests`]).
     pub(crate) url_requests: Vec<UrlRequest>,
@@ -1794,20 +1845,6 @@ pub struct Session {
     /// Set for [`Session::guarded`] by a command whose failure is no news (a plugin command
     /// undone to run again once its fetches land): no error notice.
     pub(crate) quiet_failure: bool,
-    /// Query results the app ran off the frame (the SQL pane), waiting for `layer.addSql {"ran"}`:
-    /// the id, the query and database (label) they came from, and the result.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) sql_results: Vec<(u64, String, Option<String>, rustgis_data::source::duckdb::Output)>,
-    /// Trends and summaries the app worked out off the frame, waiting for `cube.trend {"ran"}` or
-    /// `cube.reduce {"ran"}`: the id, the command, the layers and how many dates (see
-    /// [`cmd::cube::land_for`]).
-    pub(crate) trend_results: Vec<(u64, &'static str, cmd::cube::Kept)>,
-    /// Rasters the app made on a thread for an Analysis workflow, waiting for its command with
-    /// `{"ran"}` (see [`cmd::workflows::raster_land`]).
-    pub(crate) raster_results: Vec<(u64, cmd::workflows::Made)>,
-    /// The ids of the Analysis workflows running on a thread (see
-    /// [`cmd::workflows::raster_start`]), apart from the downloads'.
-    pub(crate) raster_runs: Vec<(u64, policy::Continuation)>,
     /// Set where nothing waits on a command but a shell (`rustgis-cli run`): long runs a command
     /// works out where it's called (a trend over a state from a data cube) take the app's larger
     /// bounds, as its panes do on a thread, and tell their progress (a share, 0 to 1, and 1 when
@@ -2419,6 +2456,7 @@ impl Session {
         let mut session = Session {
             project,
             new_map_basemap: None,
+            new_map_paper: None,
             basemap_choices: 0,
             path: None,
             log: project_log::SessionLog::default(),
@@ -2606,13 +2644,7 @@ impl Session {
             plugin_panels: std::collections::BTreeMap::new(),
             panels_to_refresh: std::collections::BTreeSet::new(),
             plugin_watch: Default::default(),
-            downloading: Vec::new(),
-            downloaded: Vec::new(),
-            downloaded_reach: Vec::new(),
-            landed_reads: Vec::new(),
-            landed_windows: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            landed_pages: Vec::new(),
+            work: ProjectWork::default(),
             url_requests: Vec::new(),
             window_view: None,
             file_outputs: Vec::new(),
@@ -2647,11 +2679,6 @@ impl Session {
             retry_tries: 0,
             retry_run: 0,
             quiet_failure: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            sql_results: Vec::new(),
-            trend_results: Vec::new(),
-            raster_results: Vec::new(),
-            raster_runs: Vec::new(),
             long_runs: None,
             zarr_off_frame: false,
             zarr_seen: 0,
@@ -2702,6 +2729,8 @@ impl Session {
         session.say_unread_styles();
         // A project opened: its layers keep new ids above those field packages hold.
         session.keep_field_floors();
+        // A project saves a join, not its columns: here before anything reads the layers (#4161).
+        session.refresh_joins();
         session
     }
 
@@ -2712,11 +2741,11 @@ impl Session {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn sql_ran(&mut self, sql: &str, database: Option<&str>, out: rustgis_data::source::duckdb::Output) -> u64 {
         self.next_pending = self.next_pending.wrapping_add(1);
-        if self.sql_results.len() >= 8 {
-            self.sql_results.remove(0);
+        if self.work.sql_results.len() >= 8 {
+            self.work.sql_results.remove(0);
         }
         let database = database.and_then(|d| cmd::layer::database_param(&serde_json::json!({"database": d}))).map(|d| d.label());
-        self.sql_results.push((self.next_pending, sql.to_string(), database, out));
+        self.work.sql_results.push((self.next_pending, sql.to_string(), database, out));
         self.next_pending
     }
 
@@ -2725,12 +2754,12 @@ impl Session {
     pub fn download_started(&mut self) -> u64 {
         self.next_pending = self.next_pending.wrapping_add(1);
         // A few at a time: past that many, the oldest are forgotten.
-        if self.downloading.len() >= 64 {
-            let retired = self.downloading.remove(0);
+        if self.work.downloading.len() >= 64 {
+            let retired = self.work.downloading.remove(0);
             self.retire_download_claim(retired, "this download was retired because 64 downloads were already pending");
             self.notify("1 pending download was retired because 64 downloads were already pending", true);
         }
-        self.downloading.push(self.next_pending);
+        self.work.downloading.push(self.next_pending);
         self.next_pending
     }
 
@@ -2739,7 +2768,7 @@ impl Session {
     pub fn download_landed(&mut self, id: u64, bytes: Vec<u8>) -> bool {
         let landed = self.landed(id);
         if landed {
-            self.downloaded.push((id, bytes.into()));
+            self.work.downloaded.push((id, bytes.into()));
         }
         landed
     }
@@ -2748,14 +2777,14 @@ impl Session {
     /// handed over: a GeoLibre project downloaded so is read within that reach
     /// (`layer.addDownload`), and one handed over without it reaches only the internet.
     pub fn download_read_at(&mut self, id: u64, reach: render::rustgis_tiles::address::Reach) {
-        if !self.downloading.contains(&id) {
+        if !self.work.downloading.contains(&id) {
             return;
         }
         // As many as downloads under way can be: past that, the oldest are forgotten.
-        if self.downloaded_reach.len() >= 64 {
-            self.downloaded_reach.remove(0);
+        if self.work.downloaded_reach.len() >= 64 {
+            self.work.downloaded_reach.remove(0);
         }
-        self.downloaded_reach.push((id, reach));
+        self.work.downloaded_reach.push((id, reach));
     }
 
     /// Hands over a decoded vector area or a service layer's joined feature pages for
@@ -2763,7 +2792,7 @@ impl Session {
     pub fn download_landed_read(&mut self, id: u64, dataset: rustgis_data::Dataset, report: rustgis_data::ReadReport) -> bool {
         let landed = self.landed(id);
         if landed {
-            self.landed_reads.push((id, Box::new((dataset, report))));
+            self.work.landed_reads.push((id, Box::new((dataset, report))));
         }
         landed
     }
@@ -2774,7 +2803,7 @@ impl Session {
     pub fn download_landed_window(&mut self, id: u64, window: cmd::layer::CogWindow) -> bool {
         let landed = self.landed(id);
         if landed {
-            self.landed_windows.push((id, window));
+            self.work.landed_windows.push((id, window));
         }
         landed
     }
@@ -2792,8 +2821,8 @@ impl Session {
     ) -> bool {
         let landed = self.landed(id);
         if landed {
-            self.downloaded.push((id, bytes.into()));
-            self.landed_pages.push((id, cmd::raster::PreparedDownload::new(name, params, page)));
+            self.work.downloaded.push((id, bytes.into()));
+            self.work.landed_pages.push((id, cmd::raster::PreparedDownload::new(name, params, page)));
         }
         landed
     }
@@ -2811,15 +2840,15 @@ impl Session {
             }
             return false;
         }
-        let Some(i) = self.downloading.iter().position(|d| *d == id) else { return false };
-        self.downloading.remove(i);
+        let Some(i) = self.work.downloading.iter().position(|d| *d == id) else { return false };
+        self.work.downloading.remove(i);
         true
     }
 
     /// Whether a download is still under way for this project: `false` once another project was
     /// opened.
     pub fn download_under_way(&self, id: u64) -> bool {
-        self.downloading.contains(&id)
+        self.work.downloading.contains(&id)
     }
 
     /// Forgets a download that failed.
@@ -2828,7 +2857,7 @@ impl Session {
             return;
         }
         self.retire_download_claim(id, "this download failed before it completed");
-        self.downloading.retain(|d| *d != id);
+        self.work.downloading.retain(|d| *d != id);
     }
 
     /// Forgets a download the front end opens itself (a project by its address), saying whether
@@ -2837,9 +2866,9 @@ impl Session {
         if self.download_owner(id).is_err() {
             return false;
         }
-        let current = self.downloading.contains(&id);
+        let current = self.work.downloading.contains(&id);
         self.forget_download_claim(id);
-        self.downloading.retain(|d| *d != id);
+        self.work.downloading.retain(|d| *d != id);
         current
     }
 
@@ -3030,7 +3059,7 @@ impl Session {
 
     /// Whether background work still belongs to this project.
     pub fn download_is_pending(&self, id: u64) -> bool {
-        self.downloading.contains(&id)
+        self.work.downloading.contains(&id)
     }
 
     pub fn map(&self) -> &Map {
@@ -4127,7 +4156,8 @@ impl Session {
         // The merge key asked for applies to this command only, whatever it does; and to a
         // command run by itself, not to those it runs.
         let merge = if self.depth == 0 { self.merge.take() } else { None };
-        let open_layout = self.active_layout;
+        let open_views = self.open_views();
+        let open_s3 = mutates.then(|| self.s3_pending.clone());
         // The project's generation rolls back with it: a project opened part way (a task's step)
         // and then undone is the one before, still open.
         let opened = self.opened;
@@ -4252,7 +4282,7 @@ impl Session {
                     self.undo_height += 1;
                     self.undo.push((
                         snap,
-                        open_layout,
+                        open_views,
                         label,
                         self.actor.clone(),
                         state,
@@ -4260,6 +4290,7 @@ impl Session {
                         trust.clone(),
                         construction_snapshot,
                         allocations,
+                        open_s3.unwrap_or_default(),
                     ));
                 } else if files.is_some()
                     && let Some(step) = self.undo.last_mut()
@@ -4297,12 +4328,20 @@ impl Session {
                     self.project.keep_layer_ids(&committed);
                 }
                 (self.trusted_tasks, self.trusted_models, self.trusted_notebooks) = trust;
-                self.active_layout = open_layout;
+                self.active_layout = open_views.layout;
+                (self.active_report, self.active_presentation, self.active_notebook) =
+                    (open_views.report, open_views.presentation, open_views.notebook);
                 self.active_layer = open_layer;
                 // Replaced during the command: what it held beside itself (its undo history, its
                 // trust, its unsaved state) comes back with it.
                 if self.opened != opened {
                     opened_files = self.give_back(opened);
+                }
+                // Restore the choices from command start, after give_back (which holds
+                // replacement-time state) and when the command failed without replacing.
+                if let Some(open_s3) = open_s3 {
+                    self.s3_pending = open_s3;
+                    s3_connections::refresh_pending_candidates(self);
                 }
                 if let Some(files) = files {
                     self.file_identity = files.identity;
@@ -4510,6 +4549,7 @@ impl Session {
             layer_selection_of: self.layer_selection_of.take(),
             table_layer: self.table_layer,
             table_standalone: self.table_standalone,
+            s3_pending: take(&mut self.s3_pending),
             tool: self.tool,
             measurements: take(&mut self.measurements),
             topology_errors: take(&mut self.topology_errors),
@@ -4523,13 +4563,7 @@ impl Session {
             #[cfg(feature = "geolibre")]
             started: take(&mut self.started),
             plugin_runs: take(&mut self.plugin_runs),
-            downloading: take(&mut self.downloading),
-            downloaded: take(&mut self.downloaded),
-            downloaded_reach: take(&mut self.downloaded_reach),
-            landed_reads: take(&mut self.landed_reads),
-            landed_windows: take(&mut self.landed_windows),
-            #[cfg(not(target_arch = "wasm32"))]
-            landed_pages: take(&mut self.landed_pages),
+            work: take(&mut self.work),
             #[cfg(not(target_arch = "wasm32"))]
             opening_databases: take(&mut self.opening_databases),
             #[cfg(not(target_arch = "wasm32"))]
@@ -4539,11 +4573,6 @@ impl Session {
             plugin_retries: take(&mut self.plugin_retries),
             url_waits: take(&mut self.url_waits),
             style_view: self.style_view.take(),
-            #[cfg(not(target_arch = "wasm32"))]
-            sql_results: take(&mut self.sql_results),
-            trend_results: take(&mut self.trend_results),
-            raster_results: take(&mut self.raster_results),
-            raster_runs: take(&mut self.raster_runs),
             edit_counts: take(&mut self.edit_counts),
             abandoned_open_reads: Vec::new(),
         }
@@ -4578,6 +4607,7 @@ impl Session {
             layer_selection_of,
             table_layer,
             table_standalone,
+            s3_pending,
             tool,
             measurements,
             topology_errors,
@@ -4591,13 +4621,7 @@ impl Session {
             #[cfg(feature = "geolibre")]
             started,
             plugin_runs,
-            downloading,
-            downloaded,
-            downloaded_reach,
-            landed_reads,
-            landed_windows,
-            #[cfg(not(target_arch = "wasm32"))]
-            landed_pages,
+            work,
             #[cfg(not(target_arch = "wasm32"))]
             opening_databases,
             #[cfg(not(target_arch = "wasm32"))]
@@ -4607,11 +4631,6 @@ impl Session {
             plugin_retries,
             url_waits,
             style_view,
-            #[cfg(not(target_arch = "wasm32"))]
-            sql_results,
-            trend_results,
-            raster_results,
-            raster_runs,
             edit_counts,
             abandoned_open_reads: _,
         } = *a;
@@ -4625,6 +4644,7 @@ impl Session {
         (self.project_starts, self.history_from_file) = (project_starts, history_from_file);
         (self.trusted_tasks, self.trusted_models, self.trusted_notebooks) = (trusted_tasks, trusted_models, trusted_notebooks);
         (self.active_layer, self.table_layer, self.table_standalone, self.tool) = (active_layer, table_layer, table_standalone, tool);
+        self.s3_pending = s3_pending;
         (self.layer_selection, self.layer_selection_of) = (layer_selection, layer_selection_of);
         (self.measurements, self.topology_errors, self.edit_counts) = (measurements, topology_errors, edit_counts);
         (self.path, self.model_run, self.style_view) = (path, model_run, style_view);
@@ -4635,28 +4655,20 @@ impl Session {
         self.url_waits.stop_every_summary();
         (self.pending, self.plugin_runs, self.plugin_retries, self.url_waits) = (pending, plugin_runs, plugin_retries, url_waits);
         let replaced = std::mem::replace(&mut self.file_outputs, file_outputs);
-        (self.downloading, self.downloaded, self.url_requests) = (downloading, downloaded, url_requests);
-        self.downloaded_reach = downloaded_reach;
+        self.work = work;
+        self.url_requests = url_requests;
         self.restore_policy_work(policy_work);
-        self.landed_reads = landed_reads;
-        self.landed_windows = landed_windows;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.landed_pages = landed_pages;
             // The replacement's opens are its own; one it was yet to start goes with it.
             self.opening_databases = opening_databases;
             cmd::connections::given_back(&mut self.opening_databases);
             self.missed_opens = missed_opens;
             self.deferred_databases = None;
         }
-        (self.trend_results, self.raster_results, self.raster_runs) = (trend_results, raster_results, raster_runs);
         #[cfg(feature = "geolibre")]
         {
             self.started = started;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.sql_results = sql_results;
         }
         replaced
     }
@@ -6214,9 +6226,12 @@ impl Session {
     }
 
     /// Forgets undo/redo and extent history and marks the project clean (after new/open, or a
-    /// front end setting up how the project starts): what [`PutAside`] holds, dropped.
+    /// front end setting up how the project starts): what [`PutAside`] holds, dropped, except the
+    /// pending S3 choices and in-flight opens that stay with the current project.
     pub fn clear_history(&mut self) {
         let mut replaced = self.take_project_state();
+        // Clearing history leaves the current project waiting for its S3 choices.
+        self.s3_pending = std::mem::take(&mut replaced.s3_pending);
         // So are the DEMs its open left to be read after it showed (#4383).
         self.terrain_blocks_opening = std::mem::take(&mut replaced.terrain_blocks_opening);
         // The layers still opening are the project's own, which stays. The opens said without
@@ -6318,20 +6333,32 @@ impl Session {
         Ok(Value::Null)
     }
 
+    fn open_views(&self) -> OpenViews {
+        OpenViews {
+            layout: self.active_layout,
+            report: self.active_report,
+            presentation: self.active_presentation,
+            notebook: self.active_notebook,
+        }
+    }
+
     /// Puts `p` in the project's place, for Undo, Redo or a restored checkpoint, keeping what a
-    /// swap doesn't take back. Returns the project swapped out, the layout open in it, its trust
-    /// and its constructions.
+    /// swap doesn't take back. Returns the project swapped out, the views open in it, its trust,
+    /// its constructions, and its pending S3 choices.
     fn swap_project(
         &mut self,
         p: Project,
-        saved: Option<usize>,
+        saved: OpenViews,
         trust: (policy::Trust, policy::Trust, policy::Trust),
         constructions: construction::Cache,
+        s3_pending: Vec<s3_connections::PendingS3>,
         mut files: Option<&mut ProjectFiles>,
-    ) -> (Project, Option<usize>, (policy::Trust, policy::Trust, policy::Trust), construction::Cache) {
-        let (open, was) = (self.open_layout_name(), self.active_layout);
+    ) -> (Project, OpenViews, (policy::Trust, policy::Trust, policy::Trust), construction::Cache, Vec<s3_connections::PendingS3>) {
+        let (open, was) = (self.open_layout_name(), self.open_views());
         let cur = std::mem::replace(&mut self.project, p);
         let old_constructions = std::mem::replace(&mut self.constructions, constructions);
+        let old_s3 = std::mem::replace(&mut self.s3_pending, s3_pending);
+        s3_connections::refresh_pending_candidates(self);
         let old_trust = (
             std::mem::replace(&mut self.trusted_tasks, trust.0),
             std::mem::replace(&mut self.trusted_models, trust.1),
@@ -6342,28 +6369,34 @@ impl Session {
             std::mem::swap(&mut self.path, &mut files.path);
             std::mem::swap(&mut self.opened_package, &mut files.opened_package);
         }
+        let replaced_project = files.as_ref().is_some_and(|f| f.identity != self.file_identity);
         self.project.keep_table_ids(&cur);
         self.project.keep_layer_ids(&cur);
         self.project.keep_field_ids(&cur);
         self.keep_field_floors();
-        self.reopen_layout(open, saved);
+        self.reopen_layout(open, saved.layout);
+        if replaced_project {
+            self.active_report = saved.report.filter(|i| *i < self.project.reports.len());
+            self.active_presentation = saved.presentation.filter(|i| *i < self.project.presentations.len());
+            self.active_notebook = saved.notebook.filter(|i| *i < self.project.notebooks.len());
+        }
         self.keep_time_position(&cur);
         self.keep_tile_pick(&cur);
         self.keep_headers_said(&cur);
         self.keep_read_notes(&cur);
         self.keep_synced(&cur);
         // Only within one project: a step that opened another (a task's) swaps whole projects.
-        if files.as_ref().is_some_and(|f| f.identity != self.file_identity) {
+        if replaced_project {
             self.undo_memory.checkpoints.clear();
             self.undo_memory.dropped_checkpoints.clear();
         }
-        if files.as_ref().is_none_or(|f| f.identity == self.file_identity) && self.keep_shared_remote(&cur) {
+        if !replaced_project && self.keep_shared_remote(&cur) {
             self.mark_unsaved();
         }
         if self.restorable > 0 {
             self.remember_slid_labels();
         }
-        (cur, was, old_trust, old_constructions)
+        (cur, was, old_trust, old_constructions, old_s3)
     }
 
     /// Whether the current call comes from the Assistant, an agent, a plugin, or an attributed
@@ -6386,9 +6419,12 @@ impl Session {
         // A step moved inside a command that fails is somewhere else in the history after it.
         self.attempt.disturbed = true;
         self.merged = None;
-        let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.undo.pop() else { return false };
+        let Some((p, saved, label, actor, state, mut files, trust, constructions, _, s3_pending)) = self.undo.pop() else {
+            return false;
+        };
         self.undo_height = self.undo_height.saturating_sub(1);
-        let (mut cur, was, old_trust, old_constructions) = self.swap_project(p, saved, trust, constructions, files.as_mut());
+        let (mut cur, was, old_trust, old_constructions, old_s3) =
+            self.swap_project(p, saved, trust, constructions, s3_pending, files.as_mut());
         if !self.is_agent_caller() {
             self.user_steps = self.user_steps.wrapping_add(1);
         }
@@ -6404,6 +6440,7 @@ impl Session {
             old_trust,
             old_constructions,
             allocations,
+            old_s3,
         ));
         self.touch_geometry_except(&kept);
         true
@@ -6414,8 +6451,11 @@ impl Session {
         // A step moved inside a command that fails is somewhere else in the history after it.
         self.attempt.disturbed = true;
         self.merged = None;
-        let Some((p, saved, label, actor, state, mut files, trust, constructions, _)) = self.redo.pop() else { return false };
-        let (mut cur, was, old_trust, old_constructions) = self.swap_project(p, saved, trust, constructions, files.as_mut());
+        let Some((p, saved, label, actor, state, mut files, trust, constructions, _, s3_pending)) = self.redo.pop() else {
+            return false;
+        };
+        let (mut cur, was, old_trust, old_constructions, old_s3) =
+            self.swap_project(p, saved, trust, constructions, s3_pending, files.as_mut());
         if !self.is_agent_caller() {
             self.user_steps = self.user_steps.wrapping_add(1);
         }
@@ -6432,6 +6472,7 @@ impl Session {
             old_trust,
             old_constructions,
             allocations,
+            old_s3,
         ));
         self.touch_geometry_except(&kept);
         true

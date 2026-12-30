@@ -201,7 +201,7 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter. GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server tables, ArcGIS layers, GML, CSV and workbook WKT columns, and sources read through GDAL or DuckDB keep both where the geometry supports them. Exceptions include File Geodatabase multipatches, SQL Server curves and geographies larger than a hemisphere, GML boxes and envelopes, and the measures and some heights of layers with curves read through GDAL. GeoJSON, TopoJSON and KML keep heights. LandXML, supported DXF entities and city-model lines also keep vertex heights. To export features with both, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT. GeoJSON and GeoParquet 1.1 keep heights on export."
+        "Keep the source file where heights or measures matter. GeoPackage, Shapefile, FlatGeobuf, GeoParquet, File Geodatabase, PostGIS or SQL Server tables, ArcGIS layers, GML, CSV and workbook WKT columns, and sources read through GDAL or DuckDB keep both where the geometry supports them. Exceptions include File Geodatabase multipatches, SQL Server curves and geographies larger than a hemisphere, GML boxes and envelopes, and the measures and some heights of layers with curves read through GDAL. GeoJSON, TopoJSON and KML keep heights. LandXML, supported DXF entities and city-model lines also keep vertex heights. To export features with both, write a GeoPackage, Shapefile, FlatGeobuf, GeoParquet 2.0, PostGIS table or CSV with WKT. GeoJSON, GeoParquet 1.1, KML, KMZ and GPX keep heights on export. GPX omits polygon holes and their heights."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -266,8 +266,8 @@ loss_codes! {
     DroppedMask => (
         "dropped.mask",
         Dropped,
-        "A layer's mask was cleared because its map no longer has a compatible mask layer by that name.",
-        "Copy or add the mask layer with the layer it masks."
+        "A layer's mask was cleared because its map no longer has a compatible mask layer by that name, or left out of a web map, web scene, web layer or web style, which draw each layer whole.",
+        "Copy or add the mask layer with the layer it masks. For a web item, clip the layer to the mask first, or share a picture of the map, which keeps it."
     ),
     DroppedMaskCoverage => (
         "dropped.mask-coverage",
@@ -380,7 +380,7 @@ loss_codes! {
     DroppedSymbolLayers => (
         "dropped.symbol-layers",
         Dropped,
-        "Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes, a marker symbol's layers or a marker line's own symbol layers past the first 16, a fill symbol's fills past the first 8, or a line or fill symbol's layers past the first 64, so the layer draws its bottom ones. A fill symbol's outlines under its last one are left out too, as a polygon draws one outline, and a symbol nested more than 64 elements deep in its file (pattern fills' and arrow lines' symbols inside one another).",
+        "Symbol layers of an imported style past the most a layer holds were left out: a line symbol's strokes, a marker symbol's layers or a marker line's own symbol layers past the first 16, a fill symbol's fills past the first 8, or a line or fill symbol's layers past the first 64, so the layer draws its bottom ones. A fill symbol's outlines under its last one are left out too, as a polygon draws one outline, and a symbol nested more than 64 elements deep in its file (pattern fills' and arrow lines' symbols inside one another). An interpolated line's layer is left out where nothing of it is drawn, its values or widths all outside what it draws, where it shows only between two clear ends, or where it has no colour that reads.",
         "Merge symbol layers in the source style so that it has no more than that, or draw the rest as a copy of the layer above it; for outlines, keep one per fill symbol, or draw the others as a line layer of the polygons' outlines.",
     ),
     DroppedStyleEffect => (
@@ -634,6 +634,12 @@ loss_codes! {
         Changed,
         "A number or time was rounded to what the format or the field holds.",
         "Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field)."
+    ),
+    ChangedAlphaScale => (
+        "changed.alpha-scale",
+        Changed,
+        "A georeferenced GeoTIFF stores alpha as a fraction of the opaque value. The opacity stays the same but the numbers change.",
+        "For calculations in the original units, multiply the saved alpha by the divisor in the notice. Keep the original file."
     ),
     ChangedDateType => (
         "changed.date-type",
@@ -1034,13 +1040,13 @@ loss_codes! {
     ApproximatedQgisExport => (
         "approximated.qgis-export",
         Approximated,
-        "An exported QGIS style (.qml) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols of a layer that isn't of points written as one symbol of their base size, sizes and widths by a field's range of values left out under an expression's, markers smaller than a point, lines of no width or stacked marks larger or farther off than RustGIS draws them by such a range, a range too narrow for QGIS, classes by an expression, label classes by a clause, labels' text, sizes, colours and angles by an expression, or a heat map's weight written as RustGIS has it, which QGIS may read otherwise, a heat map's colour ramp sampled where the style has no room for all the places it turns, image markers written as circles, an extrusion raised on the map by QGIS's 2.5D renderer, labels beside a line's middle written centred on it, polygon labels curved along their centre lines written centred, offsets of labels QGIS doesn't offset left out, a halo in a colour that stands out from each label's own colour written in one colour, how much labels keep off the layer's features written as QGIS's obstacle weight, markers smaller than a point written at a point, classes switched off that only expressions paint written switched on, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.",
+        "An exported QGIS style (.qml) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols of a layer that isn't of points written as one symbol of their base size, sizes and widths by a field's range of values left out under an expression's, markers smaller than a point, lines of no width or stacked marks larger or farther off than RustGIS draws them by such a range, a range too narrow for QGIS, classes by an expression, label classes by a clause, labels' text, sizes, colours and angles by an expression, or a heat map's weight written as RustGIS has it, which QGIS may read otherwise, a heat map's colour ramp sampled where the style has no room for all the places it turns, a stroke that fades along a dashed or offset line written in one colour, or without its cap and join, image markers written as circles, an extrusion raised on the map by QGIS's 2.5D renderer, labels beside a line's middle written centred on it, polygon labels curved along their centre lines written centred, offsets of labels QGIS doesn't offset left out, a halo in a colour that stands out from each label's own colour written in one colour, how much labels keep off the layer's features written as QGIS's obstacle weight, markers smaller than a point written at a point, classes switched off that only expressions paint written switched on, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.",
         "Check the layer in QGIS after loading the style, and set the part the notice names by hand there.",
     ),
     ApproximatedQgisImport => (
         "approximated.qgis-import",
         Approximated,
-        "A QGIS style read by Import QGIS Style (or with a QGIS project) draws part of a layer's look otherwise than QGIS draws it: a heat map's radius, its colour ramp where RustGIS's fade from clear can't follow it, its render quality or its legend's colour bar, or the heat map left out on a layer that isn't of points or is drawn as tiles; point clusters' or displacement's colour, opacity, shape, distances, placement or labels, or grouping left out on a layer that isn't of points, is drawn as tiles or is under a heat map; or a 2.5D renderer's features drawn flat, some (a height of 0 or less, or no number) or all (a height or symbol RustGIS's extrusion doesn't take, a layer in degrees or not of polygons, a field the layer hasn't); sizes or widths by a field the layer hasn't are drawn at its symbols' own; a curve drawn by hand in a size, width or angle assistant isn't followed; line markers' dashes are drawn solid, their round ends square, and their square or round ends scaled with their length when sized by expression; or the offsets of a marker's layers sized by expression are scaled with its size where QGIS leaves them.",
+        "A QGIS style read by Import QGIS Style (or with a QGIS project) draws part of a layer's look otherwise than QGIS draws it: a heat map's radius, its colour ramp where RustGIS's fade from clear can't follow it, its render quality or its legend's colour bar, or the heat map left out on a layer that isn't of points or is drawn as tiles; point clusters' or displacement's colour, opacity, shape, distances, placement or labels, or grouping left out on a layer that isn't of points, is drawn as tiles or is under a heat map; or a 2.5D renderer's features drawn flat, some (a height of 0 or less, or no number) or all (a height or symbol RustGIS's extrusion doesn't take, a layer in degrees or not of polygons, a field the layer hasn't); sizes or widths by a field the layer hasn't are drawn at its symbols' own; an interpolated line is drawn fading between the two colours at its ends, in one colour where a field or an expression sets them or where only one is drawn, and in one width; a curve drawn by hand in a size, width or angle assistant isn't followed; line markers' dashes are drawn solid, their round ends square, and their square or round ends scaled with their length when sized by expression; the offsets of a marker's layers sized by expression are scaled with its size where QGIS leaves them; or a layer's features' blending mode is left out on a raster or on tiles.",
         "Check the layer against QGIS, and set the part the notice names by hand in the Symbology pane where it has the setting (RustGIS picks a heat map's render quality itself and draws its own colour bar in legends, which takes no QGIS legend settings).",
     ),
     ApproximatedServiceStyle => (
@@ -1138,6 +1144,18 @@ loss_codes! {
         Assumed,
         "A line's one-way value was not understood, so RustGIS took the line as open both ways.",
         "Write the one-way field using supported values (1, yes, FT or F as drawn; -1, reverse, TF or T against it; 0, no, B, both or empty for both ways; N or none for closed)."
+    ),
+    DroppedJoin => (
+        "dropped.join",
+        Dropped,
+        "A join, or the fields it adds, was left out.",
+        "Save or package the project, which holds the table or layer a join reads, and give a layer at most 16 joins."
+    ),
+    ChangedJoin => (
+        "changed.join",
+        Changed,
+        "Joined fields were written as the layer's own fields, without the join that kept them up to date.",
+        "Keep the project: what was packaged no longer follows changes to the joined table."
     ),
 }
 

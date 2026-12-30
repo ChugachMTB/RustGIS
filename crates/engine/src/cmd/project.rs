@@ -688,6 +688,9 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     s.table_standalone = None;
     // The layout open when it was saved; one the file doesn't have is the map view (#3446).
     s.active_layout = s.project.saved_open_layout();
+    s.active_report = None;
+    s.active_presentation = None;
+    s.active_notebook = None;
     s.tool = Tool::Explore;
     s.clear_history();
     // Drop any cached network graph whose owning layer left with the replaced project or its undo history.
@@ -1150,7 +1153,7 @@ pub(crate) fn database_needs_open(layer: &rustgis_map::Layer) -> bool {
 fn new(s: &mut Session, p: &Value) -> CmdResult {
     let mut project = Project::new(super::ps(p, "name").unwrap_or("Untitled"));
     if let Some(basemap) = s.new_map_basemap {
-        project.map_mut().basemap = basemap;
+        super::navigate::set_new_look(project.map_mut(), basemap, s.new_map_paper);
     }
     reset(s, project)?;
     s.path = None;
@@ -1895,7 +1898,7 @@ pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened,
                             continue;
                         }
                         if projection == rustgis_map::Projection::Engineering {
-                            let tiles = super::navigate::ready_map(m, true);
+                            let tiles = super::navigate::ready_drawing_map(m);
                             if tiles > 0 {
                                 removed_tiles.push((m.name.clone(), tiles));
                             }

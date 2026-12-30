@@ -236,6 +236,9 @@ impl Session {
     /// Private pre-handler capture shared by native reads and the exact scoped archive entry.
     /// Preparation runs outside command dispatch and needs its own last-resort panic guard.
     fn capture_read(&mut self, command: &str, params: &Value) -> Result<crate::cmd::reads::ReadAhead, String> {
+        // Before the worker takes its copy of the rows, and before it works for nothing (#4161).
+        self.refresh_joins();
+        crate::cmd::join::refuse_write(self, command, params)?;
         let label = self.registry.get(command).map(|spec| spec.label).unwrap_or(command);
         let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.capture_read_inner(command, params)))
             .unwrap_or_else(|payload| Err(crate::bug(label, payload.as_ref())));
@@ -253,8 +256,8 @@ impl Session {
         let original_params = params;
         // Zooms without params (the ribbon's Full Extent and Zoom To Layer), label commands, Paste
         // Symbology, tasks, notebooks, Feature Cache's fills, Prepare Plugin Environment and
-        // summaries and trends over time with null params read as `{}`; other reads still need an
-        // object.
+        // summaries and trends over time and a STAC search with null params read as `{}`; other reads
+        // still need an object.
         let null_as_empty = crate::cmd::shown::COMMANDS.contains(&command)
             || matches!(
                 command,
@@ -269,6 +272,7 @@ impl Session {
                     | "zarr.reduce"
                     | "cube.reduce"
                     | "cube.trend"
+                    | "stac.search"
             );
         let mut params = if null_as_empty && params.is_null() {
             Default::default()
@@ -366,6 +370,9 @@ impl Session {
         (|s: &mut Self| -> Result<crate::cmd::reads::ReadAhead, String> {
             let mut op = s.authorize(command, &Value::Object(params))?;
             s.check_read_command(&op)?;
+            if let CommandOp::Registered { spec, params } = &op.op {
+                s.open_first(spec, params, &mut op.node)?;
+            }
             let copy_command = matches!(command, "model.run" | "script.run" | "task.run" | "notebook.run") && s.policy_user();
             if copy_command {
                 // The native copy of a model, script, task or notebook may read through several
@@ -526,7 +533,7 @@ impl Session {
         let source = self.registry.get(command).map(|spec| spec.id);
         self.with_unread_bools(source, |s| {
             if let CommandOp::Registered { spec, params } = &op.op {
-                s.open_export(spec, params, &mut op.node)?;
+                s.open_first(spec, params, &mut op.node)?;
             }
             let node = op.node.clone();
             let run = s.with_node(node, |s| crate::cmd::exports::export_start_raw(s, &op))?;
@@ -1255,11 +1262,11 @@ impl Session {
         if let Some(why) = self.extensions().blocks(id) {
             // Only its own completion may release the raster, as `finish_raster` does.
             if let Some(run) = params.get("ran").and_then(Value::as_u64)
-                && let Some(c) = self.raster_results.iter().find(|(n, _)| *n == run).and_then(|(_, m)| m.continuation.as_ref())
+                && let Some(c) = self.work.raster_results.iter().find(|(n, _)| *n == run).and_then(|(_, m)| m.continuation.as_ref())
                 && c.node.id() == id
                 && self.check_delivery_owner(c).is_ok()
             {
-                self.raster_results.retain(|(n, _)| *n != run);
+                self.work.raster_results.retain(|(n, _)| *n != run);
             }
             return Err(why);
         }
@@ -1296,7 +1303,7 @@ impl Session {
         let resolved = self.given_paths(self.policy_agent(), id, params)?;
         let (given, params) = (params, &*resolved);
         if let Some(id_of_run) = params.get("ran").and_then(Value::as_u64)
-            && let Some(c) = self.raster_results.iter().find(|(n, _)| *n == id_of_run).and_then(|(_, m)| m.continuation.clone())
+            && let Some(c) = self.work.raster_results.iter().find(|(n, _)| *n == id_of_run).and_then(|(_, m)| m.continuation.clone())
         {
             self.continuation_owner(&c)?;
             if id != c.node.id() {
@@ -1381,6 +1388,8 @@ impl Session {
         let node = op.node.clone();
         let number = node.number;
         let result = self.with_node(node, |s| crate::cmd::gp::execute(s, op, control, opts));
+        // A tool run by itself passes no `invoke`: a model's next step reads what it changed.
+        self.refresh_joins();
         if let Ok((value, _)) = &result {
             // Engine apply's result identifies the actual output kind. An identically named
             // layer must never substitute for a produced standalone table (or vice versa).
@@ -1430,6 +1439,7 @@ impl Session {
     /// A UI completion resumes the stored owner; scoped callers must already be that owner.
     pub fn finish_raster(&mut self, command: &str, id: u64, params: &Value) -> CmdResult {
         let c = self
+            .work
             .raster_results
             .iter()
             .find(|(n, _)| *n == id)
@@ -1441,7 +1451,7 @@ impl Session {
         // A run whose extension was turned off while it ran is never finished: its raster is
         // let go here rather than kept to no end.
         if let Some(why) = self.extensions().blocks(c.node.id()) {
-            self.raster_results.retain(|(n, _)| *n != id);
+            self.work.raster_results.retain(|(n, _)| *n != id);
             return Err(why);
         }
         let mut params = params.clone();
@@ -1460,12 +1470,19 @@ impl Session {
         if self.depth == 0 && self.on_journal.is_some() {
             self.journal_command_caller = Some(self.journal_caller(op.node.id()));
         }
+        // Joined columns (#4161) are worked out around every command, whatever runs it (`run`,
+        // a script's, task's or plugin's step, a background read landing), and none may write one.
+        self.refresh_joins_and(self.depth == 0);
+        if let CommandOp::Registered { spec, params } = &op.op {
+            crate::cmd::join::refuse_write(self, spec.id, params)?;
+        }
         // Where the layers of an add land is the command's own, a script's or a task's line too:
         // each starts afresh, and the command it is a part of gets its own back. One run by itself
         // is part of none, whatever a panic left.
         let outer_landing = self.landing.replace(crate::cmd::navigate::Landing::default()).filter(|_| self.depth > 0);
         let result = self.invoke_unfloored(op, txn);
         self.landing = outer_landing;
+        self.refresh_joins_and(self.depth == 0);
         // Whatever the command replaced, new features stay above the ids field packages hold: here,
         // where every command runs (a script's or a task's lines too), so the next one allocates
         // above them.
@@ -1512,7 +1529,7 @@ impl Session {
                 let selection_epoch = None;
                 let mut node = node;
                 let run = |s: &mut Session| {
-                    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.open_export(&spec, &params, &mut node)))
+                    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.open_first(&spec, &params, &mut node)))
                         .unwrap_or_else(|payload| {
                             let incident = rustgis_data::incident::caught(payload.as_ref());
                             Err(rustgis_data::incident::message(spec.label, spec.mutates, &incident.id))
@@ -1524,11 +1541,16 @@ impl Session {
                         let editor = s.trust_editor(spec.id, &params);
                         let add = |s: &mut Session| {
                             let before = crate::service_logins::before(s, spec.id, &params)?;
+                            let joined = spec.mutates.then(|| crate::cmd::join::hold(s));
                             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| spec.run.call(s, &params)))
                                 .unwrap_or_else(|payload| {
                                     let incident = rustgis_data::incident::caught(payload.as_ref());
                                     Err(rustgis_data::incident::message(spec.label, spec.mutates, &incident.id))
                                 });
+                            // Refused here, inside the transaction, so what it did is undone.
+                            let result = result.and_then(|value| {
+                                joined.as_deref().map_or(Ok(()), |held| crate::cmd::join::check(s, held)).map(|()| value)
+                            });
                             // A nested plugin command may fail after making additions. Its outer
                             // transaction owns rollback; mark those additions anonymous meanwhile.
                             if let Some(before) = before {
@@ -1790,6 +1812,10 @@ impl Session {
     /// Layer and table targets bound on the currently executing `gp.run` tool node, so a deferred
     /// GeoLibre run can refuse inputs created during the same plugin command before staging.
     /// Returns `None` if the expected `gp.run` tool child is missing so callers fail closed.
+    ///
+    /// What the command made is a `Layer` or `Table` here, as each of a plugin's calls is bound once
+    /// those before it ran. Names of what is still to be made (`Target::MadeDataset` and the like)
+    /// come only in a plan of several steps, a script's or a model's, which plugins can't run.
     pub(crate) fn current_tool_targets(&self) -> Option<(Vec<(u64, u32, u64)>, Vec<u32>)> {
         let node = self.policy.nodes.last().and_then(|n| n.children.first())?;
         let mut layers = Vec::new();
@@ -1816,12 +1842,17 @@ impl Session {
         let node = self.policy.nodes.last().cloned().ok_or("late work needs an authorized initiating operation")?;
         self.continuation_for(node)
     }
-    /// Runs an export's `opens` step (opening a saved login) after admission and before
+    /// Runs an export's or a read's `opens` step (opening a saved login) after admission and before
     /// `with_node` installs the execution continuation and request predicate. Only if `opens`
     /// actually changed this session's web-login identity is the node's web runtime snapshot
     /// refreshed (preserving non-web admission snapshots).
-    fn open_export(&mut self, spec: &crate::CommandSpec, params: &Value, node: &mut Arc<Node>) -> Result<(), String> {
-        let crate::OffTheWindow::Export { opens: Some(opens), .. } = spec.off_the_window else { return Ok(()) };
+    fn open_first(&mut self, spec: &crate::CommandSpec, params: &Value, node: &mut Arc<Node>) -> Result<(), String> {
+        use crate::{OffTheWindow, cmd::reads::ReadSpec};
+        let (OffTheWindow::Export { opens: Some(opens), .. } | OffTheWindow::Read(ReadSpec { opens: Some(opens), .. })) =
+            spec.off_the_window
+        else {
+            return Ok(());
+        };
         self.continuation_for(node.clone())?.check()?;
         let before = crate::render::rustgis_tiles::logins::account_identity(self.web_logins.session_id())?;
         opens(self, params)?;

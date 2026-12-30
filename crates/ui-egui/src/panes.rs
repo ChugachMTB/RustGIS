@@ -14,9 +14,10 @@ use rustgis_engine::map::effects::{HeatMap, bin_colour, heat_colour};
 use rustgis_engine::map::fills::FillLayer;
 use rustgis_engine::map::raster::{Flats, GENERALIZE_MAX, Normalizer, RasterLegend, RasterStyle, ReliefTones, Rock, relief_ambient};
 use rustgis_engine::map::symbology::{
-    ArrowHalf, ArrowHeads, ClassRef, ClassStyle, Dash, LegendEntry, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke,
-    MAX_LABEL, MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, MAX_UNIQUE, MAX_UNIQUE_CLASSES,
-    MIN_MARKER_INTERVAL, OPEN_ABOVE, OPEN_BELOW, OTHER_VALUES, Placements, fmt_num, normalize_label, one_line, range_label,
+    ArrowHalf, ArrowHeads, ClassRef, ClassStyle, Dash, LegendEntry, LineArrow, LineCap, LineGradient, LineJoin, LineMark, LineMarkers,
+    LineStroke, MAX_LABEL, MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL, MAX_STROKE_OFFSET, MAX_STROKE_WIDTH, MAX_STROKES, MAX_UNIQUE,
+    MAX_UNIQUE_CLASSES, MIN_MARKER_INTERVAL, OPEN_ABOVE, OPEN_BELOW, OTHER_VALUES, Placements, fmt_num, normalize_label, one_line,
+    range_label,
 };
 use rustgis_engine::map::tiles::{TileKind, TileLayer};
 use rustgis_engine::map::{
@@ -1143,8 +1144,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         }
                     });
                     if open {
-                        app.session.table_standalone = Some(id);
-                        app.session.table_layer = None;
+                        crate::table::open_standalone(app, id);
                     }
                 });
             }
@@ -3386,8 +3386,7 @@ fn catalog(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 }
                 for (id, n) in tables {
                     if ui.link(crate::i18n::shaped(&n)).clicked() {
-                        app.session.table_standalone = Some(id);
-                        app.session.table_layer = None;
+                        crate::table::open_standalone(app, id);
                     }
                 }
             });
@@ -3451,6 +3450,7 @@ fn folder_browser(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         "grib",
                         "grb2",
                         "grib2",
+                        "hdf",
                         // A GrADS descriptor, read with the data file it names (#3888).
                         "ctl",
                         // A File Geodatabase's folder, listed as data above.
@@ -4790,6 +4790,19 @@ fn tool_form_number(tool: &str, name: &str, text: &str) -> Value {
 fn launch_tool_form(app: &mut RustGisApp, spec: &'static rustgis_engine::analysis::ToolSpec, ctx: &egui::Context) {
     #[cfg(target_arch = "wasm32")]
     let _ = ctx;
+    // Explain the same refusal as the runner in the interface language, before starting a job.
+    if let Some((tool, flag)) = rustgis_engine::cmd::gp::geolibre_output_folder(spec) {
+        let mut lines = vec![tl!("RustGIS can't keep output folders.").to_string()];
+        if tool == "raster_to_tiles" {
+            lines.push(crate::i18n::fmt("For a single tile archive, use {tool}.", &[("tool", tl_raw!("Raster to PMTiles"))]));
+        }
+        lines.push(crate::i18n::fmt(
+            "To save separate files, run `geolibre {tool}` with `--{flag}` in a terminal on your computer.",
+            &[("tool", tool), ("flag", flag)],
+        ));
+        app.gp.last = Some((false, lines));
+        return;
+    }
     let mut params = serde_json::Map::new();
     // The tools of a suite or a plugin read their inputs as text; a plugin's is handed
     // every parameter, so it gets only those it declares.
@@ -7949,6 +7962,45 @@ fn stroke_changes(cur: LineStroke, was: LineStroke, new: LineStroke) -> LineStro
     }
 }
 
+/// The row of a stroke's gradient: on or off, and the colours the line starts and ends in. Turned
+/// on, it goes from a tint of `own`, the stroke's colour, to that colour: a pale one, or a dark one
+/// of a colour that is hard to see on white itself.
+fn gradient_row(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    st: LineStroke,
+    own: rustgis_engine::map::Rgba,
+    set: &impl Fn(&mut RustGisApp, LineStroke),
+) {
+    ui.label(tl!("Gradient"));
+    ui.horizontal(|ui| {
+        let mut on = st.gradient.is_some();
+        let tip = tl!("Changes the color along the line, by distance, from its first vertex to its last");
+        if ui.checkbox(&mut on, tl!("Along the line")).on_hover_text(tip).changed() {
+            let opaque = egui::Color32::from_rgb(own.r(), own.g(), own.b());
+            let towards = if crate::theme::contrast(opaque, egui::Color32::WHITE) < 2.0 { 0 } else { 255 };
+            let from = own.lerp(rustgis_engine::map::Rgba::new(towards, towards, towards, own.a()), 0.7);
+            set(app, LineStroke { gradient: on.then_some(LineGradient { from, to: own }), ..st });
+        }
+        let Some(g) = st.gradient else { return };
+        let mut now = g;
+        for (color, tip) in [(&mut now.from, tl!("The color where the line starts")), (&mut now.to, tl!("The color where the line ends"))] {
+            let (resp, picked) = crate::widgets::rgba_button(ui, *color);
+            // Read out by which end it is, not as "Color" twice.
+            ui.ctx().accesskit_node_builder(resp.id, |node| node.set_label(tip));
+            let resp = resp.on_hover_text(tip);
+            if let Some(picked) = picked {
+                crate::widgets::one_step_per_press(app, &resp);
+                *color = picked;
+            }
+        }
+        if now != g {
+            set(app, LineStroke { gradient: Some(now), ..st });
+        }
+    });
+    ui.end_row();
+}
+
 /// The rows of a stroke's arrow (`a`): its widths, its head, which ends and half, curved, and
 /// how often along the line, and its outline.
 fn arrow_rows(app: &mut RustGisApp, ui: &mut Ui, i: usize, st: LineStroke, a: LineArrow, set: &impl Fn(&mut RustGisApp, LineStroke)) {
@@ -8548,6 +8600,9 @@ fn strokes_preview(p: &egui::Painter, (x0, x1): (f32, f32), y: f32, strokes: &[L
         }
         let w = (w * k).max(0.5);
         let pad = cap_pad(st, w);
+        // A gradient runs over the whole preview, as it runs over the whole line on the map.
+        let fade = st.fade().filter(|g| g.from != g.to);
+        let ink = move |x: f32| c32(fade.map_or(c, |g| g.from.lerp(g.to, f64::from((x - x0) / (x1 - x0).max(1.0)))));
         // The dashes along the preview, scaled as the strokes are. Solid when the map draws the
         // pattern solid: under a pixel a round on this screen, at the pattern's own size.
         let steps: Vec<f32> = st.dash.map(|d| d.even_steps().iter().map(|v| v * k).collect()).unwrap_or_default();
@@ -8567,13 +8622,26 @@ fn strokes_preview(p: &egui::Painter, (x0, x1): (f32, f32), y: f32, strokes: &[L
         } else {
             runs.push((x0, x1));
         }
+        let mut y = y;
+        if fade.is_some() {
+            // On the pixels egui puts a plain segment on, so a thin line is as sharp.
+            Stroke::new(w, c32(c)).round_center_to_pixel(p.ctx().pixels_per_point(), &mut y);
+        }
         for (from, to) in runs {
             if st.cap == LineCap::Round {
-                p.circle_filled(pos2(from, y), w / 2.0, c32(c));
-                p.circle_filled(pos2(to, y), w / 2.0, c32(c));
+                p.circle_filled(pos2(from, y), w / 2.0, ink(from));
+                p.circle_filled(pos2(to, y), w / 2.0, ink(to));
             }
             let (a, b) = if st.cap == LineCap::Square { (from - pad, to + pad) } else { (from, to) };
-            p.line_segment([pos2(a, y), pos2(b, y)], Stroke::new(w, c32(c)));
+            if fade.is_none() {
+                p.line_segment([pos2(a, y), pos2(b, y)], Stroke::new(w, c32(c)));
+            } else {
+                // A point at least every 4 points: between two, egui blends the colours, which
+                // isn't the map's blend where their opacities differ.
+                let n = ((b - a) / 4.0).ceil().clamp(1.0, 65_536.0) as usize;
+                let at = (0..=n).map(|i| pos2(a + (b - a) * i as f32 / n as f32, y)).collect();
+                p.add(egui::Shape::line(at, egui::epaint::PathStroke::new_uv(w, move |_, at| ink(at.x))));
+            }
         }
     }
 }
@@ -9455,7 +9523,7 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                 set_strokes(app, class, &next);
             };
             egui::Grid::new(("stroke_grid", i)).num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
-                let (c, w) = st.resolve(&base);
+                let w = st.resolve(&base).1;
                 // A point's marks are markers.
                 if !points {
                     let input_label = ui.label(tl!("Draw"));
@@ -9492,19 +9560,28 @@ fn line_strokes_editor(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
                     ui.end_row();
                 }
                 ui.label(tl!("Color"));
-                ui.horizontal(|ui| {
-                    let mut cc = c32(c);
-                    let resp = crate::widgets::color_button(ui, &mut cc);
-                    if resp.changed() {
-                        crate::widgets::one_step_per_press(app, &resp);
-                        set(app, LineStroke { color: Some(rgba(cc)), ..st });
-                    }
-                    let mut from_symbol = st.color.is_none();
-                    if ui.checkbox(&mut from_symbol, tl!("From symbol")).on_hover_text(tl!("Use each feature's line color")).changed() {
-                        set(app, LineStroke { color: if from_symbol { None } else { Some(c) }, ..st });
-                    }
+                // The stroke's own colour, kept but not drawn while a gradient is.
+                let own = LineStroke { gradient: None, ..st }.resolve(&base).0;
+                let color_row = ui.add_enabled_ui(st.fade().is_none(), |ui| {
+                    ui.horizontal(|ui| {
+                        let mut cc = c32(own);
+                        let resp = crate::widgets::color_button(ui, &mut cc);
+                        if resp.changed() {
+                            crate::widgets::one_step_per_press(app, &resp);
+                            set(app, LineStroke { color: Some(rgba(cc)), ..st });
+                        }
+                        let mut from_symbol = st.color.is_none();
+                        if ui.checkbox(&mut from_symbol, tl!("From symbol")).on_hover_text(tl!("Use each feature's line color")).changed() {
+                            set(app, LineStroke { color: if from_symbol { None } else { Some(own) }, ..st });
+                        }
+                    });
                 });
+                color_row.response.on_disabled_hover_text(tl!("The gradient is drawn instead. Turn it off to use this color."));
                 ui.end_row();
+                // Markers and arrows don't take one.
+                if !points && st.markers.is_none() && st.arrow.is_none() {
+                    gradient_row(app, ui, st, own, &set);
+                }
                 ui.label(tl!("Width"));
                 ui.horizontal(|ui| {
                     let mut ww = w;
@@ -11662,6 +11739,152 @@ pub(crate) mod tests {
         assert_eq!(stroke_json(&both)["gradient"], json!({"from": "#FF0000FF", "to": "#0000FF80"}));
     }
 
+    /// The Symbology pane with Rivers active, drawn as `strokes`.
+    fn rivers_strokes_pane(strokes: Value) -> egui_kittest::Harness<'static, RustGisApp> {
+        let mut app = RustGisApp::with_sample();
+        app.session.active_layer = Some(layer(&app, "Rivers"));
+        app.run("layer.lineStrokes", json!({"layer": "Rivers", "strokes": strokes})).unwrap();
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(400.0, 1600.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                symbology(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        h
+    }
+
+    /// **Along the line** turns a stroke's gradient on, from a tint of its colour to that colour,
+    /// and off again with the colour kept; while it is on, the stroke's own colour can't be picked.
+    /// Markers and arrows, which don't take one, have no such row (#2524).
+    #[test]
+    fn the_gradient_row_turns_a_gradient_on_and_off() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use rustgis_engine::map::Rgba;
+        let stroke = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer_by_name("Rivers").unwrap().line_strokes[0];
+        let off = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.query_all_by_label("From symbol").filter(|n| n.accesskit_node().is_disabled()).count()
+        };
+        let tints = [("#0064C8", Rgba::rgb(179, 209, 239)), ("#FFFFFF", Rgba::rgb(77, 77, 77)), ("#90CAF9", Rgba::rgb(43, 61, 75))];
+        for (own, tint) in tints {
+            let mut h = rivers_strokes_pane(json!([{"width": 3, "color": own}]));
+            assert_eq!(off(&h), 0);
+            h.get_by_label("Along the line").click();
+            h.run_steps(3);
+            let own = Rgba::from_hex(own).unwrap();
+            assert_eq!(stroke(&h).gradient, Some(LineGradient { from: tint, to: own }));
+            assert_eq!((stroke(&h).color, off(&h)), (Some(own), 1));
+            h.get_by_label("Along the line").click();
+            h.run_steps(3);
+            assert_eq!((stroke(&h).gradient, stroke(&h).color, off(&h)), (None, Some(own), 0));
+        }
+        for drawn in [json!({"markers": {"mark": "circle"}}), json!({"arrow": {}})] {
+            let h = rivers_strokes_pane(json!([drawn]));
+            assert!(h.query_by_label("Along the line").is_none(), "{drawn}");
+        }
+    }
+
+    /// Each end of a gradient has its own colour button, named for it, and a drag in its picker
+    /// changes that end alone, in one Undo step however many colours it passes.
+    #[test]
+    fn a_gradients_ends_are_picked_apart() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::map::Rgba;
+        let was = LineGradient { from: Rgba::rgb(10, 20, 30), to: Rgba::rgb(40, 50, 60) };
+        for end in ["The color where the line starts", "The color where the line ends"] {
+            let mut app = RustGisApp::with_sample();
+            app.run(
+                "layer.lineStrokes",
+                json!({"layer": "Rivers", "strokes": [{"gradient": {"from": was.from.hex(), "to": was.to.hex()}}]}),
+            )
+            .unwrap();
+            let stroke = |app: &RustGisApp| app.session.map().layer_by_name("Rivers").unwrap().line_strokes[0];
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 500.0)).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    let set = |app: &mut RustGisApp, st: LineStroke| {
+                        app.run("layer.lineStrokes", json!({"layer": "Rivers", "strokes": [stroke_json(&st)]})).unwrap();
+                    };
+                    let st = stroke(app);
+                    gradient_row(app, ui, st, Rgba::rgb(0, 0, 0), &set);
+                },
+                app,
+            );
+            h.run_steps(3);
+            assert_eq!(stroke(h.state()).gradient, Some(was), "showing the row keeps its colours");
+            h.get_by_label(end).click();
+            h.run_steps(3);
+            let before = h.state().session.undo_depth();
+            let red = h.query_all_by_role(Role::SpinButton).next().unwrap().rect().center();
+            h.hover_at(red);
+            h.run_steps(1);
+            h.drag_at(red);
+            h.run_steps(1);
+            let mut passed = Vec::new();
+            for step in 1..=4 {
+                h.hover_at(red + vec2(20.0 * step as f32, 0.0));
+                h.run_steps(1);
+                passed.push(stroke(h.state()).gradient.unwrap());
+            }
+            h.drop_at(red + vec2(80.0, 0.0));
+            h.run_steps(2);
+            passed.dedup();
+            assert!(passed.len() > 1, "a drag passes several colours: {passed:?}");
+            let now = stroke(h.state()).gradient.unwrap();
+            let (changed, kept) = if end.ends_with("starts") { (now.from, now.to) } else { (now.to, now.from) };
+            let (from, other) = if end.ends_with("starts") { (was.from, was.to) } else { (was.to, was.from) };
+            assert!(changed.r() > from.r() && (changed.g(), changed.b(), kept) == (from.g(), from.b(), other), "{now:?}");
+            assert_eq!(h.state().session.undo_depth(), before + 1);
+            h.state_mut().run("edit.undo", Value::Null).unwrap();
+            assert_eq!(stroke(h.state()).gradient, Some(was));
+        }
+    }
+
+    /// A line's patch (the Layers pane's rows, the Symbology pane's class rows) and the Strokes
+    /// preview fade as the line does on the map: across the whole patch, dashes and round caps
+    /// too, blended as the map blends them where one end is clear, however long the patch. A line of
+    /// an odd width is moved onto the pixels, its caps with it.
+    #[test]
+    fn a_gradient_fades_across_its_patch() {
+        use rustgis_engine::map::Rgba;
+        let g = LineGradient { from: Rgba::rgb(255, 0, 0), to: Rgba::new(0, 0, 255, 0) };
+        for (dash, lines, width, long) in
+            [(None, 1, 4.0, 100.0), (Dash::new(&[20.0, 20.0]), 3, 4.0, 100.0), (None, 1, 3.0, 100.0), (None, 1, 4.0, 2000.0)]
+        {
+            let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(long + 4.0, 14.0));
+            let want = |x: f32| c32(g.from.lerp(g.to, f64::from((x - 2.0) / long)));
+            let line = LineStroke { width: Some(width), gradient: Some(g), ..LineStroke::default() };
+            let y = if width == 3.0 { 7.5 } else { 7.0 };
+            for cap in [LineCap::Butt, LineCap::Round, LineCap::Square] {
+                let strokes = [LineStroke { dash, cap, ..line }];
+                let stack = Stack { strokes: &strokes, ..Stack::default() };
+                let base = Symbol::default_for(GeometryType::Polyline, 0);
+                let mut out = egui::Context::default()
+                    .run_ui(egui::RawInput::default(), |ui| patch_sized(ui.painter(), r, &base, GeometryType::Polyline, None, stack));
+                out.textures_delta.clear();
+                let (mut fades, mut caps) = (0, 0);
+                for c in &out.shapes {
+                    match &c.shape {
+                        egui::Shape::Path(p) => {
+                            let egui::epaint::ColorMode::UV(ink) = &p.stroke.color else { panic!("one colour: {p:?}") };
+                            assert!(p.points.windows(2).all(|w| w[1].x - w[0].x <= 4.0 + 1e-3), "{:?}", p.points);
+                            assert!(p.points.iter().all(|at| ink(r, *at) == want(at.x) && at.y == y), "{:?}", p.points);
+                            fades += 1;
+                        }
+                        egui::Shape::Circle(c) => {
+                            assert_eq!((c.fill, c.center.y), (want(c.center.x), y));
+                            caps += 1;
+                        }
+                        egui::Shape::LineSegment { .. } => panic!("a line in one colour"),
+                        _ => {}
+                    }
+                }
+                assert_eq!((fades, caps), (lines, if cap == LineCap::Round { 2 * lines } else { 0 }), "{dash:?} {cap:?}");
+            }
+        }
+    }
+
     /// Rock is stored as opaque RGB: its real picker must not expose an alpha control whose
     /// premultiplied channels would turn black at zero. RGB edits still use the command/Undo path.
     #[test]
@@ -12703,6 +12926,43 @@ pub(crate) mod tests {
             assert_eq!(h.state().gp.values.get(name).map(String::as_str), Some(path));
         }
         plugins::unload("pick-paths");
+    }
+
+    /// A folder can't come back as a layer. Only XYZ tiles have the single-archive alternative (#6347).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_form_refuses_a_geolibre_output_folder_before_starting_a_job() {
+        use rustgis_engine::cmd::gp;
+        // The tool list is global. Give this process its own manifests, without installing a runner.
+        if crate::isolate_account_test("panes::tests::the_form_refuses_a_geolibre_output_folder_before_starting_a_job") {
+            return;
+        }
+        let mut app = RustGisApp::with_sample();
+        if gp::geolibre_status()["supported"] == false {
+            return; // The UI crate can also be built without GeoLibre.
+        }
+        let tools = json!([
+            {"id": "raster_to_tiles", "params": [{"name": "output_dir", "io_role": "output", "required": true}]},
+            {"id": "lidar_tile", "params": [{"name": "output_directory", "io_role": "output", "required": false}]}
+        ]);
+        gp::external_load_manifests(&tools.to_string()).unwrap();
+        let ctx = egui::Context::default();
+        #[cfg(target_os = "linux")]
+        crate::i18n::pseudo::set(true);
+        for (tool, flag, tiles) in [("raster_to_tiles", "output_dir", true), ("lidar_tile", "output_directory", false)] {
+            let spec = rustgis_engine::analysis::tool(&format!("geolibre:{tool}")).unwrap();
+            launch_tool_form(&mut app, spec, &ctx);
+            assert!(app.gp.tool_run.is_none() && app.gp.web_run.is_none(), "{tool} started a job");
+            let (ok, lines) = app.gp.last.take().unwrap();
+            assert!(!ok);
+            assert_eq!(lines[0], tl!("RustGIS can't keep output folders."));
+            assert_eq!(lines.len(), if tiles { 3 } else { 2 });
+            if tiles {
+                assert!(lines[1].contains(tl_raw!("Raster to PMTiles")), "{lines:?}");
+            }
+            let hint = lines.last().unwrap();
+            assert!(hint.contains(&format!("geolibre {tool}")) && hint.contains(&format!("--{flag}")), "{lines:?}");
+        }
     }
 
     /// Run starts a built-in tool on a thread of its own: the pane shows it running, with Cancel,

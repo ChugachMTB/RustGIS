@@ -710,7 +710,7 @@ fn permission_policy_native_raster_rejects_non_object_params_before_queuing() {
         s.run("layer.select", &json!({"layer":source})).unwrap();
         for params in [json!(7), json!([]), json!("defaults"), json!(false), Value::Null] {
             assert!(raster_start(&mut s, command, &params).is_err(), "{command}: {params}");
-            assert!(s.raster_runs.is_empty(), "{command}: a rejected request queued no worker");
+            assert!(s.work.raster_runs.is_empty(), "{command}: a rejected request queued no worker");
         }
     }
 }
@@ -5083,7 +5083,9 @@ fn scoped_background_read_keeps_each_callers_routing_rules() {
         ("style.apply", json!({"layer": "Countries", "name": "Area labels"}), (true, true), (false, false)),
         ("analysis.route", json!({}), (true, true), (false, true)),
         ("stac.search", json!({"intersects": "selection", "buffer": 5}), (true, true), (false, false)),
-        ("stac.search", json!({"intersects": "selection"}), (false, false), (false, false)),
+        ("stac.search", json!({"intersects": "selection"}), (true, true), (false, false)),
+        ("stac.search", json!({}), (true, true), (false, false)),
+        ("stac.exportScript", json!({"intersects": "selection"}), (false, false), (false, false)),
         ("stac.exportScript", json!({"bbox": [0, 0, 1, 1], "buffer": 5}), (false, false), (false, false)),
         ("stac.area", json!({"path": "area.geojson"}), (true, true), (false, false)),
         ("raster.gcpFit", json!({"points": [[0, 0, 10.0, 45.0], [1, 0, 11.0, 45.0], [0, 1, 10.0, 44.0]]}), (true, true), (false, true)),

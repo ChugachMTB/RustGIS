@@ -586,14 +586,19 @@ also reports excess strokes under `dropped.over-limit`; each stack keeps its fir
 Finite marker angles wrap to the equivalent turn without a loss notice.
 
 A stroke can change colour along the line, to show the direction of a flow, a route or a river:
-by command, `"gradient"` on a stroke gives its colour at the line's first vertex and at its last.
-The colour follows the distance along the line, not its vertices, and stays where it is as the map
-zooms and pans. A line of several parts fades once, through its parts in turn; lines merged
-with **Merge features** each fade on their own, and so does each piece of one that the edge of a
-world map cuts. In a PDF or an SVG
-such a stroke is a picture, not a vector, and a notice says so. A shared web style, web layer, web
-map or web scene leaves out every stacked stroke, this one too, which a notice also says. Markers and arrows don't take a gradient, which the
-command says:
+**Gradient** › **Along the line** gives it two colours, where the line starts and where it ends. It
+starts with a tint of the stroke's own **Color**, which is kept, greyed out, until the gradient is
+turned off. Every class drawn with the stroke fades in the same two colours, also where its
+**Color** is **From symbol**: pick a class in **Strokes for** to give it a gradient of its own.
+The colour follows the distance along the line, not its vertices, and stays where it is
+as the map zooms and pans. The patches of the Layers and Symbology panes and a layout's legend fade
+too. A line of several parts fades once, through its parts in turn; lines merged with **Merge
+features** each fade on their own, and so does each piece of one that the edge of a world map cuts.
+In a PDF or an SVG such a stroke is a picture, not a vector, and a notice says so. A shared web
+style, web layer, web map or web scene leaves out every stacked stroke, this one too, which a notice
+also says. Markers and arrows don't take a gradient, so a stroke drawn as them has no such row, and
+keeps the gradient it had. QGIS's interpolated line is read as such a stroke, and written from one.
+By command, `"gradient"` on a stroke:
 
 ```text
 layer.lineStrokes={"layer":"Rivers","strokes":[{"width":3,"gradient":{"from":"#B3E5FC","to":"#01579B"}}]}
@@ -1504,10 +1509,12 @@ the Layers pane, it changes what that pane shows, not the layer, so it isn't a s
 
 ## Layer effects
 
-On the **Style** tab, **Masking** shows a layer only inside another layer's polygons (a tile
-layer, such as a WMS map, takes one from **Masking** in its menu in the Layers pane, or
-`map.setTiles` with `"mask"`, and is added already masked with `"mask"` in `map.addTiles`, or in
-`service.add` for a layer added as map tiles, such as a WMS or WMTS layer);
+On the **Style** tab, **Masking** shows a layer only inside another layer's polygons, all of them
+together (where two overlap is inside), leaving out the features the mask layer's definition
+query, time window and display filters hide (a tile layer, such as a WMS map, takes one from
+**Masking** in its menu in the Layers pane, or `map.setTiles` with `"mask"`, and is added already
+masked with `"mask"` in `map.addTiles`, or in `service.add` for a layer added as map tiles, such
+as a WMS or WMTS layer);
 **Display Filters** show different features at different scales (a SQL condition per scale
 range); **Aggregation** draws points as hexagon or square bins coloured by count (the darkest for the most points a bin on the map holds),
 as a heat map, or near points as clusters.
@@ -1740,7 +1747,8 @@ ground near and far. The polygon layer may be hidden. Moving a slider keeps the 
 puts all three at 0, which takes the tone off, mask and all. `"mask": null` applies the tone to the
 whole layer again, and removing the polygon layer takes the mask off and says so. **Raster to
 PMTiles** and **Hosted Imagery** refuse a raster with a mask, its tone's or its own, as web tiles
-have no page to measure the edge on; a web map page draws a raster without masks, and says so.
+have no page to measure the edge on; a web map, web layer, web style or web scene draws its layers
+without masks, and says so.
 
 **Masking** can also show a layer only where a raster's values are in a range, such as a rock
 texture on slopes above 25° or a shading on the plains below 300 m. Pick the **Raster** (a slope

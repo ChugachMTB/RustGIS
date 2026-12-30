@@ -26577,10 +26577,10 @@ fn raster_export_paths_report_band_class_and_credit_changes() {
     crate::cmd::raster::add_raster(&mut s, "Metadata", rustgis_map::RasterLayer::from_bytes(r, "metadata.tif", bytes)).unwrap();
     let bytes = geotiff::write(&other, 0).unwrap();
     crate::cmd::raster::add_raster(&mut s, "Other", rustgis_map::RasterLayer::from_bytes(other, "other.tif", bytes)).unwrap();
-    let check = |s: &Session, mark, bytes: &[u8]| {
+    let check = |s: &Session, mark, bytes: &[u8], all: bool| {
         let notes = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n");
         for text in [
-            "3 of its 5 bands written",
+            if all { "all 5 bands written" } else { "3 of its 5 bands written" },
             "class names of band(s) 2 aren't written",
             "Copyright tag holds ASCII",
             "2 band or class name(s) held control characters",
@@ -26591,7 +26591,7 @@ fn raster_export_paths_report_band_class_and_credit_changes() {
         assert_eq!(credits.len(), 1);
         assert_eq!(credits[0].loss, Some(rustgis_data::loss::LossCode::ChangedEncoding));
         let written = rustgis_data::raster::read_bytes("written.tif", bytes).unwrap();
-        assert_eq!(written.band_count(), 3);
+        assert_eq!(written.band_count(), if all { 5 } else { 3 });
         assert_eq!(written.bands[0].name, "red name");
         assert_eq!(written.bands[0].classes, ["zero", "one name"]);
         assert_eq!(written.copyright.as_deref(), Some("(c) Owner"));
@@ -26599,7 +26599,7 @@ fn raster_export_paths_report_band_class_and_credit_changes() {
     for cog in [false, true] {
         let mark = s.notice_mark();
         let (_, bytes) = crate::cmd::raster::geotiff_bytes(&mut s, &json!({"layer": "Metadata", "cog": cog})).unwrap();
-        check(&s, mark, &bytes);
+        check(&s, mark, &bytes, false);
     }
     let points = [[0, 0, 10, 42], [2, 0, 12, 42], [0, 2, 10, 40]];
     for (cmd, mut params) in [
@@ -26611,9 +26611,17 @@ fn raster_export_paths_report_band_class_and_credit_changes() {
     ] {
         let path = dir.join(format!("{cmd}.tif"));
         params["path"] = json!(path);
+        // The warp reopens from the file. Refuse a three-band COG and check the metadata on the plain file keeping all five.
+        let all = cmd == "raster.georeference";
+        if all {
+            let error = s.run(cmd, &params).unwrap_err();
+            assert!(error.contains("3 of") && error.contains("5 bands"), "{error}");
+            assert!(!path.exists());
+            params["cog"] = json!(false);
+        }
         let mark = s.notice_mark();
         s.run(cmd, &params).unwrap();
-        check(&s, mark, &std::fs::read(path).unwrap());
+        check(&s, mark, &std::fs::read(path).unwrap(), all);
     }
     for (second, changed) in [("Metadata", false), ("Other", true)] {
         let mark = s.notice_mark();
@@ -37037,6 +37045,176 @@ fn a_failed_command_reopens_the_layout_open_before_it() {
     assert_eq!(s.active_layout.and_then(|i| s.project.layouts.get(i)).map(|l| l.name.as_str()), Some("A"));
 }
 
+fn saved_s3_connection(id: &str, bucket: &str) -> crate::connections::Connection {
+    crate::connections::Connection {
+        id: id.into(),
+        name: id.into(),
+        kind: "s3".into(),
+        options: std::collections::BTreeMap::from([("buckets".into(), bucket.into())]),
+        ..Default::default()
+    }
+}
+
+fn project_with_choices() -> Session {
+    let mut s = world();
+    for name in ["First", "Second"] {
+        s.run("report.new", &json!({"name": name, "layer": "Countries", "fields": ["name"]})).unwrap();
+        s.run("presentation.new", &json!({"name": name})).unwrap();
+        s.run("notebook.new", &json!({"name": name})).unwrap();
+    }
+    s.active_report = Some(1);
+    s.active_presentation = Some(1);
+    s.active_notebook = Some(1);
+    s.connections.connections.push(saved_s3_connection("first", "maps"));
+    s.connections.connections.push(saved_s3_connection("second", "maps"));
+    s.s3_pending.push(crate::s3_connections::PendingS3 {
+        source: "s3://maps/data".into(),
+        endpoint: None,
+        bucket: "maps".into(),
+        candidates: vec!["first".into(), "second".into()],
+    });
+    s
+}
+
+#[test]
+fn project_choices_do_not_carry_over_even_when_the_indices_fit() {
+    let mut s = project_with_choices();
+    let text = serde_json::to_string(&s.project).unwrap();
+    s.run("project.openText", &json!({"text": text})).unwrap();
+    assert_eq!((s.project.reports.len(), s.project.presentations.len(), s.project.notebooks.len()), (2, 2, 2));
+    assert_eq!((s.active_report, s.active_presentation, s.active_notebook), (None, None, None));
+    assert!(s.s3_pending.is_empty());
+}
+
+#[test]
+fn project_choices_return_after_failed_replacement() {
+    let mut s = project_with_choices();
+    s.clear_history();
+    assert_eq!(s.s3_pending.len(), 1);
+    let mut during = None;
+    let result = s.guarded("Task", true, |s| {
+        s.run("project.new", &json!({"name": "Other"}))?;
+        during = Some((s.s3_pending.is_empty(), s.active_report, s.active_presentation, s.active_notebook));
+        Err("a later step failed".into())
+    });
+    assert_eq!(result.unwrap_err(), "a later step failed");
+    assert_eq!(during, Some((true, None, None, None)));
+    assert_eq!(s.s3_pending.len(), 1);
+    assert_eq!(s.s3_pending[0].candidates, ["first", "second"]);
+    assert_eq!((s.active_report, s.active_presentation, s.active_notebook), (Some(1), Some(1), Some(1)));
+}
+
+#[test]
+fn project_s3_choices_roll_back_without_or_before_replacement() {
+    let mut s = project_with_choices();
+    let original = s.s3_pending.clone();
+    // A choice removed in an earlier step returns when a later step fails without replacing.
+    let mut during = None;
+    let result = s.guarded("Task", true, |s| {
+        s.s3_pending.clear();
+        during = Some(s.s3_pending.len());
+        Err("later step failed".into())
+    });
+    assert_eq!(result.unwrap_err(), "later step failed");
+    assert_eq!(during, Some(0));
+    assert_eq!(s.s3_pending, original);
+
+    // A choice added before a replacement is rolled back with the command, not kept via PutAside.
+    s.connections.connections.push(saved_s3_connection("extra", "imported"));
+    let mut during = None;
+    let result = s.guarded("Task", true, |s| {
+        s.s3_pending.push(crate::s3_connections::PendingS3 {
+            source: "s3://imported/layer".into(),
+            endpoint: None,
+            bucket: "imported".into(),
+            candidates: vec!["extra".into()],
+        });
+        s.run("project.new", &json!({"name": "Other"}))?;
+        during = Some(s.s3_pending.len());
+        Err("replacement step failed".into())
+    });
+    assert_eq!(result.unwrap_err(), "replacement step failed");
+    assert_eq!(during, Some(0));
+    assert_eq!(s.s3_pending, original);
+}
+
+#[test]
+fn project_choices_follow_undo_and_redo_across_replacement() {
+    let mut s = project_with_choices();
+    s.active_report = Some(0);
+    s.active_presentation = Some(0);
+    s.active_notebook = Some(0);
+    s.connections.connections.push(saved_s3_connection("third", "other"));
+    let original_s3 = s.s3_pending.clone();
+    let other_text = serde_json::to_string(&world().project).unwrap();
+    let replacement_s3 = crate::s3_connections::PendingS3 {
+        source: "s3://other/data".into(),
+        endpoint: None,
+        bucket: "other".into(),
+        candidates: vec!["third".into()],
+    };
+
+    // Case 1: replacement clears all choices (project.new); undo restores them and redo clears again.
+    s.guarded("Replace With New", true, |s| {
+        s.run("project.new", &json!({"name": "Blank"}))?;
+        Ok(Value::Null)
+    })
+    .unwrap();
+    assert_eq!((s.active_report, s.active_presentation, s.active_notebook), (None, None, None));
+    assert!(s.s3_pending.is_empty());
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!((s.active_report, s.active_presentation, s.active_notebook), (Some(0), Some(0), Some(0)));
+    assert_eq!(s.s3_pending, original_s3);
+    s.run("edit.redo", &Value::Null).unwrap();
+    assert_eq!((s.active_report, s.active_presentation, s.active_notebook), (None, None, None));
+    assert!(s.s3_pending.is_empty());
+    s.run("edit.undo", &Value::Null).unwrap();
+
+    // Case 2: replacement sets its own open items and S3 choices; undo and redo preserve each project's own.
+    s.guarded("Replace Project", true, |s| {
+        s.run("project.openText", &json!({"text": other_text}))?;
+        for name in ["Alpha", "Beta"] {
+            s.run("report.new", &json!({"name": name, "layer": "Countries", "fields": ["name"]}))?;
+            s.run("presentation.new", &json!({"name": name}))?;
+            s.run("notebook.new", &json!({"name": name}))?;
+        }
+        s.s3_pending.push(replacement_s3.clone());
+        Ok(Value::Null)
+    })
+    .unwrap();
+    assert_eq!((s.active_report, s.active_presentation, s.active_notebook), (Some(1), Some(1), Some(1)));
+    assert_eq!(s.s3_pending, vec![replacement_s3.clone()]);
+
+    // Undo restores the original project's open items and S3 choices.
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!((s.active_report, s.active_presentation, s.active_notebook), (Some(0), Some(0), Some(0)));
+    assert_eq!(s.s3_pending, original_s3);
+
+    // Redo restores the replacement project's open items and S3 choices.
+    s.run("edit.redo", &Value::Null).unwrap();
+    assert_eq!((s.active_report, s.active_presentation, s.active_notebook), (Some(1), Some(1), Some(1)));
+    assert_eq!(s.s3_pending, vec![replacement_s3]);
+
+    // Undo again, then removing the active report removes report 0 ("First"), not the last one.
+    s.run("edit.undo", &Value::Null).unwrap();
+    s.run("report.remove", &json!({})).unwrap();
+    assert_eq!(s.project.reports.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["Second"]);
+
+    // Same-project undo does not overwrite a view-only selection switch, and refreshes S3 candidates
+    // against current saved connections without losing newly added compatible connections.
+    s.run("report.new", &json!({"name": "Third", "layer": "Countries", "fields": ["name"]})).unwrap();
+    s.run("report.activate", &json!({"report": "Second"})).unwrap();
+    s.run("map.rename", &json!({"name": "Renamed"})).unwrap();
+    s.connections.connections.push(saved_s3_connection("added", "maps"));
+    s.run("report.activate", &json!({"report": "Third"})).unwrap();
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.active_report, Some(1));
+    assert_eq!(s.s3_pending[0].candidates, ["first", "second", "added"]);
+    s.connections.connections.retain(|c| c.id != "second");
+    s.run("edit.redo", &Value::Null).unwrap();
+    assert_eq!(s.s3_pending[0].candidates, ["first", "added"]);
+}
+
 /// A command that opens another project part way and then fails (a plugin's command through its
 /// bridge) leaves the project before it open, counted as it was: the interface keeps what it
 /// holds for it.
@@ -44980,7 +45158,7 @@ fn a_cog_windows_read_is_apart_from_adding_it() {
     let mark = s.notice_mark();
     let r = s.run("layer.addDownload", &json!({"id": id, "url": url, "name": "Window"})).unwrap();
     assert_eq!(r["window"], json!({"columns": [256, 512], "rows": [256, 512], "level": 0, "cellSize": 111_320.0 / 1024.0}));
-    assert!(s.landed_windows.is_empty());
+    assert!(s.work.landed_windows.is_empty());
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|n| n.starts_with("Window: a 256 × 256 window of the full image")), "{said:?}");
     let w = s.map().layer_by_name("Window").and_then(|l| l.raster.as_ref()?.preview_ok("test fixture").cloned()).unwrap();
@@ -45002,7 +45180,7 @@ fn a_cog_windows_read_is_apart_from_adding_it() {
     let id = s.download_started();
     s.run("project.new", &json!({})).unwrap();
     assert!(!s.download_landed_window(id, read));
-    assert!(s.landed_windows.is_empty());
+    assert!(s.work.landed_windows.is_empty());
     // Refused as the command refuses them, without the address's keys.
     let bad = |more: Value| {
         let mut q = json!({"url": "https://x.org/a.tif?token=hidden-1330", "bbox": [1, 2, 3, 4]});
@@ -48310,12 +48488,12 @@ fn disabled_extensions_do_not_release_another_callers_raster() {
     s.run("extension.disable", &json!({"id": "imagery"})).unwrap();
     let foreign = Scope::agent(AgentAccess::Refuse, true, "foreign-raster", None, std::sync::Arc::new(Live));
     assert!(s.with_scope(foreign, |s| s.run("raster.function", &json!({"ran": id}))).unwrap().is_err());
-    assert!(s.raster_results.iter().any(|(n, _)| *n == id), "foreign rejection preserves the result");
+    assert!(s.work.raster_results.iter().any(|(n, _)| *n == id), "foreign rejection preserves the result");
     assert!(s.run("dl.remove", &json!({"ran": id, "name": "unrelated"})).is_err());
-    assert!(s.raster_results.iter().any(|(n, _)| *n == id), "another command cannot consume it");
+    assert!(s.work.raster_results.iter().any(|(n, _)| *n == id), "another command cannot consume it");
     s.run("extension.enable", &json!({"id": "imagery"})).unwrap();
     assert!(s.finish_raster("raster.function", id, &p).is_ok());
-    assert!(!s.raster_results.iter().any(|(n, _)| *n == id));
+    assert!(!s.work.raster_results.iter().any(|(n, _)| *n == id));
 }
 
 /// The Analysis pane's single-pass raster tools made on another thread (#1291 step 3): each raster
@@ -51615,6 +51793,185 @@ fn a_model_trained_within_the_work_limit_says_so() {
     assert_eq!(r["epochs"], 3, "{r}");
 }
 
+/// A server for `n` requests: a STAC API at `/v1` that finds one scene, and a static catalog at
+/// `/c/catalog.json` of two folders with a scene each.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stac_catalog(n: usize) -> String {
+    let item = |id: &str| {
+        format!(
+            r#"{{"type": "Feature", "id": "{id}", "collection": "s2", "bbox": [7, 46, 8, 47],
+            "geometry": {{"type": "Polygon", "coordinates": [[[7, 46], [8, 46], [8, 47], [7, 47], [7, 46]]]}},
+            "properties": {{"datetime": "2024-06-02T10:30:00Z", "eo:cloud_cover": 3.5}}, "assets": {{}}}}"#
+        )
+    };
+    let folder = |rel: &str, links: &[&str]| {
+        let links: Vec<_> = links.iter().map(|href| json!({"rel": rel, "href": href})).collect();
+        json!({"type": "Catalog", "id": "c", "stac_version": "1.0.0", "description": "", "links": links}).to_string()
+    };
+    let found = format!(r#"{{"type": "FeatureCollection", "numberMatched": 9, "features": [{}]}}"#, item("found"));
+    serve_routes(
+        vec![
+            ("/v1/search", found),
+            ("/c/catalog.json", folder("child", &["./a/catalog.json", "./b/catalog.json"])),
+            ("/c/a/catalog.json", folder("item", &["./one.json"])),
+            ("/c/b/catalog.json", folder("item", &["./two.json"])),
+            ("/c/a/one.json", item("one")),
+            ("/c/b/two.json", item("two")),
+        ],
+        n,
+    )
+}
+
+/// A STAC search asks its server on its own thread (#6339): landing asks nothing, and gives the
+/// answer, footprints and notices of a search made at once. Cancel at any look lands nothing, and why
+/// a search can't be asked is said whatever changes while it waits.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stac_search_is_read_on_its_thread_and_asks_nothing_as_it_lands() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let said = |s: &Session| s.notices.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    let shapes = json!({"type": "GeometryCollection", "geometries": [
+        {"type": "LineString", "coordinates": [[7.1, 46.1], [7.5, 46.5]]}, {"type": "Point", "coordinates": [7.8, 46.8]}]});
+    // The API: one request by the search made at once and one by the thread, and then nothing listens.
+    // The catalog: five documents each.
+    for (path, p, requests, notes) in [
+        ("v1", json!({"intersects": shapes, "buffer": 100, "bbox": [0, 0, 1, 1], "limit": 900}), 1, 4),
+        ("v1", json!({"bbox": [7, 46, 8, 47], "buffer": 5}), 1, 1),
+        ("c/catalog.json", json!({"collections": "s2", "properties": true}), 5, 0),
+    ] {
+        let mut q = p.clone();
+        q["url"] = json!(format!("{}/{path}", stac_catalog(2 * requests)));
+        let (mut here, mut s) = (Session::new(Project::default()), Session::new(Project::default()));
+        let answer = here.run("stac.search", &q).unwrap();
+        assert!(answer["count"].as_u64().is_some_and(|n| n > 0) && answer["layer"].is_number(), "{answer}");
+        let read = read_ahead(&mut s, "stac.search", &q).unwrap();
+        assert!(read.reads(), "{p}");
+        let read = read.run(&Control::new()).unwrap();
+        assert!(s.map().layers.is_empty() && s.notices.is_empty(), "nothing is said or added before it lands");
+        assert_eq!(read_land(&mut s, read).unwrap(), answer);
+        assert_eq!(said(&s), said(&here));
+        assert_eq!(said(&s).len(), notes, "{p}: {:?}", said(&s));
+        assert_eq!(s.map().layers.len(), 1);
+    }
+
+    // Cancel at each look: between the documents of a catalog too.
+    let q = json!({"url": format!("{}/c/catalog.json", stac_catalog(1_000))});
+    let mut s = Session::new(Project::default());
+    let mut looks = 0;
+    while read_ahead(&mut s, "stac.search", &q).unwrap().run(&Control::cancelled_at_look(looks + 1)).is_err() {
+        looks += 1;
+        assert!(looks < 1_000, "it never finishes");
+    }
+    assert!(looks >= 6, "{looks}");
+    assert!(s.map().layers.is_empty());
+
+    // Nothing selected as it was asked is the answer, whatever is selected by the time it lands.
+    let mut points = rustgis_data::Dataset::new("pts", rustgis_data::GeometryType::Point, vec![]);
+    points.push(Some(rustgis_data::Geometry::Point(rustgis_data::Coord::new(7.5, 46.5))), vec![]);
+    let id = s.map_mut().add_dataset(points);
+    let q = json!({"url": format!("{}/v1", stac_catalog(10)), "intersects": "selection", "layer": id});
+    let read = read_ahead(&mut s, "stac.search", &q).unwrap();
+    assert!(!read.reads());
+    s.map_mut().layer_mut(id).unwrap().selection = vec![0];
+    let read = read.run(&Control::new()).unwrap();
+    assert!(read_land(&mut s, read).unwrap_err().contains("select the features"));
+}
+
+/// A STAC search read on its thread says a true/false value it can't read once, as one made at once does.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stac_search_read_on_its_thread_says_the_flags_it_could_not_read() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    let q = json!({"url": format!("{}/v1", stac_catalog(4)), "properties": "ture", "anonymous": "maybe", "view": "perhaps", "footprints": "nah"});
+    let said = |s: &Session| s.notices.iter().map(|n| n.text.clone()).filter(|n| n.contains("true or false")).collect::<Vec<_>>();
+    let (mut here, mut s) = (Session::new(Project::default()), Session::new(Project::default()));
+    here.run("stac.search", &q).unwrap();
+    let read = read_ahead(&mut s, "stac.search", &q).unwrap().run(&rustgis_analysis::control::Control::new()).unwrap();
+    read_land(&mut s, read).unwrap();
+    let (here, ahead) = (said(&here), said(&s));
+    assert_eq!((here.len(), ahead.len()), (1, 1), "{here:?} {ahead:?}");
+    for flag in ["properties", "anonymous", "view", "footprints"] {
+        assert_eq!((here[0].matches(flag).count(), ahead[0].matches(flag).count()), (1, 1), "{flag}: {here:?} {ahead:?}");
+    }
+    // Values that can be read say nothing.
+    let q = json!({"url": q["url"], "properties": "yes", "footprints": false});
+    let mut s = Session::new(Project::default());
+    let read = read_ahead(&mut s, "stac.search", &q).unwrap().run(&rustgis_analysis::control::Control::new()).unwrap();
+    read_land(&mut s, read).unwrap();
+    assert!(s.notices.is_empty(), "{:?}", s.notices);
+}
+
+/// `stac.search` without parameters (a Quick Access button) is prepared with its defaults.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stac_search_without_parameters_is_read_on_its_thread() {
+    let mut s = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut s, "stac.search", &Value::Null).unwrap();
+    assert!(read.reads());
+}
+
+/// A search on a thread opens a remembered login as it is asked and searches with it, and a logout
+/// while it waits still stops it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_stac_search_read_on_its_thread_opens_a_remembered_login() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    const KEY: &str = "RGSYNTH_stac_search_6339";
+    let (base, asked) = serve_stac_items_behind_a_key(&["a"], Some(KEY), "");
+    let store: std::sync::Arc<dyn rustgis_data::secrets::SecretStore> = std::sync::Arc::new(rustgis_data::secrets::MemorySecrets::new());
+    let mut first = Session::new(Project::default());
+    first.database_logins.set_store(Some(store.clone()));
+    let new = json!({"kind": "stac", "name": "Saved", "address": base, "auth": "header", "keyName": "X-Key"});
+    let connection = first.run("connection.new", &new).unwrap()["id"].as_str().unwrap().to_string();
+    first.run("connection.login", &json!({"id": connection, "apiKey": KEY, "remember": true, "allowInsecure": true})).unwrap();
+    let fresh = || {
+        let mut s = Session::new(Project::default());
+        s.database_logins.set_store(Some(store.clone()));
+        s.connections.connections = first.connections.connections.clone();
+        s
+    };
+    let q = json!({"url": format!("{base}/a.json"), "footprints": false});
+    let mut s = fresh();
+    let read = read_ahead(&mut s, "stac.search", &q).unwrap().run(&Control::new()).unwrap_or_else(|e| panic!("{e}"));
+    let answer = read_land(&mut s, read).unwrap();
+    assert_eq!((answer["read"].as_u64(), answer["failed"].as_u64()), (Some(1), Some(0)), "{answer}");
+    assert!(asked.lock().unwrap().iter().all(|(_, sent)| *sent) && !asked.lock().unwrap().is_empty(), "{asked:?}");
+
+    asked.lock().unwrap().clear();
+    let mut s = fresh();
+    let read = read_ahead(&mut s, "stac.search", &q).unwrap();
+    s.run("connection.logout", &json!({"id": connection})).unwrap();
+    let why = read.run(&Control::new()).err().expect("an ended login was used");
+    assert!(why.contains("account changed") && !why.contains(KEY), "{why}");
+    assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+
+    // Asked anonymously, it neither opens a remembered login nor asks for one that is logged out:
+    // the server is asked without it, and refuses the document.
+    let saved = first.connections.find(&connection).unwrap().clone();
+    let q = json!({"url": q["url"], "footprints": false, "anonymous": true});
+    for remembered in [true, false] {
+        for ahead in [false, true] {
+            let mut s = fresh();
+            if !remembered {
+                s.database_logins.set_store(None);
+            }
+            asked.lock().unwrap().clear();
+            let answer = if ahead {
+                let read = read_ahead(&mut s, "stac.search", &q).and_then(|read| read.run(&Control::new()));
+                read.and_then(|read| read_land(&mut s, read))
+            } else {
+                s.run("stac.search", &q)
+            };
+            let answer = answer.unwrap_or_else(|e| panic!("remembered {remembered}, ahead {ahead}: {e}"));
+            assert_eq!((answer["read"].as_u64(), answer["failed"].as_u64()), (Some(1), Some(1)), "{answer}");
+            assert!(!crate::service_logins::logged_in(&s, &saved), "remembered {remembered}, ahead {ahead}");
+            assert!(asked.lock().unwrap().iter().all(|(_, sent)| !sent) && !asked.lock().unwrap().is_empty(), "{asked:?}");
+        }
+    }
+}
+
 /// A STAC search limited to a shape (`intersects`, from GeoJSON or the selected features, widened
 /// by `buffer` metres): the shape is sent in place of the bbox, what merging leaves out is said
 /// once, and clean input says nothing.
@@ -52826,9 +53183,9 @@ fn output_names_over_their_limit_are_refused() {
         // Started in the background, as the app starts it: refused before any run is kept.
         #[cfg(not(target_arch = "wasm32"))]
         if crate::cmd::workflows::runs_in_background(command).is_some() {
-            let runs = s.raster_runs.len();
+            let runs = s.work.raster_runs.len();
             refused(crate::cmd::workflows::raster_start(&mut s, command, &named(201)).map(|_| Value::Null), command);
-            assert_eq!(s.raster_runs.len(), runs, "{command}: no run kept");
+            assert_eq!(s.work.raster_runs.len(), runs, "{command}: no run kept");
         }
     }
     // A layer pasted as a new one.
@@ -54613,10 +54970,10 @@ fn a_parquet_table_reads_only_the_fields_named() {
     }
     assert_eq!(s.project.tables.len(), 1, "nothing more was added");
     // A download: a Parquet table reads the columns named, a CSV file refuses them.
-    s.downloaded.push((7, std::fs::read(&path).unwrap().into()));
+    s.work.downloaded.push((7, std::fs::read(&path).unwrap().into()));
     let r = s.run("layer.addDownload", &json!({"id": 7, "url": "https://example.com/INFLUD26.parquet", "fields": ["name", "CO_MUN_RES"]}));
     kept(&s, &r.unwrap());
-    s.downloaded.push((
+    s.work.downloaded.push((
         8,
         b"a,b
 1,2

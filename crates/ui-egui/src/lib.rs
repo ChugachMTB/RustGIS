@@ -491,6 +491,9 @@ pub(crate) fn add_data_extensions() -> Vec<&'static str> {
     // GrADS descriptors, read by path with the data file they name (#3888).
     #[cfg(not(target_arch = "wasm32"))]
     exts.extend(["ctl"]);
+    // HDF4 rasters (MODIS), read natively; the desktop's list has `.hdf` among GDAL's.
+    #[cfg(target_arch = "wasm32")]
+    exts.push("hdf");
     // Rasters GDAL reads (every one it is asked to read).
     #[cfg(not(target_arch = "wasm32"))]
     exts.extend_from_slice(rustgis_engine::data::raster::gdal::EXTENSIONS);
@@ -918,7 +921,7 @@ fn read_download(
     use rustgis_engine::cmd::raster;
     let _probe = rustgis_engine::data::progress::install(Some(std::sync::Arc::new(syncmark::Stop(left.clone()))));
     // An ASCII grid's CRS must be text, as an import's is: a number or an object is refused, not read as none.
-    let crs = raster::ascii_crs(p, name)?;
+    let crs = raster::given_crs(p, name, !place)?;
     // A GrADS descriptor's `UNDEF` cells kept as values when `"undef"` is false (#3888).
     let undef = raster::grads_undef(p)?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1036,6 +1039,25 @@ impl StartWith {
             _ => Err("project is \"sample\", \"blank\", \"last\" or {\"path\": a project file}".into()),
         }
     }
+}
+
+/// The Start-up basemap as it is saved: its code, then the blank one's paper colour if it has one
+/// (`blank #663344`); empty to follow the theme.
+fn start_basemap_pref(chosen: Option<(rustgis_engine::map::Basemap, Option<rustgis_engine::map::Rgba>)>) -> String {
+    match chosen {
+        None => String::new(),
+        Some((basemap, None)) => basemap.code().to_string(),
+        Some((basemap, Some(paper))) => format!("{} {}", basemap.code(), paper.hex()),
+    }
+}
+
+/// Reads what [`start_basemap_pref`] saves; a basemap this version doesn't have follows the theme,
+/// and a colour that can't be read is the theme's.
+fn parse_start_basemap(text: &str) -> Option<(rustgis_engine::map::Basemap, Option<rustgis_engine::map::Rgba>)> {
+    let (name, color) = text.trim().split_once(' ').unwrap_or((text, ""));
+    let basemap = rustgis_engine::map::Basemap::from_code(name)?;
+    let paper = rustgis_engine::map::Rgba::from_opaque_hex(color);
+    Some((basemap, paper.filter(|_| basemap == rustgis_engine::map::Basemap::Blank)))
 }
 
 /// Reads `minLon,minLat,maxLon,maxLat` (commas or spaces) into a valid longitude/latitude extent.
@@ -1660,6 +1682,9 @@ pub struct UiState {
     /// Start-up preference: the extent the map opens on, `[minLon, minLat, maxLon, maxLat]`;
     /// `None` for the full extent.
     pub start_extent: Option<[f64; 4]>,
+    /// Start-up preference: the basemap new maps get, and the blank one's paper colour (none is
+    /// the theme's); `None` for the basemap of the theme.
+    pub start_basemap: Option<(rustgis_engine::map::Basemap, Option<rustgis_engine::map::Rgba>)>,
     /// The start extent, fitted again once the map view has its real size.
     pub start_view: Option<[f64; 4]>,
     /// The ribbon shows only its tabs; clicking a tab opens it until the next click elsewhere.
@@ -1714,8 +1739,8 @@ pub struct UiState {
     pub(crate) history_jump: Option<chrome::HistoryJump>,
     /// Whether a layout's PDF georeferences its map frames (Layout › Export › Georeference PDF).
     pub(crate) pdf_georeference: bool,
-    /// The resolution picked in Export Layout's menu, where files are downloaded (web, phones).
-    pub(crate) layout_export_dpi: u32,
+    /// The resolution picked in Export Layout's menu, or the platform default before a choice.
+    pub(crate) layout_export_dpi: Option<u32>,
     /// The native title bar the header is drawn into; set by the desktop app on macOS.
     pub titlebar: Option<TitlebarMetrics>,
     /// Saved pane arrangements: (name, left pane, right pane in view, ribbon tab, right panes open).
@@ -1801,8 +1826,7 @@ pub struct UiState {
     /// Recording owner (`Option<u64>`) of the tracked `window_reads`/`table_reads` entry currently
     /// landing via `add_download`, checked by `record_step` (#5114).
     pub(crate) landing_download_recording: Option<Option<u64>>,
-    /// The project (`Session::opened`) the off-frame reads above are for: another one opened by
-    /// an agent or a script, which skips [`RustGisApp::reset_replaced_project`], retires them too.
+    /// Last project (`Session::opened`) for which the UI retired the previous project's work.
     pub reads_opened: u64,
     /// Windows of cloud-optimised GeoTIFFs (`"bbox"`), and the rows of a box of GRIB records
     /// (`"bytes"` with `"bbox"`, #3055, on the desktop), being read off the frame, on threads on
@@ -2067,6 +2091,7 @@ impl Default for UiState {
             recent_crs: Vec::new(),
             favorite_crs: Vec::new(),
             start_extent: None,
+            start_basemap: None,
             start_view: None,
             ribbon_minimized: false,
             ribbon_peek: false,
@@ -2189,7 +2214,7 @@ impl Default for UiState {
             quick_access: Vec::new(),
             history_jump: None,
             pdf_georeference: true,
-            layout_export_dpi: 150,
+            layout_export_dpi: None,
             titlebar: None,
             pane_sets: Vec::new(),
             layer_filter: String::new(),
@@ -3037,6 +3062,8 @@ impl RustGisApp {
             self.ui.start_projection = p.code();
         }
         self.ui.start_extent = self.services.load_pref.as_ref().and_then(|load| load("start_extent")).and_then(|v| parse_extent(&v));
+        self.ui.start_basemap =
+            self.services.load_pref.as_ref().and_then(|load| load("start_basemap")).and_then(|v| parse_start_basemap(&v));
         self.ui.recent_crs = self
             .services
             .load_pref
@@ -4146,6 +4173,7 @@ impl RustGisApp {
             return dialogs::open_dxf(self, name, dialogs::DxfSource::Bytes(bytes.to_vec()));
         }
         if rustgis_engine::data::raster::is_raster_name(name)
+            || rustgis_engine::data::raster::hdf4::is_hdf_name(name)
             || rustgis_engine::data::source::is_source_name(name)
             || rustgis_engine::data::io::is_multi_layer_name(name)
             || rustgis_engine::data::sheets::is_sheet_name(name)
@@ -4857,12 +4885,15 @@ impl RustGisApp {
                         .map_or_else(String::new, |projection| projection.code());
                 }
                 "start_extent" => self.ui.start_extent = load(self, key).and_then(|v| parse_extent(&v)),
+                "start_basemap" => self.ui.start_basemap = load(self, key).and_then(|v| parse_start_basemap(&v)),
                 _ => {}
             }
         }
         if look {
             self.take_saved_look_with(false);
         }
+        // An agent given the session later in this frame makes its maps on what was read.
+        self.set_new_map_look();
     }
 
     /// What a new interface language needs: the fonts for its scripts asked again (those that
@@ -4983,6 +5014,13 @@ impl RustGisApp {
         if self.ui.dark { Basemap::Midnight } else { Basemap::Paper }
     }
 
+    /// Tells the session what new maps are drawn on: the Settings › Start-up basemap, else the
+    /// theme's.
+    fn set_new_map_look(&mut self) {
+        let (basemap, paper) = self.ui.start_basemap.unwrap_or_else(|| (self.theme_basemap(), None));
+        (self.session.new_map_basemap, self.session.new_map_paper) = (Some(basemap), paper);
+    }
+
     /// Sets up the project the app opens with, from the Settings › Start-up preferences; a shell
     /// passes its own overrides (the web app's `?blank`, `?projection=` and `?extent=`). Call it
     /// once, after [`Self::with_services`] and before opening files. The start is not an edit to
@@ -4995,7 +5033,7 @@ impl RustGisApp {
         let opened = match (overrides.blank, self.ui.start_with.clone()) {
             (Some(true), _) | (None, StartWith::Blank) => {
                 self.run("project.new", Value::Null)?;
-                if self.ui.dark_follows_system && self.applied_theme.is_none() {
+                if self.ui.start_basemap.is_none() && self.ui.dark_follows_system && self.applied_theme.is_none() {
                     self.startup_theme_project = Some((self.session.opened, self.session.basemap_choices()));
                 }
                 false
@@ -5051,6 +5089,14 @@ impl RustGisApp {
     /// for a project still being read (`queued`) is given back to be set once it lands.
     fn start_view(&mut self, overrides: &Start, opened: bool, queued: bool) -> (Result<(), String>, Vec<(&'static str, Value)>) {
         let mut deferred: Vec<(&'static str, Value)> = Vec::new();
+        // The sample opens on the Start-up basemap, as it does in its projection; a blank map has it.
+        // Set too before a project still to be read, which leaves the sample if it doesn't open.
+        if (!opened || queued)
+            && let Some((basemap, paper)) = self.ui.start_basemap
+        {
+            let map = self.session.map_mut();
+            (map.basemap, map.paper) = (basemap, paper);
+        }
         // A project opened at start keeps its own projection and view: the Start-up projection and
         // extent are for the sample and a blank map. A shell's own still apply.
         let code = overrides.projection.clone().unwrap_or_else(|| if opened { String::new() } else { self.ui.start_projection.clone() });
@@ -5417,7 +5463,7 @@ impl RustGisApp {
     pub fn open_peer_text(&mut self, text: &str) -> Result<(), String> {
         let report = self.session.open_peer_text(rustgis_engine::Peer::Embedder, text)?;
         assistant::peer_replaced(self);
-        self.reset_replaced_project();
+        self.follow_project_replacement();
         self.sync_after_session_change();
         layoutview::follow_project(self);
         for notice in report.notices() {
@@ -5444,8 +5490,14 @@ impl RustGisApp {
         table::prune_views(self);
     }
 
-    /// Clears UI state bound to the previous project after either ordinary or peer replacement.
-    fn reset_replaced_project(&mut self) {
+    /// Follow the project the engine committed, including opens inside scripts and commands
+    /// that bypass app dispatch. A failed replacement restores the previous opened counter.
+    /// Returns whether a replacement was just retired.
+    fn follow_project_replacement(&mut self) -> bool {
+        if self.ui.reads_opened == self.session.opened {
+            return false;
+        }
+        self.ui.reads_opened = self.session.opened;
         self.ui.web_file = None;
         self.class_color_drag = None;
         self.label_color_drag = None;
@@ -5472,30 +5524,6 @@ impl RustGisApp {
                 crate::i18n::fmt("Recording stopped: another project opened, and its {n} steps were for the previous one.", &[("n", &n)]);
             self.session.notify(text, true);
         }
-        // A probe still under way is for an address added to the old project: dropped, so
-        // its layer never lands in the new one, and said, as a download landing late is. A plugin
-        // command waiting for it went with the old project's waits.
-        self.retire_reads_of_replaced_project();
-    }
-
-    /// Retires the off-frame reads ([`Self::retire_cog_probes`]) of a project an agent or a script
-    /// replaced (the MCP relay, the file bridge, a plugin's session), which skips
-    /// [`Self::reset_replaced_project`].
-    fn follow_project_reads(&mut self) {
-        if self.ui.reads_opened != self.session.opened {
-            // A profile or an exploration, shown or under way, is of the old project's layer: one under
-            // way whatever section is shown now.
-            analysispane::forget_rows(&mut self.workflow);
-            if matches!(self.workflow.section, "profile" | "explore") {
-                (self.workflow.result, self.workflow.error) = (None, None);
-            }
-            self.retire_reads_of_replaced_project();
-        }
-    }
-
-    /// Retires the off-frame reads of the project just replaced, noting the one now open.
-    fn retire_reads_of_replaced_project(&mut self) {
-        self.ui.reads_opened = self.session.opened;
         // The Profile pane's chart, and a read of one under way, are of the old project's layers
         // (#5194). One asked of the new project is kept.
         if self.ws.profile_source.as_ref().is_some_and(|s| !s.of_project(self.session.opened)) {
@@ -5509,6 +5537,9 @@ impl RustGisApp {
         }
         self.ui.recorded_downloads.clear();
         self.ui.recorded_url_requests.clear();
+        // A probe still under way is for an address added to the old project: dropped, so
+        // its layer never lands in the new one, and said, as a download landing late is. A plugin
+        // command waiting for it went with the old project's waits.
         self.retire_cog_probes();
         // A window being read stops at once, its header or tiles not yet asked for never asked
         // for: a window no download claims has no `Still` of its own to say its project is gone,
@@ -5517,6 +5548,7 @@ impl RustGisApp {
         for (.., left, _) in &self.ui.window_reads {
             left.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        true
     }
 
     /// Reports pending header reads, and Parquet tables being read by range, retired by either
@@ -5644,6 +5676,8 @@ impl RustGisApp {
         // Opened again while it is in a window of its own, the table's window comes forward.
         if id == "table.open" {
             self.table.window.forward = true;
+            // And with the control points in the dock, the table comes in front of them.
+            self.table.dock_front = table::DockFront::Table;
         }
         // So does the layout's, the same layout opened again while it is in its window (another
         // one opened brings it forward too: `layoutview::show_window`).
@@ -5706,7 +5740,8 @@ impl RustGisApp {
             if id == "service.add" {
                 return readjob::run(self, "service.add", params);
             }
-            // Widening a STAC search area takes longer the more its shapes cross, and a file of them is read (#5956).
+            // A STAC search waits for its server (#6339); widening a search area takes longer the more its shapes
+            // cross, and a file of them is read (#5956).
             if let Some(command) = ["stac.area", "stac.search", "stac.exportScript"].into_iter().find(|command| *command == id)
                 && rustgis_engine::cmd::stac_area::makes_ahead(command, &params)
             {
@@ -5780,7 +5815,7 @@ impl RustGisApp {
             if id == "notebook.run" && rustgis_engine::cmd::notebook::notebook_reads_ahead(&self.session, &params) {
                 return readjob::run(self, "notebook.run", params);
             }
-            // Parquet files and point clouds are decoded, opened and read off the frame.
+            // Parquet and HDF4 files, ASCII grids and point clouds are decoded, opened and read off the frame.
             if id == "layer.addDataBytes" && rustgis_engine::cmd::raster::reads_bytes_ahead(&params) {
                 return readjob::run(self, "layer.addDataBytes", params);
             }
@@ -6154,6 +6189,12 @@ impl RustGisApp {
             params.insert("newLayer".into(), Value::Bool(true));
         }
         let _diagnostics = self.session.diagnostics.enter();
+        // Reconcile a replacement made directly on the session before this command runs, so UI
+        // commands such as `ui.taskRecord` start on the new project instead of being cleared after.
+        if self.follow_project_replacement() {
+            self.sync_after_session_change();
+            layoutview::follow_project(self);
+        }
         if !matches!(id, "ui.menu" | "ui.ribbon" | "ui.language" | "ui.worldview") {
             self.ui.ribbon_peek = false;
         }
@@ -6201,7 +6242,7 @@ impl RustGisApp {
         if id == "gpkg.discardEdits" {
             diskwatch::reading(self, id, &params);
         }
-        self.session.new_map_basemap = Some(self.theme_basemap());
+        self.set_new_map_look();
         let before_url_keys: Option<(Option<Vec<u64>>, std::collections::HashSet<u64>)> =
             self.ws.recording.is_some().then(|| (self.session.track_url_requests(), self.session.queued_url_keys().into_iter().collect()));
         // Work started in the background lands as the command asked for (a download as the
@@ -6251,7 +6292,7 @@ impl RustGisApp {
             AppDispatch::Direct if id.starts_with("ui.") => {
                 let result = self.run_ui(id, &params);
                 // A relay can create a map directly in the session before the next frame.
-                self.session.new_map_basemap = Some(self.theme_basemap());
+                self.set_new_map_look();
                 if let Err(error) = &result {
                     self.keep_window_failure(id, &params, error, notice_mark);
                 }
@@ -6299,13 +6340,9 @@ impl RustGisApp {
         }
         // A project replacing this one hasn't been saved in the browser yet (opening a file
         // names it again, including when deferred through the save prompt).
-        if r.is_ok() && matches!(id, "project.new" | "project.sample" | "project.open" | "project.openText" | "project.fromTemplate") {
-            self.reset_replaced_project();
-            // Only a file the user opened names the browser file, not project text a script,
-            // Command Search or the Assistant opened.
-            if id == "project.openText" && self.ui.opening_file {
-                self.ui.web_file = Some(format!("{}.rgis", self.session.project.name));
-            }
+        self.follow_project_replacement();
+        if r.is_ok() && id == "project.openText" && self.ui.opening_file {
+            self.ui.web_file = Some(format!("{}.rgis", self.session.project.name));
         }
         self.sync_after_session_change();
         // Undo and redo can move vertices: an index chosen before may now name another vertex.
@@ -7543,6 +7580,44 @@ impl RustGisApp {
                             .ok_or("extent is [minLon, minLat, maxLon, maxLat], \"view\" or null")?,
                     )),
                 };
+                // `"basemap": "theme"` (or null) follows the theme; `color` is the blank one's paper.
+                let color = match p.get("color") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(v) => Some(Some(
+                        v.as_str()
+                            .and_then(rustgis_engine::map::Rgba::from_opaque_hex)
+                            .ok_or_else(|| tl!("color is \"#RRGGBB\" or null").to_string())?,
+                    )),
+                };
+                let basemap = match (p.get("basemap"), color) {
+                    // Nothing to change: what is saved stays, as a newer version's basemap may be.
+                    (None, None) => None,
+                    (None, Some(None)) if self.ui.start_basemap.is_none() => None,
+                    (chosen, color) => {
+                        let (saved_basemap, saved_paper) = self.ui.start_basemap.unzip();
+                        let basemap = match chosen {
+                            None => saved_basemap,
+                            Some(Value::Null) => None,
+                            Some(Value::String(name)) if name.trim().eq_ignore_ascii_case("theme") => None,
+                            Some(Value::String(name)) => {
+                                use rustgis_engine::cmd::navigate::{basemap_named, unknown_basemap};
+                                Some(basemap_named(name).ok_or_else(|| unknown_basemap(&theme::clip(name)))?)
+                            }
+                            Some(_) => return Err(tl!("basemap is a basemap's name, \"theme\" or null").into()),
+                        };
+                        let blank = basemap == Some(rustgis_engine::map::Basemap::Blank);
+                        if !blank && color.is_some_and(|c| c.is_some()) {
+                            return Err(tl!("color is for the blank basemap only: give \"basemap\": \"blank\" with it").into());
+                        }
+                        Some(basemap.map(|b| (b, color.unwrap_or(saved_paper.flatten()).filter(|_| blank))))
+                    }
+                };
+                if let Some(b) = basemap {
+                    self.ui.start_basemap = b;
+                    self.save_pref("start_basemap", &start_basemap_pref(b));
+                    self.set_new_map_look();
+                }
                 if let Some(e) = extent {
                     self.ui.start_extent = e.map(|e| [e.min_x, e.min_y, e.max_x, e.max_y]);
                     if let Some(save) = &self.services.save_pref {
@@ -7569,6 +7644,8 @@ impl RustGisApp {
                     "lastProject": self.ui.last_project,
                     "projection": if self.ui.start_projection.is_empty() { "mercator" } else { self.ui.start_projection.as_str() },
                     "extent": self.ui.start_extent,
+                    "basemap": self.ui.start_basemap.map_or("theme", |(b, _)| b.code()),
+                    "color": self.ui.start_basemap.and_then(|(_, paper)| paper).map(|c| c.hex()),
                 }));
             }
             "ui.ribbon" => {
@@ -9684,7 +9761,7 @@ impl RustGisApp {
 
     /// Starts one web link's data files. A map position supplied by the link takes precedence.
     pub fn add_link_data(&mut self, urls: Vec<String>, zoom: bool) {
-        self.follow_project_reads();
+        self.follow_project_replacement();
         if zoom && !urls.is_empty() {
             self.ui.starting_link = Some(self.ui.data_links.len());
             self.ui.data_links.push(DataLink::default());
@@ -9741,7 +9818,7 @@ impl RustGisApp {
     fn add_url(&mut self, p: &Value, request: Option<&rustgis_engine::UrlRequest>, existing: Option<u64>) -> Result<Value, String> {
         // A project replaced past the app since the last frame retires its reads first: the lists
         // hold only the open project's reads, so the next frame keeps what this one starts.
-        self.follow_project_reads();
+        self.follow_project_replacement();
         let paged = rustgis_engine::cmd::layer::paged_params(p);
         let p = paged.as_ref();
         let claim = match request {
@@ -11272,6 +11349,8 @@ impl RustGisApp {
         rustgis_engine::render::on_the_interface_thread();
         // Layers landed from a background read meanwhile learn their map's system too.
         self.session.note_shown_systems();
+        // A join whose table or layer changed by a load landing between commands (#4161).
+        self.session.refresh_joins();
         // A pass egui asks to repeat is the same frame: `ui` sets the delay once, from the first pass.
         if ctx.current_pass_index() == 0 {
             self.frame_start = Some(web_time::Instant::now());
@@ -11288,7 +11367,7 @@ impl RustGisApp {
             self.ui.dark = system == egui::Theme::Dark;
         }
         let basemap = self.theme_basemap();
-        self.session.new_map_basemap = Some(basemap);
+        self.set_new_map_look();
         if (!self.ui.dark_follows_system || system_theme.is_some())
             && self.startup_theme_project.take() == Some((self.session.opened, self.session.basemap_choices()))
             && let Some(map) = self.session.project.maps.first_mut()
@@ -11310,7 +11389,6 @@ impl RustGisApp {
             // command started later binds it instead of meeting it mid-run (#1626). This runs every
             // frame; after the first call it returns at once.
             earthaccessui::restore(self, ctx);
-            let opened = self.session.opened;
             agentthreads::stop_unavailable_pane(self);
             if let Some(relay) = self.relay.clone() {
                 // A relay started before the first frame has no wake yet; now there is a context
@@ -11376,14 +11454,12 @@ impl RustGisApp {
                     None => {}
                 }
             }
-            if self.session.opened != opened {
-                self.reset_replaced_project();
-                self.sync_after_session_change();
-            }
         }
         // A project an agent or a script opened, before the frame draws the old one's fields.
+        if self.follow_project_replacement() {
+            self.sync_after_session_change();
+        }
         layoutview::follow_project(self);
-        self.follow_project_reads();
         // A project's S3 sources waiting for a choice of saved connection: asked once.
         connectionui::follow_project(self);
         // Fonts installed last frame are active now.
@@ -15497,15 +15573,15 @@ mod record_tests {
     #[test]
     fn table_reads_of_a_project_replaced_past_the_app_are_retired() {
         let mut app = RustGisApp::with_sample();
-        app.follow_project_reads();
+        app.follow_project_replacement();
         let url = "https://example.com/old.parquet".to_string();
         let params = json!({"url": url});
         let id = app.session.download_started();
         app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default(), rows: None });
-        app.follow_project_reads();
+        app.follow_project_replacement();
         assert_eq!(app.ui.table_reads.len(), 1, "kept while its project is open");
         app.session.run("project.new", &json!({})).unwrap();
-        app.follow_project_reads();
+        app.follow_project_replacement();
         assert!(app.ui.table_reads.is_empty());
         let said = "https://example.com/old.parquet: its project was closed while it was read, so it wasn't added";
         assert!(app.session.notices.iter().any(|n| n.text == said), "{said:?} in {:?}", app.session.notices);
@@ -15571,7 +15647,7 @@ mod record_tests {
     #[test]
     fn window_reads_of_a_replaced_project_stop_at_once() {
         let mut app = RustGisApp::with_sample();
-        app.follow_project_reads();
+        app.follow_project_replacement();
         let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         app.ui.window_reads.push((
             0,
@@ -15581,10 +15657,10 @@ mod record_tests {
             left.clone(),
             None,
         ));
-        app.follow_project_reads();
+        app.follow_project_replacement();
         assert!(!left.load(std::sync::atomic::Ordering::Relaxed), "read on while its project is open");
         app.session.run("project.new", &json!({})).unwrap();
-        app.follow_project_reads();
+        app.follow_project_replacement();
         assert!(left.load(std::sync::atomic::Ordering::Relaxed), "stopped as its project is replaced");
     }
 
@@ -15600,7 +15676,7 @@ mod record_tests {
         let params = json!({"url": url});
         let id = app.session.download_started();
         app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default(), rows: None });
-        app.follow_project_reads();
+        app.follow_project_replacement();
         assert_eq!(app.ui.table_reads.len(), 1, "{:?}", app.session.notices);
     }
 
@@ -15620,7 +15696,7 @@ mod record_tests {
         app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default(), rows: None });
         app.session.run("project.new", &json!({})).unwrap();
         app.run("ui.addUrl", json!({"url": "https://example.com/new.tif"})).unwrap();
-        app.follow_project_reads();
+        app.follow_project_replacement();
         assert!(app.ui.table_reads.is_empty(), "the old project's read is retired");
         let probes: Vec<&serde_json::Value> = app.ui.cog_probes.iter().map(|(p, ..)| &p["url"]).collect();
         assert_eq!(probes, [&json!("https://example.com/new.tif")], "{:?}", app.session.notices);
@@ -16974,6 +17050,61 @@ mod peer_output_tests {
         }
     }
 
+    #[test]
+    fn project_replacement_inside_a_script_stops_the_old_recording_once() {
+        let mut app = RustGisApp::with_sample();
+        app.ws.recording = Some(Vec::new());
+        app.ui.web_file = Some("old.rgis".into());
+        app.run("script.run", json!({"script":"project.new {}"})).unwrap();
+        assert!(app.ws.recording.is_none());
+        assert!(app.ui.web_file.is_none());
+        app.ws.recording = Some(Vec::new());
+        egui::Context::default().run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert!(app.ws.recording.is_some());
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("Recording stopped")).count(), 1);
+    }
+
+    #[test]
+    fn project_replacement_outside_dispatch_clears_the_previous_task_on_the_next_frame() {
+        let mut app = RustGisApp::with_sample();
+        let ctx = egui::Context::default();
+        app.ws.task_edit = Some((1, "Old title".into(), "Old instructions".into()));
+        app.ws.task_step = 3;
+        app.ws.recording = Some(Vec::new());
+        let opened = app.session.opened;
+        assert!(app.run("script.run", json!({"script":"project.new {}\nno.suchCommand"})).is_err());
+        ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert_eq!(app.session.opened, opened);
+        assert!(app.ws.recording.is_some());
+        assert!(app.ws.task_edit.is_some());
+        app.session.run("project.new", &json!({})).unwrap();
+        ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert!(app.ws.task_edit.is_none());
+        assert_eq!(app.ws.task_step, 0);
+    }
+
+    #[test]
+    fn ui_task_record_after_direct_project_replacement_keeps_the_new_recording() {
+        let mut app = RustGisApp::with_sample();
+        let ctx = egui::Context::default();
+        app.session.run("project.new", &json!({})).unwrap();
+        let answer = app.run("ui.taskRecord", json!({})).unwrap();
+        assert_eq!(answer["recording"], json!(true));
+        assert!(app.ws.recording.is_some());
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("Recording stopped")).count(), 0);
+        ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert!(app.ws.recording.is_some());
+
+        // An active recording from the previous project stops once before the new one starts.
+        app.session.run("project.new", &json!({})).unwrap();
+        let answer = app.run("ui.taskRecord", json!({})).unwrap();
+        assert_eq!(answer["recording"], json!(true));
+        assert!(app.ws.recording.is_some());
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("Recording stopped")).count(), 1);
+        ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert!(app.ws.recording.is_some());
+    }
+
     /// Opening a project, package, or template via `open_bytes` when unsaved edits exist and
     /// `save_project` is present asks the save prompt instead of silently discarding edits, and
     /// sets `ui.web_file` once a deferred `.rgis` replacement completes.
@@ -17626,6 +17757,31 @@ mod look_tests {
             assert_eq!(app.session.map().basemap, expected);
             assert_eq!(app.session.revision, revision.wrapping_add(u64::from(basemap_changed)));
         }
+    }
+
+    #[test]
+    fn an_overtaken_start_up_basemap_is_read_again() {
+        use rustgis_engine::map::{Basemap, Rgba};
+        let mut app = app_with(&[("start_basemap", "blank #663344")]);
+        app.ui.start_basemap = Some((Basemap::Ocean, None));
+        app.reload_prefs(&["start_basemap".to_string()]);
+        let plum = Some(Rgba::rgb(0x66, 0x33, 0x44));
+        assert_eq!(app.ui.start_basemap, Some((Basemap::Blank, plum)));
+        // Straight on the session, as the Assistant makes one.
+        app.session.run("map.new", &serde_json::Value::Null).unwrap();
+        assert_eq!((app.session.map().basemap, app.session.map().paper), (Basemap::Blank, plum));
+        assert!(rustgis_engine::prefs::DROPPED_WHEN_OVERTAKEN.contains(&"start_basemap"));
+    }
+
+    #[test]
+    fn first_system_theme_leaves_the_start_up_basemap() {
+        let mut app = app_with(&[]);
+        app.run("ui.startup", serde_json::json!({"blank": true, "basemap": "paper"})).unwrap();
+        app.start(&super::Start::default()).unwrap();
+        let input = egui::RawInput { system_theme: Some(egui::Theme::Dark), ..Default::default() };
+        egui::Context::default().run_ui(input, |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert!(app.ui.dark);
+        assert_eq!(app.session.map().basemap, rustgis_engine::map::Basemap::Paper);
     }
 
     #[test]

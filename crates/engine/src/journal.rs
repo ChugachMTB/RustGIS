@@ -47,7 +47,8 @@ impl Shape {
             layers: project
                 .maps
                 .iter()
-                .map(|m| m.layers.iter().map(|l| (l.id, l.dataset.features.len(), l.dataset.fields.len())).collect())
+                // Joined fields (#4161) aside: they are worked out between the record and the replay's look.
+                .map(|m| m.layers.iter().map(|l| (l.id, l.dataset.features.len(), l.own_field_names().count())).collect())
                 .collect(),
             tables: project.tables.iter().map(|t| (t.id, t.dataset.features.len(), t.dataset.fields.len())).collect(),
         }
@@ -345,6 +346,8 @@ struct Record<P> {
     merge: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     new_map_basemap: Option<rustgis_map::Basemap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new_map_paper: Option<rustgis_map::Rgba>,
 }
 
 /// Before-state captured only for outermost commands while the desktop opted in.
@@ -356,6 +359,7 @@ pub(crate) struct Before {
     context: Option<Context>,
     merge: Option<u64>,
     new_map_basemap: Option<rustgis_map::Basemap>,
+    new_map_paper: Option<rustgis_map::Rgba>,
     map_uses_view: bool,
     restores: u64,
 }
@@ -373,7 +377,9 @@ impl Before {
             caller: s.journal_caller(id),
             context: Context::of(s),
             merge,
-            new_map_basemap: (id == "map.new").then_some(s.new_map_basemap).flatten(),
+            // For every command: adding a layer can put a map on them too, or make one.
+            new_map_basemap: s.new_map_basemap,
+            new_map_paper: s.new_map_paper,
             map_uses_view: id == "map.new" && s.project.coordinate_system.is_some(),
             restores: s.restores,
         })
@@ -415,6 +421,7 @@ impl Before {
             shape: None,
             merge: self.merge,
             new_map_basemap: self.new_map_basemap,
+            new_map_paper: self.new_map_paper,
         };
         // Check size before applying the log's document-aware redactors, which inspect full text.
         record.inputs = rustgis_data::provenance::current();
@@ -438,7 +445,7 @@ impl Before {
                         && s.raster_defaults != rustgis_map::RasterDefaults::default()
                         && crate::cmd::ps(params, "fileName")
                             .and_then(crate::cmd::raster::bytes_file_name)
-                            .is_some_and(rustgis_data::raster::is_raster_name)
+                            .is_some_and(|name| rustgis_data::raster::is_raster_name(name) || rustgis_data::raster::hdf4::is_hdf_name(name))
                     {
                         // This style is an app preference, outside the recovered project.
                         Some(Stop::RasterStyle)
@@ -695,9 +702,9 @@ impl Replay {
             return Err(refuse("it went back to a checkpoint, which isn't kept after RustGIS closes"));
         }
         let previous_context = context.apply(s).map_err(refuse)?;
-        let previous_basemap = s.new_map_basemap;
-        if id == "map.new" {
-            s.new_map_basemap = record.new_map_basemap;
+        let previous_look = (s.new_map_basemap, s.new_map_paper);
+        if id == "map.new" || record.new_map_basemap.is_some() {
+            (s.new_map_basemap, s.new_map_paper) = (record.new_map_basemap, record.new_map_paper);
         }
         let previous_merge = s.merge.take();
         if let Some(group) = record.merge {
@@ -706,7 +713,7 @@ impl Replay {
         s.journal_replay = Some(Check { shape, inputs: local_read.then_some(record.inputs) });
         let result = s.run(id, &params);
         s.journal_replay = None;
-        s.new_map_basemap = previous_basemap;
+        (s.new_map_basemap, s.new_map_paper) = previous_look;
         s.merge = previous_merge;
         if let Err(reason) = result {
             previous_context.restore(s);
@@ -841,6 +848,28 @@ mod tests {
     }
 
     #[test]
+    fn a_layer_that_ends_a_drawings_map_is_replayed_on_the_same_basemap() {
+        use rustgis_map::{Basemap, Projection, Rgba};
+        let mut live = Session::new(Project::default());
+        live.run("map.projection", &json!({"type": "engineering"})).unwrap();
+        let mut restored = Session::new(live.project.clone());
+        let mut replay = Replay::new(live.state(), &restored);
+        let captured = Arc::new(Mutex::new(None));
+        let out = captured.clone();
+        live.on_journal = Some(Box::new(move |_, event| *out.lock().unwrap() = Some(event)));
+        let paper = Rgba::rgb(0x66, 0x33, 0x44);
+        (live.new_map_basemap, live.new_map_paper) = (Some(Basemap::Blank), Some(paper));
+        let text = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        live.run("layer.addDataText", &json!({"fileName": "Sites.geojson", "text": text})).unwrap();
+        assert_eq!(live.map().projection, Projection::WebMercator);
+        let Recorded::Entry { bytes, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+        replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
+        for s in [&live, &restored] {
+            assert_eq!((s.map().basemap, s.map().paper), (Basemap::Blank, Some(paper)));
+        }
+    }
+
+    #[test]
     fn map_new_reuses_its_theme_and_transient_edits_require_a_copy() {
         use rustgis_map::Basemap;
         let mut live = Session::new(Project::default());
@@ -856,6 +885,15 @@ mod tests {
         assert!(!checkpoint);
         replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
         assert_eq!(restored.map().basemap, Basemap::Midnight);
+
+        // The blank basemap's paper goes with it, and what the replaying session has comes back.
+        let paper = rustgis_map::Rgba::rgb(0x66, 0x33, 0x44);
+        (live.new_map_basemap, live.new_map_paper) = (Some(Basemap::Blank), Some(paper));
+        live.run("map.new", &Value::Null).unwrap();
+        let Recorded::Entry { bytes, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };
+        replay.step(&mut restored, &bytes).unwrap_or_else(|e| panic!("{}", e.reason));
+        assert_eq!((restored.map().basemap, restored.map().paper), (Basemap::Blank, Some(paper)));
+        assert_eq!((restored.new_map_basemap, restored.new_map_paper), (None, None));
 
         live.run("layout.new", &Value::Null).unwrap();
         let Recorded::Entry { bytes, checkpoint, .. } = captured.lock().unwrap().take().unwrap() else { panic!("no entry") };

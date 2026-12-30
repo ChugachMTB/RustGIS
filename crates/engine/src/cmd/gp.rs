@@ -126,6 +126,20 @@ pub fn is_geolibre_tool(spec: &rustgis_analysis::ToolSpec) -> bool {
     }
 }
 
+/// The standalone tool id and folder argument when GeoLibre writes a folder of results.
+pub fn geolibre_output_folder(spec: &'static rustgis_analysis::ToolSpec) -> Option<(&'static str, &'static str)> {
+    #[cfg(feature = "geolibre")]
+    {
+        let id = spec.id.strip_prefix(rustgis_geolibre::PREFIX)?;
+        Some((id, rustgis_geolibre::ResolvedTool::capture(spec).ok()?.output_folder()?))
+    }
+    #[cfg(not(feature = "geolibre"))]
+    {
+        let _ = spec;
+        None
+    }
+}
+
 /// Whether the GeoLibre tools are available. Natively: the runner in use, its version and tool
 /// count. In the browser (`web`): whether the WASI runner's tools have been loaded.
 pub fn geolibre_status() -> Value {
@@ -13000,14 +13014,16 @@ mod env_extent_tests {
         assert_eq!(kept.features.zm(0).as_deref().and_then(rustgis_data::Zm::m), Some(&[3.25][..]));
         assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedZm)));
 
-        // Without an extent, both contribute so the agreement rule drops Z and M with a notice.
+        // Without an extent, both rows contribute and keep their own dimensions.
         s.project.gp_env.extent = None;
         let mark = s.notice_mark();
         s.run("gp.run", &json!({"tool": "merge", "params": {"inputs": ["A", "B"], "output": "MergedBoth"}})).unwrap();
-        let dropped = &s.map().layer_by_name("MergedBoth").unwrap().dataset;
-        assert_eq!(dropped.features.len(), 2);
-        assert_eq!(dropped.features.zm(0), None);
-        assert!(s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedZm)));
+        let kept = &s.map().layer_by_name("MergedBoth").unwrap().dataset;
+        assert_eq!(kept.features.len(), 2);
+        assert_eq!(kept.features.zm(0).as_deref().and_then(rustgis_data::Zm::z), Some(&[12.5][..]));
+        assert_eq!(kept.features.zm(0).as_deref().and_then(rustgis_data::Zm::m), Some(&[3.25][..]));
+        assert_eq!(kept.features.zm(1), None);
+        assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedZm)));
     }
 
     #[test]

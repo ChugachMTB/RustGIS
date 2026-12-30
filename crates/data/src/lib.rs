@@ -77,6 +77,7 @@ pub mod rows;
 pub mod s3_address;
 pub mod secrets;
 mod shape;
+mod shapes;
 pub mod sheets;
 mod sidecar;
 pub mod source;
@@ -102,6 +103,7 @@ pub use geometry_z::{CoordZ, GeometryZ, Inserted};
 pub use row_access::{LeftOutZm, PerVertex, RowRef, RowsIter, SavedValues, Values};
 pub use rustgis_geom::{Coord, Extent};
 pub use shape::{HowMany, LayerZm, Shape, Zm, ZmDrops, ZmError};
+pub use shapes::LineParts;
 pub use value::{Field, FieldType, Moment, Value, ValueRef};
 pub use zone::Zone;
 
@@ -963,6 +965,12 @@ pub struct Piece {
     held: std::sync::Weak<dyn std::any::Any + Send + Sync>,
 }
 
+impl std::fmt::Debug for Piece {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Piece({:#x})", self.id())
+    }
+}
+
 impl Piece {
     fn of<T: std::any::Any + Send + Sync>(arc: &std::sync::Arc<T>) -> Piece {
         let held: std::sync::Weak<dyn std::any::Any + Send + Sync> = std::sync::Arc::downgrade(arc) as _;
@@ -992,8 +1000,8 @@ impl Piece {
         if let Some(ids) = held.downcast_ref::<Vec<u64>>() {
             return measured(ids, &block);
         }
-        if let Some(geoms) = held.downcast_ref::<Vec<Option<Shape>>>() {
-            return measured(geoms, &block);
+        if let Some(geoms) = held.downcast_ref::<shapes::Shapes>() {
+            return geoms.heap_bytes(&block);
         }
         0
     }
@@ -1053,6 +1061,31 @@ impl Features {
         let generation = raster::crs::grid_generation();
         let kept = *self.whole.lonlat_extent.read().unwrap_or_else(|e| e.into_inner());
         kept.filter(|(kept, g, _)| (*kept, *g) == (crs, generation)).map(|(_, _, e)| e)
+    }
+
+    /// The storage of column `field`, part by part: the same pieces (by [`Piece::id`], while they
+    /// are kept) as long as no value of the column and no row changes.
+    pub fn column_pieces(&self, field: usize) -> Vec<Piece> {
+        self.table.column_pieces(field).collect()
+    }
+
+    /// The storage of the rows' ids: the same pieces while the same rows are there in the same order.
+    pub fn id_pieces(&self) -> Vec<Piece> {
+        self.table.id_pieces().collect()
+    }
+
+    /// The rows' ids and the columns at `kept`, in that order, shared with these until one of the
+    /// two is written, and no geometry: what [`Features::rows_differing`] reads of the rows as they
+    /// were, without keeping the geometry they had.
+    pub fn values_only(&self, kept: &[usize]) -> Features {
+        Features { table: std::sync::Arc::new(self.table.values_only(kept)), ..Features::default() }
+    }
+
+    /// The rows that are new, by id, or changed since `before` in `columns`, pairs of a column here
+    /// and the one of `before` it is compared with. Costs what changed: storage both hold isn't
+    /// read.
+    pub fn rows_differing(&self, before: &Features, columns: &[(usize, usize)]) -> Vec<usize> {
+        self.table.rows_differing(&before.table, columns)
     }
 
     /// Keeps the codes found in the fields `fields` of these rows, for them and their copies until
@@ -1133,8 +1166,8 @@ impl Features {
     }
 
     /// Appends a row with the id one past the largest. `max_id` stays right because every change
-    /// that removes or reorders rows clears it (`remove_row`, `retain_rows`, `truncate_rows`), and
-    /// the pushes keep it.
+    /// that removes or reorders rows clears it (`remove_row`, `remove_rows`, `retain_rows`,
+    /// `truncate_rows`), and the pushes keep it.
     fn push_with_new_id(&mut self, shape: Option<Shape>, attrs: Vec<Value>) {
         let max = self.max_id.unwrap_or_else(|| self.highest_row_id()).max(self.id_floor);
         let id = max.saturating_add(1);
@@ -1640,15 +1673,18 @@ impl Dataset {
                 });
             }
             let mut converted = converted.into_iter();
-            self.features.with_geometry_rows(|rows| {
+            // By row, in order: each run takes the heights of its own rows.
+            let mut moved = moved.into_iter().peekable();
+            let Ok(()) = self.features.try_geometry_runs(|rows, start| {
                 for f in rows.iter_mut() {
                     f.geometry = converted.next().flatten();
                 }
-                for (i, zm) in moved {
-                    if let Some(f) = rows.get_mut(i) {
+                while let Some((i, zm)) = moved.next_if(|(i, _)| *i < start.saturating_add(rows.len())) {
+                    if let Some(f) = i.checked_sub(start).and_then(|i| rows.get_mut(i)) {
                         f.zm = Some(Box::new(zm));
                     }
                 }
+                Ok::<(), std::convert::Infallible>(())
             });
         }
         self.held_in = crs;
@@ -2053,6 +2089,10 @@ pub enum ZmHeld {
     /// GeoJSON's: a position's third number is a height, and nothing in it is a measure
     /// (RFC 7946 §3.1.1). A vertex without a height has two numbers.
     Heights,
+    /// KML and KMZ: optional absolute heights in metres above EGM96.
+    Kml,
+    /// GPX: optional elevations in metres. Polygon holes aren't written.
+    Gpx,
     /// Heights alone, NaN at a vertex without one: GeoParquet 1.1's.
     HeightsOrNan,
     /// Both, so nothing is left out; or what is left out is counted elsewhere.
@@ -2069,6 +2109,8 @@ impl ZmHeld {
             // A GeoParquet as written by default, 1.1 ([`source::parquet::ParquetLayout::zm_held`]).
             "parquet" | "geoparquet" => ZmHeld::HeightsOrNan,
             "geojson" | "json" => ZmHeld::Heights,
+            "kml" | "kmz" => ZmHeld::Kml,
+            "gpx" => ZmHeld::Gpx,
             "gpkg" | "fgb" => ZmHeld::Both,
             "shp" | "zip" | "wkt" => ZmHeld::BothInOneSystem,
             _ => ZmHeld::Neither,
@@ -2078,38 +2120,76 @@ impl ZmHeld {
     /// How many of `rows` have a height or measure that writing them leaves out, a missing one
     /// (NaN) not counted.
     pub fn left_out<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
-        rows.into_iter().filter(|row| row.zm().is_some_and(|zm| self.leaves_out(&zm))).count()
+        if matches!(self, ZmHeld::Both | ZmHeld::BothInOneSystem) {
+            return 0;
+        }
+        rows.into_iter().filter(|row| self.leaves_out_lists(row.zm_lists())).count()
     }
 
     /// Whether writing `zm` leaves out some of it: a value, not the lack of one (NaN).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn leaves_out(self, zm: &Zm) -> bool {
+        self.leaves_out_lists((zm.z(), zm.m()))
+    }
+
+    fn leaves_out_lists(self, (z, m): (Option<&[f64]>, Option<&[f64]>)) -> bool {
         let any = |values: Option<&[f64]>| values.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
         match self {
-            ZmHeld::Neither => any(zm.z()) || any(zm.m()),
-            ZmHeld::Heights | ZmHeld::HeightsOrNan => any(zm.m()),
+            ZmHeld::Neither => any(z) || any(m),
+            ZmHeld::Heights | ZmHeld::Kml | ZmHeld::Gpx | ZmHeld::HeightsOrNan => any(m),
             ZmHeld::Both | ZmHeld::BothInOneSystem => false,
         }
     }
 
-    /// Whether `zm` has a height at some of its vertices and none at others, which GeoJSON gives
-    /// as positions of three numbers and of two.
+    /// Whether `zm` mixes a height with missing heights in a format that writes two- and
+    /// three-number tuples together.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn is_height_in_part(self, zm: &Zm) -> bool {
-        self == ZmHeld::Heights && zm.z().is_some_and(|z| z.iter().any(|v| v.is_nan()) && z.iter().any(|v| !v.is_nan()))
+        matches!(self, ZmHeld::Heights | ZmHeld::Kml) && mixed_heights(zm.z())
     }
 
-    /// How many of `rows` are written with a height at some of their vertices and none at others,
-    /// which GeoJSON gives as positions of three numbers and of two.
+    /// How many of `rows` use both two- and three-number tuples.
     pub(crate) fn heights_in_part<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
-        if self != ZmHeld::Heights {
+        if !matches!(self, ZmHeld::Heights | ZmHeld::Kml) {
             return 0;
         }
-        rows.into_iter().filter(|row| row.zm().is_some_and(|zm| self.is_height_in_part(&zm))).count()
+        rows.into_iter().filter(|row| mixed_heights(row.zm_lists().0)).count()
     }
+
+    pub(crate) fn writes_height(self, row: RowRef<'_>) -> bool {
+        match self {
+            ZmHeld::Neither => false,
+            ZmHeld::Gpx => {
+                let Some(z) = row.zm_lists().0 else { return false };
+                if row.kind() != Some(GeometryType::Polygon) {
+                    return row.has_geometry() && any_xml_height(Some(z));
+                }
+                match row.geometry().as_deref() {
+                    Some(Geometry::Polygon(polys)) => interop::gpx_rings(polys, Some(z)).any(|(outer, _, z)| outer && any_xml_height(z)),
+                    _ => false,
+                }
+            }
+            _ => has_height(row),
+        }
+    }
+
+    /// XML export changes x and y to longitude/latitude and writes the height numbers as held.
+    pub(crate) fn writes_heights_as_held(self) -> bool {
+        matches!(self, ZmHeld::Kml | ZmHeld::Gpx)
+    }
+}
+
+fn mixed_heights(z: Option<&[f64]>) -> bool {
+    z.is_some_and(|z| z.iter().any(|v| v.is_nan()) && z.iter().any(|v| !v.is_nan()))
+}
+
+fn any_xml_height(z: Option<&[f64]>) -> bool {
+    z.is_some_and(|z| z.iter().any(|z| z.is_finite()))
 }
 
 /// Whether the row has a height at any vertex, 0 included: one of NaN is the lack of one.
 pub fn has_height(row: RowRef<'_>) -> bool {
-    row.zm().as_deref().and_then(Zm::z).is_some_and(|z| z.iter().any(|z| !z.is_nan()))
+    row.zm_lists().0.is_some_and(|z| z.iter().any(|z| !z.is_nan()))
 }
 
 /// What a system EPSG has says of the heights in it.
@@ -2184,14 +2264,40 @@ impl HeightsIn {
 /// is written with the layer's own beside `crs`, so nothing is lost. It is lost, and said, in GeoJSON
 /// and in a system it can't be written beside, unless `crs` gives the same. Where `crs` gives another,
 /// or the layer doesn't know its own, the heights written aren't in the one the file names. `None`
-/// without heights written, and where neither says anything of them.
+/// without heights written, and where neither says anything of them. KML and GPX always write
+/// the original height numbers.
 pub fn vertical_left_out_of(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, held: ZmHeld) -> Option<loss::Note> {
     match held {
         ZmHeld::Neither => None,
+        ZmHeld::Kml | ZmHeld::Gpx => xml_vertical_lost(layer, n, target, held),
         ZmHeld::Heights => vertical_lost(layer, n, target, crs, VerticalPlace::Wgs84),
         ZmHeld::HeightsOrNan | ZmHeld::Both => vertical_lost(layer, n, target, crs, VerticalPlace::Beside),
         ZmHeld::BothInOneSystem => vertical_lost(layer, n, target, crs, VerticalPlace::Code),
     }
+}
+
+/// KML declares EGM96 for absolute altitudes. GPX gives only the unit. Neither writer
+/// converts the height numbers, so say what a reader will take them to be.
+fn xml_vertical_lost(layer: &Dataset, n: usize, target: &str, held: ZmHeld) -> Option<loss::Note> {
+    if n == 0 {
+        return None;
+    }
+    let own = HeightsIn::written_from(layer, layer.coord_crs());
+    let written_in = if held == ZmHeld::Kml {
+        if let Some(known) = own.as_ref()
+            && HeightsIn::of_epsg(5773).is_some_and(|egm96| known.same(&egm96))
+        {
+            return None;
+        }
+        "KML absolute altitudes are read as metres above EGM96"
+    } else {
+        "GPX elevations are read as metres, and GPX does not record a vertical system"
+    };
+    let system = own.map_or_else(|| "unknown".into(), |own| own.label());
+    Some(loss::Note::loss(
+        loss::LossCode::DroppedVerticalCrs,
+        format!("{target}: the heights of {} are written as held. Their vertical system is {system}. {written_in}", layer.name),
+    ))
 }
 
 /// [`vertical_left_out_of`] for a database table, whose geometry has the code of `crs` and no place
@@ -2245,7 +2351,7 @@ fn vertical_lost(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, plac
     Some(loss::Note::loss(loss::LossCode::DroppedVerticalCrs, text))
 }
 
-/// What writing `n` features of `whose` to GeoJSON `target` with a height at some of their vertices
+/// What writing `n` features of `whose` to GeoJSON or KML `target` with heights at some of their vertices
 /// only says ([`ZmHeld::heights_in_part`]): the file is right, so it is no loss, but a program that
 /// gives a geometry one number of dimensions (GDAL) reads a height of 0 where there is none.
 pub(crate) fn heights_in_part_of(whose: &str, n: usize, target: &str) -> Option<loss::Note> {
@@ -2283,7 +2389,7 @@ pub fn zm_left_out_of(whose: &str, n: usize, target: &str, held: ZmHeld) -> Opti
         return None;
     }
     let (what, holds) = match held {
-        ZmHeld::Heights | ZmHeld::HeightsOrNan => ("M values (measures)", "x, y and heights only"),
+        ZmHeld::Heights | ZmHeld::HeightsOrNan | ZmHeld::Kml | ZmHeld::Gpx => ("M values (measures)", "x, y and heights only"),
         ZmHeld::Neither | ZmHeld::Both | ZmHeld::BothInOneSystem => ("Z or M values (heights or measures)", "x and y only"),
     };
     let text = format!("{target}: {n} feature(s) of {whose} have {what}, which are left out: it holds {holds}");
@@ -2372,7 +2478,7 @@ pub fn export_notes_holding<'a>(
     notes.extend(zones_left_out_note(layers.iter().map(|(ds, _)| *ds), target));
     notes.extend(layers.iter().filter_map(|(ds, _)| heights_in_part_of(&ds.name, held.heights_in_part(ds.features.rows()), target)));
     notes.extend(layers.iter().filter_map(|(ds, _)| {
-        let with = usize::from(held != ZmHeld::Neither && ds.features.rows().any(has_height));
+        let with = usize::from(ds.features.rows().any(|row| held.writes_height(row)));
         vertical_left_out_of(ds, with, target, crs, held)
     }));
     let approximate: Vec<&Dataset> =
@@ -2791,11 +2897,12 @@ fn web_mercator_note(layers: &[(&Dataset, rustgis_geom::Extent)], target: &str) 
                     moved += usize::from(c.x.is_finite() && c.y.abs() > MAX_LAT)
                 };
                 if !none_past {
-                    for g in ds.features.rows().filter_map(|f| f.geometry()) {
-                        if shapefile {
+                    for row in ds.features.rows() {
+                        if !shapefile {
+                            // Every vertex, read where it is kept.
+                            row.for_each_coord(&mut count);
+                        } else if let Some(g) = row.geometry() {
                             crate::io::shapefile_vertices(&g, ds.geometry_type, &mut count);
-                        } else {
-                            g.for_each_coord(&mut count);
                         }
                     }
                 }
@@ -3025,8 +3132,8 @@ impl ReadPlaces {
             return 1;
         }
         let mut places = 0usize;
-        for g in features.rows().filter_map(RowRef::geometry) {
-            places = places.saturating_add(g.coord_count());
+        for row in features.rows() {
+            places = places.saturating_add(row.coord_count());
             if places >= PLACES_PARALLEL {
                 return threads::for_items(features.len().div_ceil(PLACES_PIECE_LEAST));
             }
@@ -3208,7 +3315,8 @@ impl Dataset {
     /// longitude/latitude, for zooming and for what the map and the notices take. Looked for once
     /// for its geometry, as the Source pane asks on each frame.
     pub fn extent(&self) -> Extent {
-        let look = || self.features.rows().filter_map(RowRef::geometry).fold(Extent::EMPTY, |e, g| e.union(&g.extent()));
+        // Read where each row keeps its vertices: no geometry is built.
+        let look = || self.features.rows().fold(Extent::EMPTY, |e, r| e.union(&r.extent()));
         *self.features.whole.extent.get_or_init(look)
     }
 
@@ -3255,8 +3363,10 @@ impl Dataset {
             let mut out = Extent::EMPTY;
             for start in (0..n).step_by(PLACES_PIECE) {
                 look()?;
-                for g in (start..start.saturating_add(PLACES_PIECE).min(n)).filter_map(|i| self.features.geometry(i)) {
-                    out = out.union(&g.extent());
+                for r in
+                    (start..start.saturating_add(PLACES_PIECE).min(n)).filter_map(|i| self.features.row(i)).filter(|r| r.has_geometry())
+                {
+                    out = out.union(&r.extent());
                 }
             }
             look()?;
@@ -3390,9 +3500,10 @@ impl Dataset {
         let moved = if self.heights_move_to(raster::Crs::LonLat) { self.height_conversion_to(raster::Crs::LonLat)? } else { None };
         let mut out = self.clone();
         out.held_in = raster::Crs::LonLat;
-        out.features.with_geometry_rows(|rows| {
+        // A run of rows at a time, so the copy holds one run built beside its geometry.
+        out.features.try_geometry_runs(|rows, start| {
             for (i, f) in rows.iter_mut().enumerate() {
-                stop_when_asked(i)?;
+                stop_when_asked(start.saturating_add(i))?;
                 if let Some(g) = &mut f.geometry {
                     let refused = || {
                         let what = if moved.is_some() { "place or a height" } else { "place" };
@@ -3428,9 +3539,9 @@ impl Dataset {
         let mut out = self.clone();
         out.held_in = raster::Crs::LonLat;
         let mut unplaced = 0usize;
-        out.features.with_geometry_rows(|rows| {
+        out.features.try_geometry_runs(|rows, start| {
             for (i, f) in rows.iter_mut().enumerate() {
-                stop_when_asked(i)?;
+                stop_when_asked(start.saturating_add(i))?;
                 if let Some(g) = f.geometry.take() {
                     let zm = moved_heights(moved.as_ref(), &g, f.zm.as_deref());
                     f.geometry = zm.is_some().then(|| lonlat_or_left_out(&g, &to)).flatten();
@@ -3542,8 +3653,9 @@ impl Dataset {
         stop_when_asked(0)?;
         // The stored rows put back, by position: their values are set after the geometry.
         let mut restored = Vec::new();
-        results.features.with_geometry_rows(|rows| {
+        results.features.try_geometry_runs(|rows, start| {
             for (i, f) in rows.iter_mut().enumerate() {
+                let i = start.saturating_add(i);
                 stop_when_asked(i)?;
                 match f.geometry.take() {
                     Some(g) => {
@@ -3616,9 +3728,9 @@ impl Dataset {
         let heights = HeightsBack::of(self, is_changed)?;
         // Before the rows are copied out of what shares them.
         stop_when_asked(0)?;
-        merged.features.with_geometry_rows(|rows| {
+        merged.features.try_geometry_runs(|rows, start| {
             for (i, f) in rows.iter_mut().enumerate() {
-                stop_when_asked(i)?;
+                stop_when_asked(start.saturating_add(i))?;
                 if is_changed(f.id) {
                     if let Some(g) = f.geometry.take() {
                         let back = heights.as_ref().map(|heights| heights.back(f.id, &g, f.zm.as_deref())).transpose()?.flatten();

@@ -1581,10 +1581,10 @@ mod tests {
     fn protomaps_basemaps_keep_their_look_through_replacement_undo_and_reopen() {
         let url = "https://example.org/world.pmtiles";
         let mut s = Session::new(Project::default());
-        s.run("map.addTiles", &json!({"url":url,"name":"Atlas","flavour":"light"})).unwrap();
+        s.run("map.addTiles", &json!({"url":url,"name":"Atlas","flavour":"light","zoom":false})).unwrap();
         let light = s.map().tiles[0].style_layers.clone();
         assert!(!s.map().tiles[0].overlay);
-        s.run("map.addTiles", &json!({"url":url,"name":"Atlas","flavour":"dark"})).unwrap();
+        s.run("map.addTiles", &json!({"url":url,"name":"Atlas","flavour":"dark","zoom":false})).unwrap();
         assert_eq!(s.map().tiles.len(), 1);
         assert_ne!(s.map().tiles[0].style_layers, light);
         s.run("edit.undo", &json!({})).unwrap();
@@ -1868,7 +1868,7 @@ mod tests {
         assert!(b.download_landed(id, b"{}".to_vec()));
         let err = b.run("layer.addDownload", &json!({"id": id, "url": theirs})).unwrap_err();
         assert_eq!(err, NOT_THIS_SESSION);
-        assert!(b.downloaded.iter().any(|(d, _)| *d == id));
+        assert!(b.work.downloaded.iter().any(|(d, _)| *d == id));
     }
 
     #[test]

@@ -176,6 +176,8 @@ geometry, and EWKT's `SRID=`). With no projected coordinate system or explicit c
 RustGIS compares complete longitude/latitude and X/Y pairs regardless of column order.
 X/Y includes planar aliases such as easting/northing. RustGIS counts in-range, non-0,0 positions
 for each pair, preferring longitude/latitude when the counts are equal and nonzero.
+A comma in X or Y could group thousands of metres, so that row does not count towards X/Y
+when the pairs compete. X/Y is still used if it has numbers and longitude/latitude is empty.
 That pair is used for the whole file. Automatic detection keeps X/Y and longitude/latitude
 separate. If it finds candidate names for both axes but no matching pair or WKT column,
 the file opens as a table with a notice naming the candidates so you can choose x and y.
@@ -208,9 +210,17 @@ the table's name beside it (`input_name`). The **XY Table To Point** tool
 ([Geoprocessing](analysis.md), and a table's right-click menu) makes points of a table already in
 the project, from two fields of coordinates and their coordinate system. The points keep the table's
 numbers, held in that system, which exports use by default; a row whose numbers have no place in
-longitude/latitude gets no point. In a coordinate field of text, XY Table To Point reads a single
-comma as the decimal separator (`1,234` is 1.234) and never reads thousands separators; that is
-separate from how a delimited-text file's columns are read, below.
+longitude/latitude gets no point.
+
+Add Data places points from the same field values as XY Table To Point. In a numeric column,
+the grouping rules below apply. For example, with `1.5` in the column, `1,234` means 1234.
+With `12,5` in the column, `1,234` means 1.234.
+
+When the field stays text, both accept a decimal point or a single decimal comma. In text,
+`1,234` means 1.234 and `1,234.5` gives no point. If commas separate the columns, quote the
+cell (`"1,234"`). When a column with grouped-looking values stays text, a notice names the
+column and counts the cells whose commas were read as decimal marks to place points. XY Table To
+Point counts them too. A comma that can only be a decimal mark (`-18,48261`) isn't counted.
 
 **Numbers written with thousands separators.** A delimited-text column whose values are all
 plain numbers or grouped numbers (`"12,345"`, `"1,234,567.5"`, or `"1.234.567,5"` with `.` as the
@@ -445,6 +455,28 @@ are measured, and the exception for polar rings, are under
 See [Editing](editing.md) for field
 calculations and data-design rules. Streamed layers must first be loaded with **Load All
 Features**.
+
+**Joins kept on a layer.** `layer.addJoin` adds the fields of a standalone table, or of another layer
+of the map, to a feature layer by a key, one row to one (the first row of a repeated key), without
+making a new layer:
+
+```bash
+rustgis-cli run --data areas.geojson --data census.csv \
+  --cmd 'layer.addJoin={"layer":"areas","field":"code","joinTable":"census"}'
+```
+
+The fields are named `census.people` and are read-only; quote the name in an expression
+(`"census.people" > 100`). The join is saved with the project, its values follow changes to the keys,
+the layer's rows and the joined side, and an export keeps the values as fields of its own. Saving to the layer's source
+leaves them out. `layer.removeJoin` and `layer.removeAllJoins` take them away. Layers read in place,
+and layers edited in a GeoPackage or PostGIS table, can't have joins. A saved project keeps which
+table or layer is joined, so a rename, or another layer given its name, changes nothing. A layer
+file or a layer copied elsewhere finds the joined side by its name, among tables for a join of a
+table and among layers for a join of a layer. A map imported from a project (`.rgis`) or a saved map
+(`.rgismap`) reads a joined layer that comes with it, and finds a joined table by name. A layer copied,
+saved in a group file or taken offline together with the layer it joins reads that copy.
+A definition query or display filter that can no longer read a joined field, as after that column is
+deleted, filters nothing, and a notice says so.
 
 **Codes for missing values.** Some published tables write a missing value as a number, such as
 -99997, which then counts in means, sums and class breaks. When a layer or table added from a file

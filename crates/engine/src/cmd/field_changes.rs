@@ -349,7 +349,8 @@ impl GivenRows {
             .into_iter()
             .flat_map(|m| &m.layers)
             .filter(|l| !l.is_raster() && !l.is_streamed())
-            .map(|l| (l.id, l.name.clone(), l.dataset.clone()))
+            // Without joined columns (#4161): they are neither given nor edited in the field.
+            .map(|l| (l.id, l.name.clone(), l.own_dataset().into_owned()))
             .collect();
         GivenRows { package: package.to_string(), layers }
     }
@@ -708,7 +709,9 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
         // Each row's shape is compared in the copy's system: as it is held, when the layer still is
         // in it; else converted one row at a time.
         let to = layer.dataset.coord_crs().to(g.crs.unwrap_or(Crs::LonLat))?;
-        let ds = &layer.dataset;
+        // Joined columns (#4161) are no edit: the copy was given without them.
+        let own = layer.own_dataset();
+        let ds = &*own;
         // Where the map holds each of the copy's fields, by name, and the fields added since.
         let fields: Vec<Option<usize>> = g.fields.iter().map(|n| ds.field_index(n)).collect();
         let added_fields: Vec<usize> = (0..ds.fields.len()).filter(|j| !fields.contains(&Some(*j))).collect();
@@ -830,6 +833,15 @@ fn apply_counting(
         .position(|m| m.name.eq_ignore_ascii_case(&source))
         .ok_or_else(|| format!("the source map '{source}' is gone"))?;
     crate::project::ensure_map_imports_complete(s.project.maps.get(si).ok_or("the source map is gone")?)?;
+    // Without joined fields (#4161), as a sync compares and merges: a joined value that differs
+    // is no change made at home.
+    let mut edited = edited.clone();
+    edited.layers.iter_mut().for_each(rustgis_map::Layer::detach_joins);
+    let edited = &edited;
+    if let Some(src) = s.project.maps.get_mut(si) {
+        let returned = |l: &&mut rustgis_map::Layer| changes.layers.iter().any(|c| c.layer == l.id);
+        src.layers.iter_mut().filter(returned).for_each(rustgis_map::Layer::detach_joins);
+    }
     let next_generation =
         s.project.offline_areas.get(ai).is_some_and(|a| !a.generation.is_empty()).then(crate::project::field_id).transpose()?;
     let src = s.project.maps.get(si).ok_or("the source map is gone")?;
@@ -971,6 +983,15 @@ fn apply_counting(
         let mut written = HashSet::new();
         // `shape` as [`kept_shape`] gives it.
         let lost = |kind, id, values, shape| super::workspace::conflict(&changes.package, lc.layer, &name, id, kind, values, shape);
+        // The rows whose shape the field's replaces, and where that is in the field's copy:
+        // written together (`set_shapes`), in row order, so home's vertices after each aren't
+        // moved along for every one. A row is written before it is looked at again.
+        let mut shapes_written: Vec<(usize, usize)> = Vec::new();
+        let mut pending: HashSet<usize> = HashSet::new();
+        let write_shapes = |features: &mut rustgis_data::Features, rows: &mut Vec<(usize, usize)>, drops: &mut rustgis_data::ZmDrops| {
+            rows.sort_by_key(|&(r, _)| r);
+            features.set_shapes(rows.drain(..).map(|(r, p)| (r, theirs.features.row(p).and_then(RowRef::shape))), drops);
+        };
         for g in &lc.edited {
             // An edit naming a feature the package's map hasn't has no values to bring back or keep.
             let Some(&p) = at_field.get(&g.id) else {
@@ -986,10 +1007,14 @@ fn apply_counting(
                 kept.push(lost(ConflictKind::Dropped, g.id, values, kept_shape(g.id, shape)?));
                 continue;
             };
+            if pending.contains(&r) {
+                write_shapes(&mut sl.dataset.features, &mut shapes_written, drops);
+                pending.clear();
+            }
             let (mut changed, mut values, mut shape) = (false, Vec::new(), None);
             // Home's shape is made ready to keep before anything of the feature is written, as one
             // that can't be kept refuses the return.
-            let mut moved = None;
+            let mut moved = false;
             if let Some(was) = g.shape()? {
                 let new = theirs.features.row(p).and_then(RowRef::shape);
                 let now = sl.dataset.features.row(r).and_then(RowRef::shape);
@@ -997,7 +1022,7 @@ fn apply_counting(
                     if now != was {
                         shape = kept_shape(g.id, Some(now))?;
                     }
-                    moved = Some(new);
+                    moved = true;
                 }
             }
             for (field, was) in &g.values {
@@ -1013,8 +1038,9 @@ fn apply_counting(
                     changed = true;
                 }
             }
-            if let Some(new) = moved {
-                sl.dataset.features.set_shape(r, new, drops);
+            if moved {
+                shapes_written.push((r, p));
+                pending.insert(r);
                 changed = true;
             }
             if changed {
@@ -1026,6 +1052,7 @@ fn apply_counting(
                 kept.push(lost(ConflictKind::Replaced, g.id, values, shape));
             }
         }
+        write_shapes(&mut sl.dataset.features, &mut shapes_written, drops);
         // A deletion goes in while the feature is as it was given; one changed at home stays.
         let mut gone = HashSet::new();
         // Home's fields by name, once for the layer: the first of a name, whatever its case.

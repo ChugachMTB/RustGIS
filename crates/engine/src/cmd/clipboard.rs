@@ -184,12 +184,9 @@ fn cut(s: &mut Session, _: &Value) -> CmdResult {
     let mut sel = copied.clone();
     sel.sort_unstable();
     sel.dedup();
-    let mut gone = std::collections::HashMap::new();
-    for r in sel.into_iter().rev() {
-        if let Some(before) = l.dataset.features.remove_row(r) {
-            gone.insert(r, before);
-        }
-    }
+    // In one pass over the layer, each removed feature by its row.
+    sel.retain(|&r| r < l.dataset.features.len());
+    let gone: std::collections::HashMap<usize, Feature> = sel.iter().copied().zip(l.dataset.features.remove_rows(&sel)).collect();
     l.touch_geometry();
     // The archive gets the removed features in the order they were copied, as stored, in the
     // layer's own coordinates, as the clipboard holds them.
@@ -260,20 +257,31 @@ fn held_source(s: &Session, p: &Value) -> Result<(u32, Dataset, rustgis_data::lo
     // didn't would be counted and said.
     let mut drops = rustgis_data::ZmDrops::default();
     if !steps.is_empty() {
-        for r in 0..src.features.len() {
-            let fits = src.features.row(r).and_then(rustgis_data::RowRef::kind).is_some_and(|k| want == GeometryType::None || k == want);
-            let Some(Some(shape)) = fits.then(|| src.features.set_shape(r, None, &mut drops)).flatten() else {
-                placed.push(true);
-                continue;
-            };
-            // Taken out, not copied: a row left out below has no shape to keep.
-            match super::clipboard_source::placed(shape, &steps, &heights, &mut drops) {
-                Ok(shape) => {
-                    src.features.set_shape(r, Some(shape), &mut drops);
+        // A piece of storage's rows at a time, written back together (`set_shapes`), so the
+        // vertices after each converted row aren't moved along for every row. A row left out
+        // below is removed with its shape as it was.
+        let mut row = 0;
+        while row < src.features.len() {
+            let end = src.features.rows_stored_with(row).end.max(row + 1);
+            let mut converted = Vec::new();
+            for r in row..end {
+                let fits = |f: &rustgis_data::RowRef<'_>| f.kind().is_some_and(|k| want == GeometryType::None || k == want);
+                let Some(shape) = src.features.row(r).filter(fits).and_then(|f| f.shape()) else {
                     placed.push(true);
+                    continue;
+                };
+                match super::clipboard_source::placed(shape, &steps, &heights, &mut drops) {
+                    Ok(shape) => {
+                        converted.push((r, Some(shape)));
+                        placed.push(true);
+                    }
+                    Err(_) => placed.push(false),
                 }
-                Err(_) => placed.push(false),
             }
+            // What the conversion dropped it counted above; the write itself counts nothing, as
+            // the row's own shape is the one converted.
+            src.features.set_shapes(converted, &mut rustgis_data::ZmDrops::default());
+            row = end;
         }
     }
     let unplaced = placed.iter().filter(|p| !**p).count();
@@ -351,8 +359,16 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
             }
         }
     }
-    // Fields are matched by name; the rest are left empty.
-    let map: Vec<Option<usize>> = l.dataset.fields.iter().map(|f| src.field_index(&f.name)).collect();
+    // Fields are matched by name; the rest are left empty. A joined field is its join's to fill.
+    let joined = super::join::joined_columns(l);
+    let fields = l.dataset.fields.iter().enumerate();
+    let map: Vec<Option<usize>> = fields.map(|(i, f)| src.field_index(&f.name).filter(|_| !joined.contains(&i))).collect();
+    // The copied columns those fields don't take, compared with the join's once it is worked out.
+    let theirs = joined.iter().filter_map(|&i| l.dataset.fields.get(i));
+    let theirs: Vec<(String, FieldType, usize)> = theirs.filter_map(|f| Some((f.name.clone(), f.ty, src.field_index(&f.name)?))).collect();
+    // The copied rows taken, in the order of their new rows. What they hold for joined fields is
+    // read from the copy then, not kept a second time until it: that doubles a large paste (#4161).
+    let mut taken: Vec<usize> = Vec::new();
     let first = l.dataset.features.len();
     // Per field, what converting the pasted values cut, and the values that aren't null but that
     // the field can't hold.
@@ -360,7 +376,8 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     let mut wrong_shape = 0usize;
     let (mut changing, mut unchecked) = (0usize, 0usize);
     // Each feature's shape whole, with the heights and measures of its vertices (#726).
-    for (_, shape, values) in src.features.into_iter().map(Feature::into_shape_parts) {
+    for (at_row, row) in src.features.rows().enumerate() {
+        let (_, shape, values) = row.to_feature().into_shape_parts();
         if shape.as_ref().is_some_and(|shape| want != GeometryType::None && shape.geometry().kind() != want) {
             wrong_shape += 1;
             continue;
@@ -374,6 +391,9 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
             }
         }
         next = next.saturating_add(1);
+        if !theirs.is_empty() {
+            taken.push(at_row);
+        }
         let attrs = l
             .dataset
             .fields
@@ -442,6 +462,20 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     )?;
     s.map_mut().layers.iter_mut().filter(|o| o.id != id).for_each(|o| o.selection.clear());
     s.notify(format!("Pasted {n} features into {name}"), false);
+    if !taken.is_empty() {
+        let pasted = taken.iter().enumerate().flat_map(|(n, &row)| {
+            let copied = &src.features;
+            theirs.iter().filter_map(move |(name, ty, at)| {
+                let value = copied.value(row, *at).to_value();
+                (!value.is_null()).then(|| (first + n, name.as_str(), coerce(&value, *ty).0))
+            })
+        });
+        let lost = super::join::not_given(s, id, pasted);
+        if lost > 0 {
+            let text = format!("Paste: {lost} pasted value(s) of joined fields differ from what the join gives, and were left to the join");
+            notices.push(Note::loss(LossCode::DroppedValue, text));
+        }
+    }
     for notice in said.into_iter().chain(notices) {
         s.say(notice);
     }

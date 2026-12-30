@@ -182,7 +182,10 @@ fn size_refusal(name: &str, len: Option<u64>, limit: u64) -> String {
     }
     let dbf = ext.is_some_and(|ext| ext.eq_ignore_ascii_case("dbf"));
     let table = is_delimited_name(name) || crate::sheets::is_sheet_name(name) || dbf;
-    let raster = crate::raster::is_raster_name(name) || crate::raster::is_jpeg2000_name(name) || crate::mbtiles::is_mbtiles_name(name);
+    let raster = crate::raster::is_raster_name(name)
+        || crate::raster::is_jpeg2000_name(name)
+        || crate::raster::hdf4::is_hdf_name(name)
+        || crate::mbtiles::is_mbtiles_name(name);
     let end = if table || raster || crate::source::is_source_name(name) { SPLIT_SIZE_LIMIT_END } else { VECTOR_SIZE_LIMIT_END };
     format!("{name}{FILE_SIZE_LIMIT_START}{size}{FILE_SIZE_LIMIT}{}{end}", limit >> 20)
 }
@@ -341,6 +344,7 @@ pub fn sniff_extension(bytes: &[u8]) -> Option<&'static str> {
     });
     Some(match bytes {
         [b'P', b'A', b'R', b'1', ..] => "parquet",
+        _ if crate::raster::hdf4::is_hdf4(bytes) => "hdf",
         [b'f', b'g', b'b', ..] => "fgb",
         [b'I', b'I', 42 | 43, 0, ..] | [b'M', b'M', 0, 42 | 43, ..] => "tif",
         [b'P', b'K', 3, 4, ..] => "zip",
@@ -564,35 +568,42 @@ pub fn default_export_in(ds: &Dataset, path: &str, project: Option<Crs>) -> (Crs
 /// by the direct operation between the two ([`Crs::to`]). A copy as it is when it holds them in
 /// `crs`. Fails on a coordinate the system can't hold, naming its feature.
 pub fn project(ds: &Dataset, crs: Crs) -> Result<Dataset> {
+    project_for(ds, crs, crate::ZmHeld::Both)
+}
+
+fn export_conversion(ds: &Dataset, crs: Crs, held: crate::ZmHeld) -> Result<crate::raster::Reprojection> {
+    if held.writes_heights_as_held() {
+        ds.coord_crs().to(crs).map_err(DataError::Format)
+    } else {
+        ds.conversion_to(crs).map_err(DataError::Format)
+    }
+}
+
+fn project_for(ds: &Dataset, crs: Crs, held: crate::ZmHeld) -> Result<Dataset> {
     let from = ds.coord_crs();
     if crs == from {
         return Ok(ds.clone());
     }
     ds.engineering_line(crs).map_err(DataError::Format)?;
     let mut out = ds.clone();
-    let to = ds.conversion_to(crs).map_err(DataError::Format)?;
-    out.features.with_geometry_rows(|rows| project_features(rows, &to))?;
+    let to = export_conversion(ds, crs, held)?;
+    crate::progress::begin(out.features.len());
+    // A run of rows at a time, so the copy holds one run built beside its geometry.
+    out.features.try_geometry_runs(|rows, _| project_each(rows, &to, true))?;
     out.held_in = crs;
     Ok(out)
-}
-
-/// Converts features' geometry in place from `to`'s source system to its target, as a step of the
-/// progress. Fails on a coordinate the target can't hold, naming its feature.
-pub(crate) fn project_features(features: &mut [crate::Feature], to: &crate::raster::Reprojection) -> Result<()> {
-    crate::progress::begin(features.len());
-    project_each(features, to, true)
 }
 
 /// [`project`] for an export: a feature with a place `crs` can't hold keeps its attributes and is
 /// written without its geometry, rather than failing the export; returns how many were
 /// ([`unplaced_export_note`]).
 pub fn project_leaving_out(ds: &Dataset, crs: Crs) -> Result<(Dataset, usize)> {
-    project_leaving_out_placed(ds, crs).map(|(out, unplaced, _)| (out, unplaced))
+    project_leaving_out_placed(ds, crs, crate::ZmHeld::Both).map(|(out, unplaced, _)| (out, unplaced))
 }
 
 /// [`project_leaving_out`], also giving the box of the places converted, in `crs`: `None` when
 /// nothing was converted (the dataset is in `crs`, or the conversion is the identity).
-fn project_leaving_out_placed(ds: &Dataset, crs: Crs) -> Result<(Dataset, usize, Option<rustgis_geom::Extent>)> {
+fn project_leaving_out_placed(ds: &Dataset, crs: Crs, held: crate::ZmHeld) -> Result<(Dataset, usize, Option<rustgis_geom::Extent>)> {
     let from = ds.coord_crs();
     if crs == from {
         return Ok((ds.clone(), 0, None));
@@ -600,9 +611,15 @@ fn project_leaving_out_placed(ds: &Dataset, crs: Crs) -> Result<(Dataset, usize,
     // A local engineering drawing is written only in its own metres (#1971).
     ds.engineering_line(crs).map_err(DataError::Format)?;
     let mut out = ds.clone();
-    let to = ds.conversion_to(crs).map_err(DataError::Format)?;
+    let to = export_conversion(ds, crs, held)?;
     crate::progress::begin(out.features.len());
-    let (unplaced, placed) = out.features.with_geometry_rows(|rows| project_each_leaving_out(rows, &to, true))?;
+    let (mut unplaced, mut placed) = (0usize, rustgis_geom::Extent::EMPTY);
+    out.features.try_geometry_runs(|rows, _| {
+        let (left_out, run) = project_each_leaving_out(rows, &to, true)?;
+        unplaced = unplaced.saturating_add(left_out);
+        placed = placed.union(&run);
+        Ok::<(), DataError>(())
+    })?;
     out.held_in = crs;
     Ok((out, unplaced, (!to.is_identity()).then_some(placed)))
 }
@@ -1115,8 +1132,9 @@ fn place_whole(g: &Geometry, zm: Option<&Zm>, to: &crate::raster::Reprojection) 
     whole.then_some((g, moved))
 }
 
-/// [`project_features`] without a step of its own: it counts each feature in the step under way
-/// when `count` is set, and otherwise only stops once the run is cancelled.
+/// Converts features' geometry in place from `to`'s source system to its target, failing on a
+/// coordinate the target can't hold, naming its feature. It counts each feature in the step under
+/// way when `count` is set, and otherwise only stops once the run is cancelled.
 pub(crate) fn project_each(features: &mut [crate::Feature], to: &crate::raster::Reprojection, count: bool) -> Result<()> {
     for f in features {
         if count {
@@ -1221,7 +1239,7 @@ pub fn write_bytes_in(ds: &Dataset, ext: &str, crs: Crs) -> Result<(Vec<u8>, usi
     if crs == ds.coord_crs() {
         return projected_bytes(ds, &ext, crs);
     }
-    projected_bytes(&project(ds, crs)?, &ext, crs)
+    projected_bytes(&project_for(ds, crs, crate::ZmHeld::of(&ext))?, &ext, crs)
 }
 
 /// [`write_bytes_in`] for an export (named `name` in its notes): a feature with a place `crs`
@@ -1266,7 +1284,7 @@ pub fn write_bytes_noted_within(
     ds.engineering_line(crs).map_err(DataError::Format)?;
     if limit.bounded() {
         if let Some(ByteWriter::Text(writer)) = write_spec(&ext).map(|write| write.bytes) {
-            let to = ds.conversion_to(crs).map_err(DataError::Format)?;
+            let to = export_conversion(ds, crs, crate::ZmHeld::of(&ext))?;
             // A layer of no features never looks at Cancel as it is written.
             crate::progress::check()?;
             let tally = Cell::default();
@@ -1277,7 +1295,7 @@ pub fn write_bytes_noted_within(
         }
         copy_fits(ds, crs, limit)?;
     }
-    let (projected, unplaced, placed) = project_leaving_out_placed(ds, crs)?;
+    let (projected, unplaced, placed) = project_leaving_out_placed(ds, crs, crate::ZmHeld::of(&ext))?;
     let (bytes, left_out, dbf_notes) = projected_bytes_within(&projected, &ext, (crs, layout), limit, Some(name))?;
     let notes = unplaced_export_note(name, &ds.name, unplaced, crs).into_iter().chain(dbf_notes).collect();
     Ok((bytes, left_out, notes, lonlat_extent_placed(ds, crs, placed)?))
@@ -1401,6 +1419,14 @@ impl<'a> Row<'a> {
         self.moved.as_ref().map(Cow::Borrowed).or_else(|| self.row.zm())
     }
 
+    /// The heights with the row's geometry, borrowed from storage when held there.
+    pub(crate) fn heights(&self) -> Option<&[f64]> {
+        match &self.moved {
+            Some(zm) => zm.z(),
+            None => self.row.zm_lists().0,
+        }
+    }
+
     /// Its value in field `field`, or Null where it has none.
     pub(crate) fn value(&self, field: usize) -> ValueRef<'a> {
         self.row.value(field)
@@ -1461,9 +1487,10 @@ impl<'a> Walk<'a> {
     }
 
     /// Converted by `to`, its [`Dataset::lonlat_conversion`], and `heights`, its
-    /// [`Dataset::heights_to`] there, as its copy in longitude/latitude is.
-    fn in_lonlat(ds: &'a Dataset, to: &'a crate::raster::Reprojection, heights: &'a crate::raster::heights::HeightsTo) -> Self {
-        Walk { features: &ds.features, convert: (!to.is_identity()).then_some((to, Convert::LonLat)), heights: Some(heights) }
+    /// [`Dataset::heights_to`] there, as its copy in longitude/latitude is. With no height
+    /// conversion, only its places move.
+    fn in_lonlat(ds: &'a Dataset, to: &'a crate::raster::Reprojection, heights: Option<&'a crate::raster::heights::HeightsTo>) -> Self {
+        Walk { features: &ds.features, convert: (!to.is_identity()).then_some((to, Convert::LonLat)), heights }
     }
 
     /// Each feature's row in turn, counted in `tally` when there is one. Only a converted one's
@@ -1540,14 +1567,15 @@ pub struct LonLatText {
 
 /// [`text_bytes_within`] for a dataset held in any system: the file its copy in longitude/latitude
 /// ([`Dataset::in_lonlat_leaving_out`]) gives, each feature converted as it is written, so that
-/// copy is never held.
+/// copy is never held. KML and GPX write height numbers as held.
 pub fn text_bytes_in_lonlat_within(ds: &Dataset, format: &str, name_field: Option<usize>, limit: &Limit) -> Result<LonLatText> {
     let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
-    let heights = ds.heights_to(Crs::LonLat).checked().map_err(DataError::of_conversion)?;
+    let heights =
+        if matches!(format, "kml" | "gpx") { None } else { Some(ds.heights_to(Crs::LonLat).checked().map_err(DataError::of_conversion)?) };
     crate::progress::check()?;
     let tally = Cell::default();
     let mut out = limit.buffer();
-    let input = TextInput { ds, walk: Walk::in_lonlat(ds, &to, &heights), tally: &tally, name_field, crs: Crs::LonLat };
+    let input = TextInput { ds, walk: Walk::in_lonlat(ds, &to, heights.as_ref()), tally: &tally, name_field, crs: Crs::LonLat };
     let made = text_format(format).write(input, &mut out);
     let Tally { unplaced, without_geometry, gpx_left_out, .. } = tally.get();
     limit.whole(made.map(|_| LonLatText { bytes: out.into_inner(), unplaced, without_geometry, gpx_left_out }))
@@ -1779,11 +1807,13 @@ fn write_path_as(
     } else if fed.is_some() || in_writer {
         // A local engineering drawing is written only in its own metres (#1971).
         ds.engineering_line(crs).map_err(DataError::Format)?;
-        to = ds.conversion_to(crs).map_err(DataError::Format)?;
+        to = export_conversion(ds, crs, crate::ZmHeld::of(&ext))?;
         placing = Some(Placing::converting(&to, leaving_out));
         ds
     } else {
-        (projected, unplaced, placed) = if leaving_out { project_leaving_out_placed(ds, crs)? } else { (project(ds, crs)?, 0, None) };
+        let held = crate::ZmHeld::of(&ext);
+        (projected, unplaced, placed) =
+            if leaving_out { project_leaving_out_placed(ds, crs, held)? } else { (project_for(ds, crs, held)?, 0, None) };
         &projected
     };
     // Compute any fallback extent before writing so Cancel never discards a committed file or
@@ -3063,7 +3093,7 @@ impl Serialize for Position<'_> {
 }
 
 /// The heights of the next `n` vertices, taken off the front of `z`.
-fn next_heights<'a>(z: &mut Option<&'a [f64]>, n: usize) -> Option<&'a [f64]> {
+pub(crate) fn next_heights<'a>(z: &mut Option<&'a [f64]>, n: usize) -> Option<&'a [f64]> {
     let (these, rest) = (*z)?.split_at_checked(n)?;
     *z = Some(rest);
     Some(these)
@@ -5437,8 +5467,9 @@ pub(crate) fn coerce(v: Value, ty: FieldType) -> Value {
 
 pub(crate) fn dominant_type(ds: &Dataset) -> GeometryType {
     let mut counts = [0usize; 3];
-    for g in ds.features.rows().filter_map(|f| f.geometry()) {
-        match g.kind() {
+    // Each row's kind, read without its geometry.
+    for kind in ds.features.rows().filter_map(crate::RowRef::kind) {
+        match kind {
             GeometryType::Point => counts[0] += 1,
             GeometryType::Polyline => counts[1] += 1,
             GeometryType::Polygon => counts[2] += 1,
@@ -5459,7 +5490,10 @@ pub(crate) fn dominant_type(ds: &Dataset) -> GeometryType {
 /// given there; a writer that adds a legacy `crs` member passes its own system's coordinates.
 pub fn to_geojson(ds: &Dataset) -> Json {
     let names = geojson_names(&ds.fields);
-    let features: Vec<Json> = ds.features.rows().map(|f| feature_to_geojson(&names, f)).collect();
+    // Each row's geometry is built into the same buffers: a geometry built and dropped a row
+    // would leave the values kept between its pieces, holding more memory than the rows' own.
+    let mut scratch = None;
+    let features: Vec<Json> = ds.features.rows().map(|f| feature_to_geojson(&names, f, &mut scratch)).collect();
     json!({"type": "FeatureCollection", "name": ds.name, "features": features})
 }
 
@@ -5499,7 +5533,7 @@ fn geojson_in_lonlat(ds: &Dataset, items: bool, out: &mut (impl std::io::Write +
     let heights = ds.heights_to(Crs::LonLat).checked().map_err(DataError::of_conversion)?;
     crate::progress::check()?;
     let tally = Cell::default();
-    write_geojson_of(ds, Walk::in_lonlat(ds, &to, &heights).rows(Some(&tally)), items, None, out)?;
+    write_geojson_of(ds, Walk::in_lonlat(ds, &to, Some(&heights)).rows(Some(&tally)), items, None, out)?;
     Ok(tally.get().unplaced)
 }
 
@@ -5522,9 +5556,10 @@ fn write_geojson_of<'a>(
 }
 
 /// A feature as a GeoJSON Feature, its attributes named by [`geojson_names`].
-fn feature_to_geojson(names: &[Cow<'_, str>], feature: crate::RowRef<'_>) -> Json {
+fn feature_to_geojson(names: &[Cow<'_, str>], feature: crate::RowRef<'_>, scratch: &mut Option<Geometry>) -> Json {
+    let row = Row { id: feature.id(), geometry: feature.geometry_into(scratch).map(Cow::Borrowed), row: feature, moved: None };
     // Making a value can't fail: every key is text.
-    serde_json::to_value(GeoJsonFeature { names, row: &Row::held(feature) }).unwrap_or_default()
+    serde_json::to_value(GeoJsonFeature { names, row: &row }).unwrap_or_default()
 }
 
 /// GeoJSON property names are case-sensitive. Reserve every original name before numbering
@@ -6064,26 +6099,47 @@ fn usable_degree_point(p: Coord) -> bool {
     p.x.abs() <= 180.0 && p.y.abs() <= 90.0 && (p.x != 0.0 || p.y != 0.0)
 }
 
-/// Compares complete pairs by usable degree positions regardless of header order, preferring
-/// longitude/latitude on a tie. With no usable positions, retains finite X/Y for the import notices.
+/// Commas in X/Y may group projected metres. Only plain X/Y numbers
+/// compete with longitude/latitude, but finite X/Y remains a fallback.
 /// Explicit columns and projected systems bypass this inference.
-fn found_xy_in_rows(headers: &[String], rows: &[impl TextRow]) -> Result<Option<(usize, usize)>> {
+fn found_xy_in_rows(headers: &[String], rows: &[impl TextRow], types: &[Option<FieldType>]) -> Result<Option<(usize, usize)>> {
     let Some(xy) = found_non_geographic_xy(headers) else { return Ok(found_geographic_xy(headers)) };
     let Some(geographic) = found_geographic_xy(headers) else { return Ok(Some(xy)) };
+    // A sheet can fix a column's type even if its date cells look like numbers.
+    let dated = |(x, y)| [x, y].into_iter().any(|i| types.get(i).copied().flatten().is_some_and(FieldType::is_temporal));
+    if dated(xy) {
+        return Ok(Some(geographic));
+    }
+    if dated(geographic) {
+        return Ok(Some(xy));
+    }
+    // Only competing pairs need their numbers before field conversion. A column
+    // containing 1.5 and 1,234 reads the latter as 1234, outside degree range.
+    let mut plain = String::new();
+    let mut grouping = |i| -> Result<_> {
+        // Both conventions need a comma somewhere in the column.
+        for row in rows {
+            crate::progress::check()?;
+            if row.cell(i).is_some_and(|s| s.contains(',')) {
+                return Ok(match grouped_column(rows, i, Some(&mut plain))? {
+                    GroupedColumn::Numbers { grouping, .. } => Some(grouping),
+                    _ => None,
+                });
+            }
+        }
+        Ok(None)
+    };
+    let planar = [grouping(xy.0)?, grouping(xy.1)?];
+    let degrees = [grouping(geographic.0)?, grouping(geographic.1)?];
     let (mut xy_usable, mut geographic_usable) = (0usize, 0usize);
     let mut xy_finite = false;
     for row in rows {
         crate::progress::check()?;
-        let point = |(x, y): (usize, usize)| {
-            let x = row.cell(x)?.trim().parse::<f64>().ok()?;
-            let y = row.cell(y)?.trim().parse::<f64>().ok()?;
-            let p = Coord::new(x, y);
-            p.is_finite().then_some(p)
-        };
-        let xy_point = point(xy);
+        let xy_point = row.point_at(xy, planar, &mut plain)?;
         xy_finite |= xy_point.is_some();
-        xy_usable += usize::from(xy_point.is_some_and(usable_degree_point));
-        geographic_usable += usize::from(point(geographic).is_some_and(usable_degree_point));
+        let comma = |i| row.cell(i).is_some_and(|s| s.contains(','));
+        xy_usable += usize::from(!comma(xy.0) && !comma(xy.1) && xy_point.is_some_and(usable_degree_point));
+        geographic_usable += usize::from(row.point_at(geographic, degrees, &mut plain)?.is_some_and(usable_degree_point));
     }
     let prefer_geographic = geographic_usable >= xy_usable && (geographic_usable > 0 || !xy_finite);
     Ok(Some(if prefer_geographic { geographic } else { xy }))
@@ -6121,17 +6177,18 @@ pub struct Columns {
 const COLUMN_SAMPLE_ROWS: usize = 1000;
 
 /// The columns of rows under a header row, as [`read_rows`] would find them with `crs`.
-pub(crate) fn columns_of(headers: &[String], rows: &[Vec<String>], crs: Option<Crs>) -> Result<Columns> {
-    columns_of_with_budget(headers, rows, crs, None)
+pub(crate) fn columns_of(headers: &[String], rows: &[Vec<String>], crs: Option<Crs>, types: &[Option<FieldType>]) -> Result<Columns> {
+    columns_of_with_budget(headers, rows, crs, types, None)
 }
 
 fn columns_of_with_budget(
     headers: &[String],
     rows: &[Vec<String>],
     crs: Option<Crs>,
+    types: &[Option<FieldType>],
     budget: Option<&CsvReadBudget<'_>>,
 ) -> Result<Columns> {
-    let xy = if crs.is_none_or(Crs::is_geographic) { found_xy_in_rows(headers, rows)? } else { found_projected_xy(headers) };
+    let xy = if crs.is_none_or(Crs::is_geographic) { found_xy_in_rows(headers, rows, types)? } else { found_projected_xy(headers) };
     let wkt = if xy.is_some() { None } else { found_wkt(headers, rows, budget)? };
     let name = |i: usize| headers.get(i).map(|h| h.trim().to_string());
     Ok(Columns {
@@ -6167,7 +6224,7 @@ pub fn csv_columns(text: &str, delimiter: Option<u8>, crs: Option<Crs>) -> Resul
         });
     let mut left = csv_memory_budget();
     let budget = CsvReadBudget { left: &mut left, scratch };
-    Ok(Columns { delimiter: Some(delimiter), ..columns_of_with_budget(&headers, &rows, crs, Some(&budget))? })
+    Ok(Columns { delimiter: Some(delimiter), ..columns_of_with_budget(&headers, &rows, crs, &[], Some(&budget))? })
 }
 
 /// The text of a delimited file from its bytes, and the note to report when it wasn't UTF-8.
@@ -6422,6 +6479,20 @@ fn csv_memory_budget() -> usize {
 trait TextRow {
     fn cell(&self, index: usize) -> Option<&str>;
     fn len(&self) -> usize;
+
+    /// A candidate point for column selection, read as its fields will be.
+    fn point_at(&self, (x, y): (usize, usize), [gx, gy]: [Option<Grouping>; 2], plain: &mut String) -> Result<Option<Coord>> {
+        let mut read = |i, group| -> Result<_> {
+            let text = unguard(self.cell(i).unwrap_or(""));
+            let text = match group {
+                Some(g) => grouped_coordinate(text, g, plain)?,
+                None => text,
+            };
+            Ok(crate::value::coordinate(ValueRef::Text(text)))
+        };
+        Ok(read(x, gx)?.zip(read(y, gy)?).map(|(x, y)| Coord::new(x, y)))
+    }
+
     fn heap_bytes(&self) -> usize {
         0
     }
@@ -6779,8 +6850,11 @@ where
     let (x, y, inferred_other_pairs) = match (x, y) {
         (Some(x), Some(y)) => (Some(x), Some(y), Vec::new()),
         (None, None) if wkt_given.is_none() => {
-            let picked =
-                if opts.crs.is_none_or(Crs::is_geographic) { found_xy_in_rows(headers, rows)? } else { found_projected_xy(headers) };
+            let picked = if opts.crs.is_none_or(Crs::is_geographic) {
+                found_xy_in_rows(headers, rows, types.unwrap_or_default())?
+            } else {
+                found_projected_xy(headers)
+            };
             let others = picked.map_or_else(Vec::new, |p| inferred_other_xy_pairs(headers, p));
             let (px, py) = picked.unzip();
             (px, py, others)
@@ -6841,6 +6915,7 @@ where
     fields.try_reserve_exact(width).map_err(no_memory)?;
     // Columns of numbers written with thousands separators (by their place among the attribute columns) and what to say of them.
     let mut grouped: Vec<(usize, Grouping)> = Vec::new();
+    let mut text_xy = [None, None];
     let mut grouped_notes = Vec::new();
     let mut grouped_kinds: [GroupedTally; GROUPED_KINDS.len()] = std::array::from_fn(|_| GroupedTally::default());
     // What the notes about grouped numbers keep, charged to the allowance like the names.
@@ -6851,7 +6926,7 @@ where
             // `<Null>` is read as empty, so it types a column no more than an empty cell does.
             None => match text_type(rows.iter().filter_map(|r| r.cell(i)).filter(|s| !Value::is_null_marker(s))) {
                 FieldType::Text => {
-                    let verdict = grouped_column(rows, i);
+                    let verdict = grouped_column(rows, i, None)?;
                     if let (Some(slot), Some(note)) =
                         (verdict.kind().and_then(|kind| grouped_kinds.get_mut(kind)), grouped_note(header.trim(), &verdict))
                     {
@@ -6890,6 +6965,15 @@ where
                 ty => ty,
             },
         };
+        // The spreadsheet guard in a cell like '-1,234 hides its grouping
+        // until the text is read. Check the stored cell when placing a point.
+        if ty == FieldType::Text {
+            if x == Some(i) {
+                text_xy[0] = Some(k);
+            } else if y == Some(i) {
+                text_xy[1] = Some(k);
+            }
+        }
         fields.push(Field::new(copy_read_text(header.trim()).map_err(no_memory)?, ty));
     }
     for (what, slot) in GROUPED_KINDS.iter().zip(grouped_kinds) {
@@ -6945,6 +7029,7 @@ where
     let mut zm_by_kind = [false; 3];
     let (mut extra_cells, mut extra_rows) = (0usize, 0usize);
     let mut grouped_text = String::new();
+    let mut decimal_commas = [0usize; 2];
     for (row_number, row) in text_rows.into_iter().enumerate() {
         let r = row.borrow();
         crate::progress::step(1)?;
@@ -6952,18 +7037,9 @@ where
         let extra = r.len().saturating_sub(headers.len());
         extra_cells += extra;
         extra_rows += usize::from(extra > 0);
-        let cell = |i: usize| r.cell(i).map(str::trim).unwrap_or("");
         let mut others = Vec::new();
-        let geom = if let Some((x, y)) = xy {
-            match cell(x).parse::<f64>().ok().zip(cell(y).parse::<f64>().ok()) {
-                Some((x, y)) if x.is_finite() && y.is_finite() => Some(crate::Shape::flat(Geometry::Point(Coord::new(x, y)))),
-                _ => {
-                    report.skipped += 1;
-                    None
-                }
-            }
-        } else if let Some(w) = wkt {
-            match cell(w) {
+        let geom = if let Some(w) = wkt {
+            match r.cell(w).unwrap_or("").trim() {
                 "" => None,
                 t => match csv_parse_wkt(
                     t,
@@ -7044,11 +7120,39 @@ where
             }
             attrs.push(value);
         }
+        let consumed = r.heap_bytes();
+        drop(row);
+        // X/Y and WKT are mutually exclusive, so no column was omitted for X/Y.
+        // Read the stored values, just as XY Table To Point does. A flat point
+        // needs no heap bytes in the conversion check above. The raw row is
+        // already released before any temporary copy of a coordinate cell.
+        let geom = if let Some((x, y)) = xy {
+            let read = |i: usize| attrs.get(i).and_then(crate::value::coordinate);
+            match read(x).zip(read(y)) {
+                Some((x, y)) => {
+                    for (count, col) in decimal_commas.iter_mut().zip(text_xy) {
+                        if let Some(i) = col
+                            && matches!(
+                                attrs.get(i),
+                                Some(Value::Text(t)) if comma_may_group(t)
+                            )
+                        {
+                            *count += 1;
+                        }
+                    }
+                    Some(Shape::flat(Geometry::Point(Coord::new(x, y))))
+                }
+                None => {
+                    report.skipped += 1;
+                    None
+                }
+            }
+        } else {
+            geom
+        };
         if let (Some(budget), Some(builder)) = (&mut csv_budget, &mut builder) {
             let allowance = *budget.left;
-            let consumed = r.heap_bytes();
             // Conversion above checked both forms. Only unconverted records are still live.
-            drop(row);
             budget.scratch = budget.scratch.saturating_sub(consumed);
             let peak_left = allowance
                 .saturating_sub(csv_fixed.saturating_add(budget.scratch).saturating_add(allocation_block(grouped_text.capacity())));
@@ -7100,6 +7204,25 @@ where
     }
     ds.zm_dropped |= zm_rows > 0;
     report.messages.count_infinite_zm(zm_rows as u64);
+    let total_decimal_commas = decimal_commas[0] + decimal_commas[1];
+    if total_decimal_commas > 0 {
+        let cells = if total_decimal_commas == 1 { "cell" } else { "cells" };
+        let names: Vec<String> = decimal_commas
+            .into_iter()
+            .zip(text_xy)
+            .filter_map(|(count, col)| {
+                (count > 0).then(|| col.and_then(|i| headers.get(i)).map(|h| format!("'{}'", quoted_value(h.trim())))).flatten()
+            })
+            .collect();
+        let where_text = match names.as_slice() {
+            [a, b] => format!(" of {a} and {b}"),
+            [a] => format!(" of {a}"),
+            _ => String::new(),
+        };
+        report.messages.push(crate::loss::Note::plain(format!(
+            "commas in {total_decimal_commas} coordinate {cells}{where_text} were read as decimal marks to place points"
+        )));
+    }
     if report.skipped > malformed {
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedGeometry,
@@ -7364,10 +7487,31 @@ fn grouped_shape(v: &str, g: Grouping) -> Option<GroupedShape> {
     first_fits.then_some(GroupedShape { groups, decimal: fraction.is_some() })
 }
 
+/// Whether the commas of a number written as `v` can be thousands separators (`1,234`), so that
+/// reading one as a decimal mark is a choice to say. `-18,48261` and `0,125` can only be decimals.
+pub fn comma_may_group(v: &str) -> bool {
+    grouped_shape(v.trim(), COMMA_THOUSANDS).is_some_and(|shape| shape.groups > 0)
+}
+
 /// `v` as plain number text: no thousands separators, a `.` for the decimal one.
 fn grouped_plain(v: &str, g: Grouping, out: &mut String) {
     out.clear();
     out.extend(v.trim().chars().filter(|c| *c != g.thousands).map(|c| if c == g.decimal { '.' } else { c }));
+}
+
+/// One reusable buffer for the four candidate coordinate columns. Removing
+/// group marks never grows the input, so reserve once without doubling it.
+fn grouped_coordinate<'a>(v: &str, g: Grouping, out: &'a mut String) -> Result<&'a str> {
+    let n = v.trim().len();
+    if n > out.capacity() {
+        if allocation_block(n) > crate::memory::thread_scratch() {
+            return Err(no_memory_for("a grouped coordinate"));
+        }
+        *out = String::new();
+        out.try_reserve_exact(n).map_err(|_| no_memory_for("a grouped coordinate"))?;
+    }
+    grouped_plain(v, g, out);
+    Ok(out)
 }
 
 /// What a text column, none of whose values is a plain number, says about grouped numbers.
@@ -7402,11 +7546,9 @@ fn quoted_value(v: &str) -> String {
 /// separators only when the column also has a decimal comma (`1.234,5`, `12,5`): a column of dotted
 /// codes like `100.200.300` stays text.
 ///
-/// This is a second pass over every value of a Text column, in the header phase after
-/// [`text_type`]'s, with two parses a value. Like that pass it is a long step that looks at no
-/// Cancel and counts no progress, so a wide text-heavy file holds the window about twice as long as
-/// typing alone does.
-fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
+/// Called after [`text_type`] for Text fields and before choosing between competing
+/// coordinate pairs. Check Cancel on both passes without counting rows twice.
+fn grouped_column<R: TextRow>(rows: &[R], i: usize, mut coordinate: Option<&mut String>) -> Result<GroupedColumn> {
     #[derive(Default)]
     struct Fit {
         bad: usize,
@@ -7419,6 +7561,7 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
     // Values that neither grouping reads (`n/a`), and the first of them.
     let (mut neither, mut first_neither) = (0usize, None::<String>);
     for v in values() {
+        crate::progress::check()?;
         count += 1;
         let (a, b) = (grouped_shape(v, COMMA_THOUSANDS), grouped_shape(v, DOT_THOUSANDS));
         for (fit, shape) in [(&mut comma, a), (&mut dot, b)] {
@@ -7447,7 +7590,7 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
         }
     }
     if !looks_grouped {
-        return GroupedColumn::NotGrouped;
+        return Ok(GroupedColumn::NotGrouped);
     }
     // The grouping the whole column fits and the other one rejects. Dots as thousands separators
     // also need a decimal comma somewhere in the column, or `100.200.300` codes would turn to numbers.
@@ -7457,26 +7600,32 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
         _ => None,
     };
     if grouping == Some(DOT_THOUSANDS) && !dot.decimal {
-        return GroupedColumn::NotGrouped;
+        return Ok(GroupedColumn::NotGrouped);
     }
     if let Some(grouping) = grouping {
-        let (mut column, mut plain) = (TextColumn::default(), String::new());
+        let (mut column, mut buffer) = (TextColumn::default(), String::new());
         for v in values() {
-            grouped_plain(v, grouping, &mut plain);
+            crate::progress::check()?;
+            let plain = if let Some(scratch) = coordinate.as_deref_mut() {
+                grouped_coordinate(v, grouping, scratch)?
+            } else {
+                grouped_plain(v, grouping, &mut buffer);
+                buffer.as_str()
+            };
             // A whole number written with a zero fraction is held only exactly, as without it.
             if plain.split_once('.').is_some_and(|(whole, zeros)| zeros.bytes().all(|b| b == b'0') && !double_holds(whole)) {
-                return GroupedColumn::TooLong;
+                return Ok(GroupedColumn::TooLong);
             }
-            column.add(&plain);
+            column.add(plain);
         }
-        return match column.ty() {
+        return Ok(match column.ty() {
             FieldType::Text => GroupedColumn::TooLong,
             ty => GroupedColumn::Numbers { grouping, ty, values: count },
-        };
+        });
     }
     if comma.bad == 0 || dot.bad == 0 {
         // Every value fits a grouping, but none of them only that one.
-        return match first_both {
+        return Ok(match first_both {
             Some(v) => {
                 let plain = |g| {
                     let mut out = String::new();
@@ -7491,14 +7640,14 @@ fn grouped_column<R: TextRow>(rows: &[R], i: usize) -> GroupedColumn {
                 }
             }
             None => GroupedColumn::NotGrouped,
-        };
+        });
     }
     // Only the values that look grouped are numbers here: a plain `7` fits a grouping but isn't one.
-    match first_neither {
+    Ok(match first_neither {
         Some(first) => GroupedColumn::Mixed { numbers: grouped_values, others: neither, first },
         // Every value reads in one grouping or the other, but no one grouping reads them all.
         None => GroupedColumn::Conflicting { comma_only: dot.first_bad.unwrap_or_default(), dot_only: comma.first_bad.unwrap_or_default() },
-    }
+    })
 }
 
 /// The wordings of the notes about grouped numbers, one for each kind of [`GroupedColumn`] that has a note.
@@ -12705,9 +12854,8 @@ pub fn export_losses_notes_in(ds: &Dataset, ext: &str, name_field: Option<usize>
             notes
         }
         Losses::Kml => {
-            let placed = written_with_geometry(ds)?;
-            let mut losses = XmlLosses::new(&ds.fields);
-            losses.count(ds.features.rows().zip(placed).filter_map(|(row, placed)| placed.then_some(row)))?;
+            let mut losses = XmlLosses::new(&ds.fields, false);
+            losses.count_written(ds)?;
             losses.kml_notes(&ds.fields, name_field, target)
         }
         Losses::Gpx => gpx_notes(ds, name_field, target)?,
@@ -12730,7 +12878,7 @@ fn csv_losses_in_lonlat(ds: &Dataset, to: &crate::raster::Reprojection) -> Resul
     let mut losses = CsvLosses::none_yet(ds.geometry_type, &ds.fields);
     let tally = Cell::default();
     let heights = ds.heights_to(Crs::LonLat).checked().map_err(DataError::of_conversion)?;
-    for feature in Walk::in_lonlat(ds, to, &heights).rows(Some(&tally)) {
+    for feature in Walk::in_lonlat(ds, to, Some(&heights)).rows(Some(&tally)) {
         crate::progress::check()?;
         losses.count(&feature, ds.geometry_type, &Some);
     }
@@ -12766,7 +12914,6 @@ fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Re
     let Some(to) = to.filter(|to| !to.is_identity()) else {
         return Ok(TextLosses::of(ds.features.rows(), &ds.fields, ds.geometry_type, ext, name_field));
     };
-    let heights = ds.heights_to(Crs::LonLat);
     let mut losses = TextLosses::default();
     // Converted a run at a time, on several threads where that pays; only their geometry is.
     let mut rows = ds.features.rows().peekable();
@@ -12776,9 +12923,7 @@ fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Re
         run.clear();
         for row in rows.by_ref().take(8192) {
             crate::progress::check()?;
-            if let Some(g) = row.geometry() {
-                g.for_each_coord(|_| vertices = vertices.saturating_add(1));
-            }
+            vertices = vertices.saturating_add(row.coord_count());
             run.push(row);
             if vertices >= 1 << 16 {
                 break;
@@ -12787,11 +12932,7 @@ fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Re
         let mut placed: Vec<crate::Feature> =
             run.iter().map(|f| crate::Feature::new(f.id(), f.geometry().map(Cow::into_owned), Vec::new())).collect();
         project_each_leaving_out(&mut placed, &to, false)?;
-        let rows = run.iter().zip(placed).map(|(f, p)| {
-            // Written without its geometry too where a height of it can't be given there.
-            let geometry = p.geometry.filter(|_| f.geometry().is_some_and(|g| heights.of(&g, f.zm().as_deref()).is_ok()));
-            Row { id: f.id(), geometry: geometry.map(Cow::Owned), row: *f, moved: None }
-        });
+        let rows = run.iter().zip(placed).map(|(f, p)| Row { id: f.id(), geometry: p.geometry.map(Cow::Owned), row: *f, moved: None });
         losses += TextLosses::of_rows(rows, &ds.fields, ds.geometry_type, ext, name_field);
     }
     Ok(losses)
@@ -12800,30 +12941,74 @@ fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Re
 /// Whole-layer XML losses that depend on which attributes and geometry were written.
 pub(crate) struct XmlLosses {
     values: Vec<usize>,
+    gpx: bool,
+    ele_field: Option<usize>,
+    matched_elevation: bool,
     polygons: usize,
     holes: usize,
+    holes_with_heights: usize,
     multipoints: usize,
 }
 
 impl XmlLosses {
-    pub(crate) fn new(fields: &[Field]) -> Self {
-        Self { values: vec![0; fields.len()], polygons: 0, holes: 0, multipoints: 0 }
+    pub(crate) fn new(fields: &[Field], gpx: bool) -> Self {
+        let ele_field = if gpx { fields.iter().position(|f| f.name == "ele") } else { None };
+        Self {
+            values: vec![0; fields.len()],
+            gpx,
+            ele_field,
+            matched_elevation: false,
+            polygons: 0,
+            holes: 0,
+            holes_with_heights: 0,
+            multipoints: 0,
+        }
+    }
+
+    /// The GPX reader keeps a waypoint's elevation in both its shape and the `ele` field.
+    /// A field value numerically equal to what its waypoint writes is still present in the file.
+    /// Of a multipoint, each of its waypoints writes it.
+    fn matching_elevation(z: Option<&[f64]>, value: ValueRef<'_>) -> bool {
+        z.is_some_and(|z| !z.is_empty() && z.iter().all(|z| Self::is_elevation(*z, value)))
+    }
+
+    fn is_elevation(z: f64, value: ValueRef<'_>) -> bool {
+        match value {
+            ValueRef::Float(ele) => z == ele,
+            // Casting the field to f64 could round a large integer to the same height.
+            ValueRef::Int(ele) => z.fract() == 0.0 && z as i128 == i128::from(ele),
+            _ => false,
+        }
+    }
+
+    fn count_written(&mut self, ds: &Dataset) -> Result<()> {
+        // Counts only: a missing grid's loss is reported by the writer.
+        let to = ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?;
+        self.count(ds.features.rows(), |g| to.is_identity() || Dataset::converted_to_lonlat(&to, g).is_some())
     }
 
     /// Counts the rows with geometry in output coordinates, before XML serialization.
-    pub(crate) fn count<'a>(&mut self, rows: impl Iterator<Item = crate::RowRef<'a>>) -> Result<()> {
+    pub(crate) fn count<'a>(&mut self, rows: impl Iterator<Item = crate::RowRef<'a>>, placed: impl Fn(&Geometry) -> bool) -> Result<()> {
         for row in rows {
             crate::progress::check()?;
-            let Some(geometry) = row.geometry() else { continue };
-            for (count, value) in self.values.iter_mut().zip(row.values()) {
-                *count += usize::from(!value.is_null());
+            let Some(geometry) = row.geometry().filter(|g| placed(g)) else { continue };
+            let point_ele = self.ele_field.filter(|_| matches!(&*geometry, Geometry::Point(_) | Geometry::MultiPoint(_)));
+            let z = if point_ele.is_some() || self.gpx && matches!(&*geometry, Geometry::Polygon(_)) { row.zm_lists().0 } else { None };
+            for (field, (count, value)) in self.values.iter_mut().zip(row.values()).enumerate() {
+                let matching = point_ele == Some(field) && Self::matching_elevation(z, value);
+                self.matched_elevation |= matching;
+                *count += usize::from(!value.is_null() && !matching);
             }
             match &*geometry {
-                Geometry::Polygon(polys) => {
+                Geometry::Polygon(polys) if self.gpx => {
                     self.polygons += 1;
                     self.holes += polys.iter().map(|rings| rings.len().saturating_sub(1)).sum::<usize>();
+                    if let Some(z) = z {
+                        self.holes_with_heights +=
+                            crate::interop::gpx_rings(polys, Some(z)).filter(|(outer, _, z)| !outer && crate::any_xml_height(*z)).count();
+                    }
                 }
-                Geometry::MultiPoint(v) if v.len() > 1 => self.multipoints += 1,
+                Geometry::MultiPoint(v) if self.gpx && v.len() > 1 => self.multipoints += 1,
                 _ => {}
             }
         }
@@ -12888,13 +13073,16 @@ impl XmlLosses {
             .iter()
             .zip(&self.values)
             .enumerate()
-            .filter(|(k, _)| Some(*k) != name_field)
+            .filter(|(k, (_, lost))| {
+                let ele_written = self.matched_elevation && Some(*k) == self.ele_field && **lost == 0;
+                Some(*k) != name_field && !ele_written
+            })
             .map(|(_, (f, n))| (*n == 0, f.name.as_str()))
             .collect();
         fields.sort_by_key(|(empty, _)| *empty);
         let lost_values = fields.iter().any(|(empty, _)| !empty);
         let fields: Vec<_> = fields.into_iter().map(|(_, name)| name).collect();
-        let Self { polygons, holes, multipoints, .. } = *self;
+        let Self { polygons, holes, holes_with_heights, multipoints, .. } = *self;
         if !fields.is_empty() {
             let names: Vec<_> = fields.iter().take(5).map(|s| format!("'{}'", dbf_notice_name(s))).collect();
             let more = if fields.len() > 5 { format!(" and {} more", fields.len() - 5) } else { String::new() };
@@ -12913,8 +13101,9 @@ impl XmlLosses {
                 1 => ", and 1 hole left out".to_string(),
                 n => format!(", and {n} holes left out"),
             };
+            let heights = if holes_with_heights > 0 { format!(" ({holes_with_heights} with heights)") } else { String::new() };
             // Written as their outlines; what is lost are the holes, when there are any.
-            let text = format!("{target}: GPX has no areas, so {what} written as tracks along their outer edges{left}");
+            let text = format!("{target}: GPX has no areas, so {what} written as tracks along their outer edges{left}{heights}");
             notes.push(if holes > 0 {
                 crate::loss::Note::loss(crate::loss::LossCode::DroppedRing, text)
             } else {
@@ -12943,23 +13132,6 @@ fn xml_name_field_note(fields: &[Field], name_field: Option<usize>, target: &str
     names_note(std::slice::from_ref(field), vec!["name"], target, what)
 }
 
-/// Per feature of `ds`, whether a KML or GPX file of it writes the feature with its geometry: it has one, with a
-/// place in longitude/latitude. The writer leaves out the geometry of a feature held in another
-/// system whose place can't be given there.
-/// One pass over the features, looking at Cancel between them.
-fn written_with_geometry(ds: &Dataset) -> Result<Vec<bool>> {
-    // A check of each, none kept: not a missing grid's loss.
-    let to = ds.lonlat_conversion().map(crate::raster::Reprojection::unnoted).map_err(DataError::of_conversion)?;
-    let to = (!to.is_identity()).then_some(to);
-    ds.features
-        .rows()
-        .map(|f| {
-            crate::progress::check()?;
-            Ok(f.geometry().is_some_and(|g| to.as_ref().is_none_or(|to| Dataset::converted_to_lonlat(to, &g).is_some())))
-        })
-        .collect()
-}
-
 /// Features a GPX file of `ds` leaves out: those without geometry, and multipoints without a
 /// point, which give no waypoint.
 pub fn gpx_left_out(ds: &Dataset) -> usize {
@@ -12977,9 +13149,8 @@ pub(crate) fn gpx_leaves_out(g: Option<&Geometry>) -> bool {
 
 /// What a GPX file of `ds` can't hold, each feature named from field `name_field`.
 pub fn gpx_notes(ds: &Dataset, name_field: Option<usize>, target: &str) -> Result<Vec<crate::loss::Note>> {
-    let placed = written_with_geometry(ds)?;
-    let mut losses = XmlLosses::new(&ds.fields);
-    losses.count(ds.features.rows().zip(placed).filter_map(|(row, placed)| placed.then_some(row)))?;
+    let mut losses = XmlLosses::new(&ds.fields, true);
+    losses.count_written(ds)?;
     Ok(losses.gpx_notes(&ds.fields, name_field, target))
 }
 
@@ -16539,6 +16710,153 @@ mod tests {
             let (ds, _) = read_csv_with(text, "explicit", &opts).unwrap();
             assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(1.0, 2.0))));
         }
+    }
+
+    #[test]
+    fn csv_decimal_comma_places_points_without_changing_the_fields() {
+        let text = "id;latitude;longitude\n1;-18,48261;-39,92379\n2;-4,29603;-41,76732\n";
+        let (ds, report) = read_csv(text, "points").unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-39.92379, -18.48261))));
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(-41.76732, -4.29603))));
+        assert_eq!(ds.value(0, 1).as_str(), Some("-18,48261"));
+        assert_eq!(report.skipped, 0);
+        assert!(report.messages.is_empty(), "{:?}", report.messages);
+    }
+
+    #[test]
+    fn csv_decimal_comma_counts_only_unusable_pairs_in_named_columns() {
+        let text = "east,north\n\"1113194,9\",0\n\"1,23.4\",2\n\"1,2,3\",4\nNaN,5\n1e400,6\n7,\n";
+        let opts = CsvOptions {
+            x: Some("east".into()),
+            y: Some("north".into()),
+            crs: Some(Crs::WebMercator),
+            delimiter: Some(b','),
+            ..Default::default()
+        };
+        let (ds, report) = read_csv_with(text, "metres", &opts).unwrap();
+        assert_eq!(report.skipped, 5);
+        assert_eq!(report.messages.len(), 1);
+        assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedGeometry));
+        assert_eq!(report.messages[0].text, "5 rows had no usable coordinates");
+        assert_eq!(ds.features.len(), 6);
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(1_113_194.9, 0.0))));
+        assert!(ds.features.iter().skip(1).all(|row| row.geometry.is_none()));
+    }
+
+    #[test]
+    fn csv_decimal_comma_counts_towards_coordinate_coverage() {
+        let text = "X;Y;Longitude;Latitude\n1;2;-39,92379;-18,48261\n";
+        let columns = csv_columns(text, None, None).unwrap();
+        assert_eq!((columns.x.as_deref(), columns.y.as_deref()), (Some("Longitude"), Some("Latitude")));
+        let (ds, report) = read_csv(text, "tie").unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-39.92379, -18.48261))));
+        assert_eq!(report.skipped, 0);
+        assert!(report.messages.iter().all(|note| note.loss.is_none()));
+    }
+
+    #[test]
+    fn csv_point_fields_follow_each_columns_grouping() {
+        let text = "id;Northing;Easting\na;1,5;1.5\nb;1,234;1,234\nc;1.234,5;1,234.5\n";
+        for (x, y) in [(None, None), (Some("Easting".into()), Some("Northing".into()))] {
+            let opts = CsvOptions { x, y, crs: Some(Crs::WebMercator), ..Default::default() };
+            let (ds, report) = read_csv_with(text, "metres", &opts).unwrap();
+            assert_eq!(ds.value(1, 2), &Value::Float(1234.0));
+            assert_eq!(ds.value(1, 1), &Value::Float(1.234));
+            assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(1234.0, 1.234))));
+            assert_eq!(ds.features[2].geometry, Some(Geometry::Point(Coord::new(1234.5, 1234.5))));
+            assert_eq!(report.skipped, 0);
+            assert!(report.messages.iter().all(|note| note.loss.is_none()));
+        }
+    }
+
+    #[test]
+    fn csv_point_fields_use_the_same_grouping_to_choose_columns() {
+        let text = "X;Y;Longitude;Latitude\n10;20;1.5;6\n11;21;1,234;7\n";
+        // 1234 is outside longitude range, so X/Y has better coverage.
+        let columns = csv_columns(text, None, None).unwrap();
+        assert_eq!((columns.x.as_deref(), columns.y.as_deref()), (Some("X"), Some("Y")));
+        let (ds, _) = read_csv(text, "coverage").unwrap();
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(11.0, 21.0))));
+    }
+
+    #[test]
+    fn csv_point_fields_keep_numeric_text_and_guarded_signs() {
+        let text = "lon;lat\n'-093,1445780;+44.9500000\n1,234;0\n+12,5e-1;1\n";
+        let (ds, report) = read_csv(text, "places").unwrap();
+        assert_eq!(ds.value(0, 0).as_str(), Some("-093,1445780"));
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-93.144578, 44.95))));
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(1.234, 0.0))));
+        assert_eq!(ds.features[2].geometry, Some(Geometry::Point(Coord::new(1.25, 1.0))));
+        assert_eq!(report.skipped, 0);
+    }
+
+    #[test]
+    fn csv_point_fields_count_guarded_decimal_commas_after_reading_the_cell() {
+        let text = "lon;lat\n'-1,234;10\n'-18,48261;20\n'+2,345;\n";
+        let (ds, report) = read_csv(text, "places").unwrap();
+        assert_eq!(ds.value(0, 0).as_str(), Some("-1,234"));
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-1.234, 10.0))));
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(-18.48261, 20.0))));
+        assert_eq!(report.skipped, 1);
+        let notes: Vec<_> = report.messages.iter().filter(|n| n.contains("decimal marks")).collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("1 coordinate cell of 'lon'") && notes[0].loss.is_none());
+    }
+
+    #[test]
+    fn csv_point_fields_do_not_choose_planar_comma_cells_over_longitude_latitude() {
+        let text = "id;x;y;longitude;latitude\n1;145,123;45,678;-83.5;35.5\n2;146,200;46,100;-83.6;35.6\n3;147,300;47,250;;\n";
+        let columns = csv_columns(text, None, None).unwrap();
+        assert_eq!((columns.x.as_deref(), columns.y.as_deref()), (Some("longitude"), Some("latitude")));
+        let (ds, report) = read_csv(text, "places").unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-83.5, 35.5))));
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(-83.6, 35.6))));
+        assert_eq!(ds.features[2].geometry, None);
+        assert_eq!(report.skipped, 1);
+        assert!(!report.messages.iter().any(|n| n.contains("decimal marks")));
+        // X/Y is still a fallback when neither pair has a plain degree position.
+        let (ds, _) = read_csv("x;y;lon;lat\n1,5;2,5;;\n", "fallback").unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(1.5, 2.5))));
+    }
+
+    #[test]
+    fn csv_point_fields_report_only_ambiguous_commas_used_to_place_points() {
+        let opts = CsvOptions { crs: Some(Crs::WebMercator), ..Default::default() };
+        let (ds, report) = read_csv_with("x;y\n500,000;649,776\n512,345;650,001\n", "metres", &opts).unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(500.0, 649.776))));
+        let notes: Vec<_> = report.messages.iter().filter(|n| n.contains("decimal marks")).collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("4 coordinate cells of 'x' and 'y'") && notes[0].loss.is_none());
+        let (_, report) = read_csv_with("x;y\n500,000;\n512;650\n", "metres", &opts).unwrap();
+        assert_eq!(report.skipped, 1);
+        assert!(!report.messages.iter().any(|n| n.contains("decimal marks")));
+    }
+
+    #[test]
+    fn csv_point_fields_report_grouped_commas_in_mixed_and_conflicting_columns() {
+        let opts = CsvOptions { crs: Some(Crs::WebMercator), ..Default::default() };
+        // Mixed: `n/a` keeps `x` as text; `1,113` and `1,250` are placed from their decimal reading.
+        let (ds, report) = read_csv_with("x;y\n1,113;10\n1,250;20\nn/a;30\n", "mixed", &opts).unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(1.113, 10.0))));
+        assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(1.25, 20.0))));
+        assert_eq!(ds.features[2].geometry, None);
+        let notes: Vec<_> = report.messages.iter().filter(|n| n.contains("decimal marks")).collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("2 coordinate cells of 'x'") && notes[0].loss.is_none());
+        // Conflicting: `1,234.5` and `1.234,5` have no point, while `1,113` places one and is counted.
+        let (ds, report) = read_csv_with("x;y\n1,113;10\n1,234.5;20\n1.234,5;30\n", "conflicting", &opts).unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(1.113, 10.0))));
+        assert_eq!(ds.features[1].geometry, None);
+        assert_eq!(ds.features[2].geometry, None);
+        let notes: Vec<_> = report.messages.iter().filter(|n| n.contains("decimal marks")).collect();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("1 coordinate cell of 'x'") && notes[0].loss.is_none());
+        // Long decimal-comma coordinate (>64 bytes) exercises the heap scratch path cleanly.
+        let long_x = format!("-39,92379{}", "0".repeat(64));
+        let long_csv = format!("lon;lat\n{long_x};-18,48261\n");
+        let (ds, report) = read_csv(&long_csv, "long").unwrap();
+        assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(-39.92379, -18.48261))));
+        assert!(!report.messages.iter().any(|n| n.contains("decimal marks")));
     }
 
     /// Both pairs compete by their coverage of usable degree positions.
@@ -21286,7 +21604,7 @@ mod tests {
             ("zip", Crs::LonLat, 4, 4),
         ];
         for (ext, crs, lost, left_out) in cases {
-            let (whole, unplaced, placed) = project_leaving_out_placed(&ds, crs).unwrap();
+            let (whole, unplaced, placed) = project_leaving_out_placed(&ds, crs, crate::ZmHeld::Both).unwrap();
             assert_eq!(unplaced, lost, "{ext}");
             let made = match ext {
                 "fgb" => crate::source::fgb::write_in(&whole, crs).unwrap(),

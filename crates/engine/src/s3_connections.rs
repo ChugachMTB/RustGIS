@@ -20,6 +20,7 @@
 //! include (or aren't limited to) its bucket is a candidate. Its blocked placeholder uses the
 //! reserved non-login marker `s3_address::LEGACY`, distinct from explicit AWS provenance.
 
+use crate::notice_text::NoticeText;
 use rustgis_data::s3_address;
 
 use crate::Session;
@@ -192,12 +193,11 @@ pub(crate) fn resolve_project_s3(s: &mut Session) {
     }
     s.s3_pending = pending;
     if waiting > 0 {
-        s.notify(
-            format!(
-                "{waiting} S3 bucket(s) that saved connections could read came from a project you didn't open yourself: choose which connection reads each (Data Sources › Choose S3 connection…); nothing is read until you do"
-            ),
-            false,
+        let text = NoticeText::format(
+            "{count} S3 bucket(s) that saved connections could read came from a project you didn't open yourself: choose which connection reads each (Data Sources › Choose S3 connection…); nothing is read until you do",
+            [("count", waiting.to_string().into())],
         );
+        s.notify_text(text, false);
     }
     if unread.buckets > 0 {
         s.notify(
@@ -443,6 +443,26 @@ fn bind_group(s: &mut Session, g: &Group, c: &Connection) -> Result<Counts, Stri
     n.opened +=
         s.project.maps.iter().flat_map(|m| &m.tiles).filter(|t| affected(&t.url) || t.time_url.as_deref().is_some_and(affected)).count();
     Ok(n)
+}
+
+/// Keep the resource even when the last connection disappears. A later connection can
+/// then be chosen without reopening the project. Never bind or fetch on this path.
+pub(crate) fn refresh_pending_candidates(s: &mut Session) {
+    let mut blocked = 0;
+    for p in &mut s.s3_pending {
+        let had_choices = !p.candidates.is_empty();
+        p.candidates = s.connections.connections.iter().filter(|c| matches(c, &p.endpoint, &p.bucket)).map(|c| c.id.clone()).collect();
+        if had_choices && p.candidates.is_empty() {
+            blocked += 1;
+        }
+    }
+    if blocked > 0 {
+        let text = NoticeText::format(
+            "{count} pending S3 bucket(s) have no matching saved connection. Add one under Data Sources › Connections, then choose it to open the waiting sources.",
+            [("count", blocked.to_string().into())],
+        );
+        s.notify_text(text, true);
+    }
 }
 
 /// The user's choice of the saved connection `id` to read the sources of the pending resource

@@ -1149,13 +1149,16 @@ fn delete(s: &mut Session, p: &Json) -> CmdResult {
         let mut sel = std::mem::take(&mut l.selection);
         sel.sort_unstable();
         sel.dedup();
-        let mut changes = Vec::new();
-        for r in sel.into_iter().rev() {
-            if let Some(before) = l.dataset.features.remove_row(r) {
-                changes.push(super::design::Change { before: Some(before), row: None });
-                n += 1;
-            }
-        }
+        // In one pass over the layer; the changes in reverse row order, as removing each in turn.
+        sel.reverse();
+        let changes: Vec<_> = l
+            .dataset
+            .features
+            .remove_rows(&sel)
+            .into_iter()
+            .map(|before| super::design::Change { before: Some(before), row: None })
+            .collect();
+        n += changes.len();
         l.touch_geometry();
         removed.push((l.id, changes));
     }
@@ -3514,8 +3517,8 @@ mod tests {
         assert_eq!(said("select.byAttributes", select("Cities", "v > length('m')")), Vec::<String>::new(), "not a line layer");
     }
 
-    /// A feature drawn or redrawn from GeoJSON has the heights it gives, in the layer's own system
-    /// too; the row's old ones go only when the new shape has none, said once (#726).
+    /// A shape from GeoJSON takes the given heights, including in a held system. A redraw also
+    /// keeps heights at old vertices where the caller gave no value (#726).
     #[test]
     fn given_heights_are_kept() {
         let mut s = Session::new(crate::Project::default());
@@ -3525,7 +3528,8 @@ mod tests {
             let row = s.map().layers[0].dataset.features.get(row).unwrap();
             row.zm().and_then(rustgis_data::Zm::z).map(<[f64]>::to_vec)
         };
-        let ring = |a: Json, b: Json| json!({"type": "Polygon", "coordinates": [[[0.0, 0.0, a], [1.0, 0.0, a], [1.0, 1.0, b], [0.0, 1.0, b], [0.0, 0.0, a]]]});
+        let ring_at = |x: f64, a: Json, b: Json| json!({"type":"Polygon", "coordinates":[[[x,0.0,a], [x+1.0,0.0,a], [x+1.0,1.0,b], [x,1.0,b], [x,0.0,a]]]});
+        let ring = |a, b| ring_at(0.0, a, b);
         for held in [None, Some("EPSG:32631")] {
             if let Some(crs) = held {
                 let ds = &mut s.map_mut().layers[0].dataset;
@@ -3543,6 +3547,8 @@ mod tests {
             let lost = |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedZm)).count();
             assert_eq!(lost(&s, mark), 0, "{held:?}");
             s.run("edit.setGeometry", &json!({"layer": "parcels", "row": 0, "geometry": ring(Json::Null, Json::Null)})).unwrap();
+            assert_eq!((z(&s, 0), lost(&s, mark)), (Some(vec![0.0, 0.0, 8.5, 8.5, 0.0]), 0), "{held:?}");
+            s.run("edit.setGeometry", &json!({"layer": "parcels", "row": 0, "geometry": ring_at(2.0, Json::Null, Json::Null)})).unwrap();
             assert_eq!((z(&s, 0), lost(&s, mark)), (None, 1), "{held:?}");
         }
     }
