@@ -3223,20 +3223,37 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     let looped = matches!(parts.as_slice(), [part] if part.first() == part.last());
     let there = |share: f64| share_on_line(&parts, if looped && !(0.0..=1.0).contains(&share) { share.rem_euclid(1.0) } else { share });
     let Some(here) = labelled.place_of(app, rect, &parts, &kept) else { return true };
-    // Whether the line's parts from one to another meet, end to start, or those two do past others between them (a
-    // spur where they meet), to within rounding (points on the screen).
-    let meet =
-        |(a, b): (&Vec<(f64, f64)>, &Vec<(f64, f64)>)| a.last().zip(b.first()).is_some_and(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1) < 0.01);
-    let unbroken = |a: usize, b: usize| {
-        // (One of no length isn't drawn, nor is a label ever on it.)
-        let long = |part: &&Vec<(f64, f64)>| part.iter().any(|p| Some(p) != part.first());
-        let run = parts.iter().take(a.max(b) + 1).skip(a.min(b)).filter(long);
-        parts.get(a.min(b)).zip(parts.get(a.max(b))).is_some_and(meet) || run.clone().zip(run.skip(1)).all(meet)
+    // Whether a step is no jump: along one part, or to one joined to it near the label (points on the screen, ends
+    // meeting to within rounding), straight or by other parts there, such as a spur where the two meet.
+    let reach = step * 1.01;
+    let apart = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
+    let ends = |part: &Vec<(f64, f64)>| [part.first().copied(), part.last().copied()].into_iter().flatten();
+    let joined = |on: &OnLine| {
+        let mut seen = vec![here.part];
+        let mut joints: Vec<(f64, f64)> = parts.get(here.part).into_iter().flat_map(ends).collect();
+        while let Some(joint) = joints.pop() {
+            let near = apart(here.point, joint);
+            if near > 2.0 * reach {
+                continue;
+            }
+            for (i, part) in parts.iter().enumerate() {
+                if seen.contains(&i) || !ends(part).any(|end| apart(end, joint) < 0.01) {
+                    continue;
+                }
+                if i != on.part {
+                    seen.push(i);
+                    joints.extend(ends(part));
+                } else if apart(here.point, on.point) <= reach || near.max(apart(joint, on.point)) <= reach {
+                    return true;
+                }
+            }
+        }
+        on.part == here.part
     };
     // How far the arrow's way each step takes it: none over a gap between the line's parts.
     let gain = |on: OnLine| {
         let (east, south) = (on.point.0 - here.point.0, on.point.1 - here.point.1);
-        unbroken(here.part, on.part).then_some((east * dx + south * dy, on))
+        joined(&on).then_some((east * dx + south * dy, on))
     };
     let steps = [-step, step].into_iter().filter_map(|d| gain(there(here.share + d / length)?));
     // An arrow square to the line, or past where it turns back, moves it neither way.
@@ -11732,6 +11749,60 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An arrow never sticks on a short spur between two parts that meet, wherever its steps land, from either
+    /// side; nor at a part drawn the other way. Parts that meet elsewhere, round a ring, still have their gap.
+    #[test]
+    fn an_arrow_passes_a_short_spur_it_lands_on() {
+        let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+        let id = h.state().session.map().layer_by_name("Trails").unwrap().id;
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().labels.default.size = 10.0;
+        // In points from here.
+        let origin = selection_screen(&h, [2.0, 2.0]);
+        let place = |h: &TestUi<'_>, (x, y): (f64, f64)| {
+            let c = screen_to_lonlat(h.state(), h.state().map.view_rect.unwrap().0, origin + vec2(x as f32, y as f32)).unwrap();
+            [c.x, c.y]
+        };
+        ridge(&mut h);
+        drag_ridge(&mut h, vec2(12.0, 0.0), egui::Modifiers::NONE);
+        let long = |parts: &[Vec<(f64, f64)>]| -> f64 {
+            parts.iter().flat_map(|p| p.windows(2)).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum()
+        };
+        let (before, after) = (vec![(-100.0, 0.0), (0.0, 0.0)], |x: f64| vec![(x, 0.0), (100.0, 0.0)]);
+        let ring = vec![(1.0, 0.0), (100.0, 0.0), (100.0, -60.0), (-100.0, -60.0), (-100.0, 0.0)];
+        let spur = |l: f64| vec![before.clone(), vec![(0.0, 0.0), (0.0, l)], after(0.0)];
+        let mut wrong = Vec::new();
+        for (parts, passes) in [
+            (spur(0.5), true),
+            (spur(1.0), true),
+            (spur(2.0), true),
+            (spur(3.0), true),
+            (vec![before.clone(), vec![(2.0, 0.0), (0.0, 0.0)], after(2.0)], true),
+            (vec![before.clone(), ring], false),
+        ] {
+            let shape: Vec<Vec<_>> = parts.iter().map(|part| part.iter().map(|p| place(&h, *p)).collect()).collect();
+            let shape = json!({"type": "MultiLineString", "coordinates": shape});
+            h.state_mut().run("edit.setGeometry", json!({"layer": id, "row": 0, "geometry": shape})).unwrap();
+            let (whole, second) = (long(&parts), long(&parts[..parts.len() - 1]));
+            for (key, way) in [(egui::Key::ArrowRight, 1.0), (egui::Key::ArrowLeft, -1.0)] {
+                for k in 0..12 {
+                    let off = 10.0 + 3.325 * f64::from(k) / 12.0;
+                    let along = if way > 0.0 { 100.0 - off } else { second + off } / whole;
+                    h.state_mut().run("labels.move", json!({"layer": id, "row": 0, "along": along, "side": "left"})).unwrap();
+                    ridge(&mut h);
+                    for _ in 0..12 {
+                        h.key_press(key);
+                        h.step();
+                    }
+                    let at = f64::from(selection_screen(&h, ridge_moved(&h).unwrap().at).x - origin.x) * way;
+                    if (at > 10.0) != passes {
+                        wrong.push(format!("{parts:?} {key:?} from {off}: at {at}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
     }
 
     /// An arrow pressed as soon as the label classes are put in another order still steps by its own label's size.
