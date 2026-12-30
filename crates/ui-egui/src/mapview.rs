@@ -3219,14 +3219,16 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     let parts = labelled.on_screen(app, rect);
     let length: f64 = parts.iter().flat_map(|p| p.iter().zip(p.iter().skip(1))).map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1)).sum();
     let step = f64::from(size) * 1.33 / 4.0;
+    // How far apart two places on the screen are, and whether ends there meet, to within rounding.
+    let apart = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
+    let meet = |a, b| apart(a, b) < 0.01;
     // Round a loop's start; any other line's label stops at its ends.
-    let looped = matches!(parts.as_slice(), [part] if part.first() == part.last());
+    let looped = matches!(parts.as_slice(), [part] if part.first().zip(part.last()).is_some_and(|(a, b)| meet(*a, *b)));
     let there = |share: f64| share_on_line(&parts, if looped && !(0.0..=1.0).contains(&share) { share.rem_euclid(1.0) } else { share });
     let Some(here) = labelled.place_of(app, rect, &parts, &kept) else { return true };
-    // Whether a step is no jump: along one part, or to one joined to it near the label (points on the screen, ends
-    // meeting to within rounding), straight or by other parts there, such as a spur where the two meet.
+    // Whether a step is no jump: along one part, or to one joined to it near the label, straight or by other parts
+    // there, such as a spur where the two meet.
     let reach = step * 1.01;
-    let apart = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
     let ends = |part: &Vec<(f64, f64)>| [part.first().copied(), part.last().copied()].into_iter().flatten();
     let joined = |on: &OnLine| {
         let mut seen = vec![here.part];
@@ -3237,7 +3239,7 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
                 continue;
             }
             for (i, part) in parts.iter().enumerate() {
-                if seen.contains(&i) || !ends(part).any(|end| apart(end, joint) < 0.01) {
+                if seen.contains(&i) || !ends(part).any(|end| meet(end, joint)) {
                     continue;
                 }
                 if i != on.part {
@@ -11803,6 +11805,37 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+    }
+
+    /// On the globe an arrow takes a label past its loop's start, where the loop's ends, one of them reached by
+    /// a long edge, are only the same to within rounding.
+    #[test]
+    fn an_arrow_passes_a_loops_start_on_the_globe() {
+        let mut stuck = Vec::new();
+        for lon in [0.731, 1.462, 2.924, 3.655, 4.386] {
+            let lat = 0.137;
+            let mut h = trail_harness(&[[lon, lat], [lon + 10.0, lat], [lon + 10.0, lat + 9.0], [lon - 9.0, lat + 7.0], [lon, lat]]);
+            h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+            let center = rustgis_engine::geom::lonlat_to_merc_unclamped(Coord::new(lon + 0.3, lat + 0.7));
+            h.state_mut().session.map_mut().camera = Camera::new(center, rustgis_engine::geom::MERCATOR_R / 6000.0);
+            let put = |h: &mut TestUi<'_>, along: f64| {
+                h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
+                ridge(h);
+            };
+            put(&mut h, 0.02);
+            drag_ridge(&mut h, vec2(12.0, 0.0), egui::Modifiers::NONE);
+            // (The last edge comes back to the start from the north-west.)
+            for (key, along, past) in [(egui::Key::ArrowLeft, 0.0001, 0.9..1.0), (egui::Key::ArrowRight, 0.9999, 0.0..0.1)] {
+                put(&mut h, along);
+                h.key_press(key);
+                h.step();
+                let now = ridge_moved(&h).unwrap().line.unwrap().along;
+                if !past.contains(&now) || (now - along).abs() < 0.5 {
+                    stuck.push(format!("{lon} {key:?}: {now}"));
+                }
+            }
+        }
+        assert!(stuck.is_empty(), "{stuck:#?}");
     }
 
     /// An arrow pressed as soon as the label classes are put in another order still steps by its own label's size.
