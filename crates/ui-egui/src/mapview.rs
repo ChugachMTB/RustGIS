@@ -577,6 +577,8 @@ pub struct MapView {
     slid_label: Option<((u64, u64), u32, u64, String)>,
     /// Its text's size as last drawn (points), for an arrow pressed while the map is being drawn again.
     slid_size: f32,
+    /// Whether it was in view as last drawn, likewise.
+    slid_shown: bool,
     sketch: Vec<Coord>,
     sketch_class: Option<crate::annotation_classes::SketchClass>,
     selection_gesture: Option<SelectionGesture>,
@@ -781,6 +783,7 @@ impl Default for MapView {
             moving_label: None,
             slid_label: None,
             slid_size: 0.0,
+            slid_shown: false,
             sketch: Vec::new(),
             sketch_class: None,
             selection_gesture: None,
@@ -3257,14 +3260,13 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     }
     let drawn = |(l, id, c)| (l, id) == (layer, feature) && label_class_name(app, l, c).is_some_and(|c| c == class);
     // (Drawn before the last change, the labels name their classes by the places those had then.)
-    let mut shown = false;
     if app.map.key.is_some_and(|key| key.rev == app.session.revision) {
         let Some(l) = app.map.labels.iter().find(|l| l.collide.source.is_some_and(drawn)) else { return false };
-        shown = rect.contains(rect.min + vec2(l.x, l.y));
-        app.map.slid_size = l.size;
+        let shown = app.map.label_camera == app.session.map().camera && rect.contains(rect.min + vec2(l.x, l.y));
+        (app.map.slid_size, app.map.slid_shown) = (l.size, shown);
     }
-    let size = app.map.slid_size;
-    let of = app.session.map().layer(layer).and_then(|l| l.labels.class(&class)).filter(|c| c.placement.along_line());
+    let (size, shown) = (app.map.slid_size, app.map.slid_shown);
+    let of = app.session.map().layer(layer).and_then(|l| l.labels.class(&class)).filter(|c| c.slide && c.placement.along_line());
     let Some((kept, line)) = of.and_then(|c| c.moved_label(feature)).and_then(|m| Some((*m, m.line?))) else { return false };
     // (Off its line, it may be in view where its place on that isn't.)
     if lonlat_to_screen(app, rect, Coord::new(kept.at[0], kept.at[1])).is_none_or(|p| !shown && !rect.contains(p)) {
@@ -4877,6 +4879,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             }
             if let (Some(c), Some(m)) = (to, app.map.moving_label.take()) {
                 app.map.slid_size = slid.as_ref().map_or(0.0, |s| s.label.size);
+                app.map.slid_shown = slid.as_ref().is_some_and(|s| rect.contains(rect.min + vec2(s.label.x, s.label.y)));
                 let line = slid.map(|s| s.line);
                 let (along, side) = (line.map(|l| l.along), line.map(|l| l.side));
                 let to = json!({"layer": m.layer, "class": m.class, "feature": m.feature, "to": [c.x, c.y], "along": along, "side": side});
@@ -12009,10 +12012,26 @@ mod tests {
         let rect = h.state().map.view_rect.unwrap().0;
         assert!(line(&h) < 0.0 && rect.contains(ridge(&mut h)), "the line out of view, its label in it");
         let (was, moved) = (h.state().session.map().camera, ridge_moved(&h));
+        // Held, it is pressed again before the map is drawn with the step before.
+        for step in 0..4 {
+            h.key_press(egui::Key::ArrowRight);
+            h.step();
+            assert_eq!(h.state().session.map().camera, was, "the map stays, step {step}");
+        }
+        assert_ne!(ridge_moved(&h), moved);
+    }
+
+    /// Once its class's labels don't slide, the label last slid is let go of: the arrow keys are the map's.
+    #[test]
+    fn the_arrow_keys_are_the_maps_once_sliding_is_off() {
+        let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+        drag_ridge(&mut h, vec2(20.0, 0.0), egui::Modifiers::NONE);
+        h.state_mut().run("labels.placement", json!({"layer": "Trails", "slide": false})).unwrap();
+        ridge(&mut h);
+        let (was, moved) = (h.state().session.map().camera, ridge_moved(&h));
         h.key_press(egui::Key::ArrowRight);
         h.step();
-        assert_eq!(h.state().session.map().camera, was, "the map stays");
-        assert_ne!(ridge_moved(&h), moved);
+        assert!(h.state().session.map().camera != was && ridge_moved(&h) == moved);
     }
 
     /// An arrow pressed as soon as the label classes are put in another order still steps by its own label's size.
