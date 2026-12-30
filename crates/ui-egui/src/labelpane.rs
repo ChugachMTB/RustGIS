@@ -994,9 +994,9 @@ fn position(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         });
         if cur.along_line() {
             ui.add_space(4.0);
-            let mut on = !c.it.move_freely;
+            let mut on = c.it.slide;
             let help = tl!(
-                "A label dragged with Move Label slides along its line, and goes back onto it if it was off. Hold Alt to move it anywhere, or turn this off. Labels stay where they are until dragged."
+                "A label dragged with Move Label slides along its line, and goes back onto it if it was off. Hold Alt to move it anywhere. Labels stay where they are until dragged."
             );
             if ui.checkbox(&mut on, tl!("Slide along the line when moved")).on_hover_text(help).changed() {
                 run(app, "labels.placement", c.params(json!({"slide": on})));
@@ -3017,7 +3017,7 @@ mod tests {
         assert_eq!(repel_of(&h, "Cities"), None, "unticked: off");
     }
 
-    /// Sliding when dragged is offered for labels along lines only, on at first; its box moves no label.
+    /// Sliding when dragged is offered for labels along lines only, off at first; its box moves no label.
     #[test]
     fn sliding_when_moved_is_set_in_position() {
         use egui::accesskit::Role;
@@ -3039,10 +3039,10 @@ mod tests {
         assert_eq!(moved.len(), 1);
         for position in ["parallel", "curved"] {
             run(&mut h, "labels.placement", json!({"layer": rivers, "position": position}));
-            for free in [true, false] {
+            for slide in [true, false] {
                 h.get_by_role_and_label(Role::CheckBox, BOX).click();
                 h.run();
-                assert_eq!((class(&h).move_freely, &class(&h).moved), (free, &moved), "{position}");
+                assert_eq!((class(&h).slide, &class(&h).moved), (slide, &moved), "{position}");
             }
         }
     }

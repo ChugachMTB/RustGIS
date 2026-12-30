@@ -315,7 +315,7 @@ fn class(
         farthest: None,
         placement,
         other_positions: false,
-        move_freely: false,
+        slide: false,
         stack: false,
         min_size: None,
         italic,

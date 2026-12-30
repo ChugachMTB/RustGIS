@@ -383,8 +383,8 @@ fn say_class(c: &LabelClass, g: GeometryType, said: &mut Said) {
             _ => {}
         }
     }
-    if c.move_freely {
-        none.push("labels moved freely by hand");
+    if c.slide {
+        none.push("labels that slide along their lines when dragged");
     }
     if !none.is_empty() {
         said.dropped(format!("its label settings QGIS has no setting for ({})", none.join(", ")));

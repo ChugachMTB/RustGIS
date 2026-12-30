@@ -3837,10 +3837,10 @@ pub struct LabelClass {
     /// (#4825).
     #[serde(default, deserialize_with = "de_callout_style", skip_serializing_if = "CalloutStyle::is_simple")]
     pub line_style: CalloutStyle,
-    /// Placed along a line, a label dragged by hand moves anywhere rather than sliding along it. How
+    /// Placed along a line, a label dragged by hand slides along it rather than moving anywhere. How
     /// it is dragged only: nothing is drawn differently, and labels moved already stay.
     #[serde(default, deserialize_with = "de_flag", skip_serializing_if = "std::ops::Not::not")]
-    pub move_freely: bool,
+    pub slide: bool,
 }
 
 /// A label moved by hand: its feature's id, and where its text is centred, in the layer's
@@ -4874,7 +4874,7 @@ impl LabelClass {
             farthest: None,
             placement: LabelPlacement::Auto,
             other_positions: false,
-            move_freely: false,
+            slide: false,
             stack: false,
             min_size: None,
             italic: false,
@@ -5553,19 +5553,19 @@ mod tests {
         assert_eq!(junk.default.field, "name");
     }
 
-    /// Moving freely is written only when on, so other labels save as before; a crafted value is off.
+    /// Sliding is written only when on, so other labels save as before; a crafted value is off.
     #[test]
-    fn moving_freely_is_kept_and_other_labels_save_as_before() {
+    fn sliding_is_kept_and_other_labels_save_as_before() {
         let read = |v: serde_json::Value| serde_json::from_value::<Labeling>(v).unwrap();
         let mut v = serde_json::to_value(read(
             serde_json::json!({"enabled": true, "field": "name", "size": 9.0, "color": [0, 0, 0, 255], "halo": true, "bold": false}),
         ))
         .unwrap();
-        assert!(v.get("move_freely").is_none());
+        assert!(v.get("slide").is_none());
         for (set, on) in [(serde_json::json!(true), true), (serde_json::json!("yes"), false)] {
-            v["move_freely"] = set;
+            v["slide"] = set;
             let l = read(v.clone());
-            assert_eq!(l.default.move_freely, on);
+            assert_eq!(l.default.slide, on);
             assert_eq!(read(serde_json::to_value(&l).unwrap()), l);
         }
     }

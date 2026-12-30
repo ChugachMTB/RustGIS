@@ -4709,7 +4709,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.moving_label = Some(MovingLabel {
                 along,
                 slides: false,
-                free: of.is_some_and(|c| c.move_freely),
+                free: !of.is_some_and(|c| c.slide),
                 place,
                 alt: false,
                 alt_off: f64::NEG_INFINITY,
@@ -10983,7 +10983,7 @@ mod tests {
             l.labels.enabled = true;
             l.labels.default.field = "name".into();
         }
-        h.state_mut().run("labels.placement", json!({"layer": id, "position": "curved", "lineOffset": 2})).unwrap();
+        h.state_mut().run("labels.placement", json!({"layer": id, "position": "curved", "lineOffset": 2, "slide": true})).unwrap();
         h.state_mut().run("tool.set", json!({"tool": "moveLabel"})).unwrap();
         h
     }
@@ -11124,6 +11124,35 @@ mod tests {
             ridge(&mut h);
             let l = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap();
             assert_eq!((l.glyphs.is_empty(), l.angle), (!slides, None), "{case}");
+        }
+    }
+
+    /// A line's label in a class that was never set to slide moves anywhere when dragged, as it did
+    /// before labels slid, and the project needs nothing new; the same drag slides it once its
+    /// class is, and then the project does.
+    #[test]
+    fn a_label_moves_anywhere_until_its_class_slides() {
+        const NONE: egui::Modifiers = egui::Modifiers::NONE;
+        for position in ["curved", "parallel"] {
+            let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+            let id = h.state().session.map().layer_by_name("Trails").unwrap().id;
+            h.state_mut().run("labels.placement", json!({"layer": id, "position": position})).unwrap();
+            // (As a project saved before the setting has it.)
+            h.state_mut().session.map_mut().layer_mut(id).unwrap().labels.default.slide = false;
+            let was = ridge(&mut h);
+            let needs = |h: &TestUi<'_>| h.state().session.project.saved_text(None).unwrap().0.contains("label-along-line");
+            let at = hold_ridge(&mut h, vec2(30.0, -20.0), NONE);
+            assert!(!h.state().map.moving_label.as_ref().unwrap().slides, "{position}");
+            selection_pointer(&mut h, at, Some(false), NONE);
+            assert_eq!(ridge_moved(&h).unwrap().line, None, "{position}");
+            assert!((ridge(&mut h) - was - vec2(30.0, -20.0)).length() < 1.5, "{position}: put where it was dropped");
+            assert!(!needs(&mut h), "{position}");
+            h.state_mut().run("labels.placement", json!({"layer": id, "slide": true})).unwrap();
+            assert!(!needs(&mut h), "{position}: the box alone");
+            let at = hold_ridge(&mut h, vec2(10.0, 0.0), NONE);
+            assert!(h.state().map.moving_label.as_ref().unwrap().slides, "{position}");
+            selection_pointer(&mut h, at, Some(false), NONE);
+            assert!(ridge_moved(&h).unwrap().line.is_some() && needs(&mut h), "{position}");
         }
     }
 
@@ -11965,7 +11994,7 @@ mod tests {
     fn an_arrow_steps_by_its_own_labels_size_as_classes_are_reordered() {
         let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
         h.state_mut().run("labels.class.add", json!({"layer": "Trails", "name": "Small", "where": "name = 'Ridge'"})).unwrap();
-        h.state_mut().run("labels.placement", json!({"layer": "Trails", "class": "Small", "position": "curved"})).unwrap();
+        h.state_mut().run("labels.placement", json!({"layer": "Trails", "class": "Small", "position": "curved", "slide": true})).unwrap();
         h.state_mut().run("labels.class.add", json!({"layer": "Trails", "name": "Large", "where": "name = 'Ridge'"})).unwrap();
         h.state_mut().run("labels.placement", json!({"layer": "Trails", "class": "Large", "position": "above"})).unwrap();
         let id = h.state().session.map().layer_by_name("Trails").unwrap().id;

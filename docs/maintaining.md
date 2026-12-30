@@ -353,9 +353,9 @@ the usual overrun and save the layer again without the setting, or run the step 
 
 A label moved along its line (`labels.move` with `along` or `side`) requires `label-along-line`, in
 a layer, a saved style or a saved `labels.move` step: an older reader would draw it straight across
-the line, and save it so. So does a label class whose labels move freely when dragged
-(`labels.placement` with `"slide": false`): an older reader would save the layer again without the
-setting, or run the step without it.
+the line, and save it so. The label class's `slide` alone (`labels.placement` with `"slide": true`)
+requires nothing: it only says how a drag goes, so an older reader, whose drags don't slide, shows
+every label where it is, and would save the layer again without it.
 
 A label class that repels its crowded labels (`labels.placement` with `repel` on) requires
 `label-repel`, in a layer, a saved style or a saved `labels.placement` step: an older reader would

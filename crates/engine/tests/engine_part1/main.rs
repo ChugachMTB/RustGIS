@@ -17259,8 +17259,8 @@ fn a_place_past_180_degrees_on_a_fitted_scan_is_taken_back_from_either_longitude
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Whether a drag slides a class's labels along their lines is each class's own, on at first: saved
-/// with what it needs only when off, moving no label, and undone.
+/// Whether a drag slides a class's labels along their lines is each class's own, off at first, in
+/// projects saved before it too: kept with the project, moving no label, and undone.
 #[test]
 fn labels_slide_when_moved_by_class() {
     let mut s = Session::new(Project::default());
@@ -17272,24 +17272,59 @@ fn labels_slide_when_moved_by_class() {
     s.run("labels.move", &json!({"layer": "Trails", "row": 0, "to": [1, 1]})).unwrap();
     let of = |s: &Session| s.map().layer_by_name("Trails").unwrap().labels.clone();
     let before = of(&s);
+    assert!(!before.default.slide && !before.classes[0].slide);
     let text = |s: &mut Session| s.project.saved_text(None).unwrap().0;
-    assert!(!text(&mut s).contains("move_freely") && !text(&mut s).contains("label-along-line"));
+    let read = |text: &str| new_session(Project::from_json(text).unwrap()).map().layer_by_name("Trails").unwrap().labels.clone();
+    let old = text(&mut s);
+    assert!(!old.contains("\"slide\"") && !old.contains("label-along-line"));
+    assert_eq!(read(&old), before);
     for bad in [json!(1), json!("no")] {
         assert!(s.run("labels.placement", &json!({"layer": "Trails", "slide": bad})).is_err(), "{bad}");
     }
-    s.run("labels.placement", &json!({"layer": "Trails", "slide": false})).unwrap();
-    let off = of(&s);
-    assert!(off.default.move_freely && !off.classes[0].move_freely);
-    assert_eq!((&off.default.moved, &off.classes[0].moved), (&before.default.moved, &before.classes[0].moved));
-    assert!(text(&mut s).contains("label-along-line"));
-    assert_eq!(new_session(Project::from_json(&text(&mut s)).unwrap()).map().layer_by_name("Trails").unwrap().labels, off);
+    s.run("labels.placement", &json!({"layer": "Trails", "slide": true})).unwrap();
+    let on = of(&s);
+    assert!(on.default.slide && !on.classes[0].slide);
+    assert_eq!((&on.default.moved, &on.classes[0].moved), (&before.default.moved, &before.classes[0].moved));
+    assert_eq!(read(&text(&mut s)), on);
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(of(&s), before);
-    for on in [json!(true), json!(null)] {
-        s.run("labels.placement", &json!({"layer": "Trails", "slide": false})).unwrap();
-        s.run("labels.placement", &json!({"layer": "Trails", "slide": on})).unwrap();
+    for off in [json!(false), json!(null)] {
+        s.run("labels.placement", &json!({"layer": "Trails", "slide": true})).unwrap();
+        s.run("labels.placement", &json!({"layer": "Trails", "slide": off})).unwrap();
         assert_eq!(of(&s), before);
     }
+}
+
+/// A project requires `label-along-line` only while a label is on its line: not for its class's
+/// `slide` alone, which an older reader leaves out with every label where it was, nor once the
+/// label is off its line again. One that doesn't know the capability refuses the project by name.
+#[test]
+fn only_a_label_on_its_line_needs_a_newer_reader() {
+    let mut s = Session::new(Project::default());
+    s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
+    let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
+    s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
+    s.run("labels.placement", &json!({"layer": "Trails", "position": "curved"})).unwrap();
+    let text = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    let of = |text: &str| new_session(Project::from_json(text).unwrap()).map().layer_by_name("Trails").unwrap().labels.clone();
+    s.run("labels.move", &json!({"layer": "Trails", "row": 0, "to": [1, 1]})).unwrap();
+    let free = text(&mut s);
+    s.run("labels.placement", &json!({"layer": "Trails", "slide": true})).unwrap();
+    let ticked = text(&mut s);
+    assert!(ticked.contains("\"slide\":true") && !ticked.contains("label-along-line"));
+    // As an older reader has it, the key unread.
+    assert_eq!(of(&ticked.replace("\"slide\":true", "\"unread\":true")), of(&free));
+    s.run("labels.move", &json!({"layer": "Trails", "row": 0, "along": 0.25, "side": "left"})).unwrap();
+    let slid = text(&mut s);
+    assert!(slid.contains("label-along-line"));
+    assert!(Project::from_json(&slid).is_ok());
+    let refused = Project::from_json(&slid.replace("label-along-line", "label-of-a-later-release")).unwrap_err();
+    assert!(refused.contains("label-of-a-later-release"), "{refused}");
+    // The box off, the label is on its line still.
+    s.run("labels.placement", &json!({"layer": "Trails", "slide": false})).unwrap();
+    assert!(text(&mut s).contains("label-along-line"));
+    s.run("labels.move", &json!({"layer": "Trails", "row": 0, "to": [1, 1]})).unwrap();
+    assert!(!text(&mut s).contains("label-along-line"));
 }
 
 /// `labels.move` puts a line's label beside it: by a share of it or nearest a place, on a

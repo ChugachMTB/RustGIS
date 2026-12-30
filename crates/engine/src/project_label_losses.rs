@@ -293,7 +293,7 @@ struct Class {
     #[serde(default)]
     show_all: Option<serde_json::Value>,
     #[serde(default)]
-    move_freely: Option<serde_json::Value>,
+    slide: Option<serde_json::Value>,
     #[serde(default)]
     weight: Option<serde_json::Value>,
     #[serde(default)]
@@ -339,7 +339,7 @@ struct Labels {
     #[serde(default)]
     show_all: Option<serde_json::Value>,
     #[serde(default)]
-    move_freely: Option<serde_json::Value>,
+    slide: Option<serde_json::Value>,
     #[serde(default)]
     weight: Option<serde_json::Value>,
     #[serde(default)]
@@ -666,7 +666,7 @@ fn count<'a>(
     let (mut callout_lines, mut priorities, mut line_styles) = (0usize, 0usize, 0usize);
     // Kept classes written as lists, whose settings past the name aren't checked.
     let mut listed = 0usize;
-    let mut free = 0usize;
+    let mut slide = 0usize;
     let mut diagrams = rustgis_map::diagram::DiagramAudit::default();
     let mut retained_moves = 0usize;
     for (layer, kept_labels) in pairs {
@@ -680,7 +680,7 @@ fn count<'a>(
         offsets = offsets.saturating_add(usize::from(adjusted_line_offset(labels.line_offset.as_ref())));
         overruns = overruns.saturating_add(usize::from(adjusted_overrun(labels.overrun.as_ref())));
         flags = flags.saturating_add(usize::from(damaged_flag(labels.show_all.as_ref())));
-        free = free.saturating_add(usize::from(damaged_flag(labels.move_freely.as_ref())));
+        slide = slide.saturating_add(usize::from(damaged_flag(labels.slide.as_ref())));
         stacks = stacks.saturating_add(usize::from(damaged_flag(labels.stack.as_ref())));
         least = least.saturating_add(usize::from(adjusted_min_size(labels.min_size.as_ref())));
         repels = repels.saturating_add(unread_repel(labels.repel.as_ref()));
@@ -702,7 +702,7 @@ fn count<'a>(
             offsets = offsets.saturating_add(usize::from(adjusted_line_offset(class.line_offset.as_ref())));
             overruns = overruns.saturating_add(usize::from(adjusted_overrun(class.overrun.as_ref())));
             flags = flags.saturating_add(usize::from(damaged_flag(class.show_all.as_ref())));
-            free = free.saturating_add(usize::from(damaged_flag(class.move_freely.as_ref())));
+            slide = slide.saturating_add(usize::from(damaged_flag(class.slide.as_ref())));
             stacks = stacks.saturating_add(usize::from(damaged_flag(class.stack.as_ref())));
             least = least.saturating_add(usize::from(adjusted_min_size(class.min_size.as_ref())));
             repels = repels.saturating_add(unread_repel(class.repel.as_ref()));
@@ -750,9 +750,10 @@ fn count<'a>(
         messages
             .push(format!("{name}: {flags} \"show all labels\" setting(s) that were not true or false read as off while opening {what}"));
     }
-    if free > 0 {
-        messages
-            .push(format!("{name}: {free} \"move freely\" label setting(s) that were not true or false read as off while opening {what}"));
+    if slide > 0 {
+        messages.push(format!(
+            "{name}: {slide} \"slide along the line\" label setting(s) that were not true or false read as off while opening {what}"
+        ));
     }
     if stacks > 0 {
         messages.push(format!("{name}: {stacks} label stacking setting(s) that were not true or false read as off while opening {what}"));
