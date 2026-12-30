@@ -3232,7 +3232,7 @@ fn joined(parts: &[Vec<(f64, f64)>], here: &OnLine, on: &OnLine, reach: f64) -> 
         }
         // Each end met leads on to its part's ends, once.
         let (x, y) = square(joint);
-        for at in (x - 1..=x + 1).flat_map(|x| (y - 1..=y + 1).map(move |y| (x, y))) {
+        for at in (-1..=1).flat_map(|i| (-1..=1).map(move |j| (x.saturating_add(i), y.saturating_add(j)))) {
             let Some(there) = left.get_mut(&at) else { continue };
             there.retain(|&(end, i)| {
                 let met = ends_meet(end, joint);

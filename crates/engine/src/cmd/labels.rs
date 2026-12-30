@@ -1985,6 +1985,8 @@ fn place_on_line(
     let held = row.geometry().ok_or("the feature has no shape")?;
     // (A place that can't be given in longitude/latitude has its own reason.)
     layer.dataset.geometry_to_lonlat(&held)?;
+    // (Run on the window's thread, as every edit of a label is. It reads this one line, once as a label is dropped or
+    // an arrow pressed: some 2 ms for a thousand vertices and half a second for a million, unoptimized.)
     let parts = line_on_plane(&layer.dataset, &held).ok_or("along and side move a line's label")?;
     let on = match (to, along) {
         // (Given both, along tells apart the legs within a metre of the place.)

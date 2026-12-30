@@ -1124,7 +1124,7 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   a drag moves the label anywhere and sets it level, as holding **Alt** does while the box is on
   (it may be pressed or let go during the drag). With the box on, a label off its line goes back onto
   it when dragged. The box is the label class's, saved with the project, and moves no label by
-  itself (`labels.placement={"layer": "Trails", "slide": true}`). A project with a label on its line
+  itself (`labels.placement={"layer": "Trails", "position": "curved", "slide": true}`). A project with a label on its line
   opens only in a RustGIS that can slide labels; the box alone doesn't ask for that.
   A sliding label keeps the class's distance from the line, bending or turning with it, and changes
   sides once it is dragged a little past the line (at a distance of 0, as at first, it is on the line

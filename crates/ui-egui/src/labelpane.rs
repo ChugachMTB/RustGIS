@@ -999,7 +999,8 @@ fn position(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                 "A label dragged with Move Label slides along its line, and goes back onto it if it was off. Hold Alt to move it anywhere. Labels stay where they are until dragged."
             );
             if ui.checkbox(&mut on, tl!("Slide along the line when moved")).on_hover_text(help).changed() {
-                run(app, "labels.placement", c.params(json!({"slide": on})));
+                // With the position it has: an older version replaying the step leaves `slide` out, and refuses it alone.
+                run(app, "labels.placement", c.params(json!({"slide": on, "position": cur.code()})));
             }
             repeat(app, ui, l, c);
             line_offset(app, ui, l, c);
@@ -3045,6 +3046,62 @@ mod tests {
                 assert_eq!((class(&h).slide, &class(&h).moved), (slide, &moved), "{position}");
             }
         }
+    }
+
+    /// A task with the box's step in it runs to its end in an older version too, which leaves `slide` out and refuses
+    /// a `labels.placement` with none of the settings it has (#6326 review).
+    #[test]
+    fn a_task_recorded_with_the_sliding_box_runs_without_the_setting() {
+        use egui::accesskit::Role;
+        let mut app = with_cities();
+        let rivers = layer_id(&app, "Rivers");
+        app.session.run("layer.select", &json!({"layer": rivers})).unwrap();
+        app.session.run("labels.class.add", &json!({"layer": rivers, "name": "Big"})).unwrap();
+        app.session.run("labels.placement", &json!({"layer": rivers, "position": "parallel"})).unwrap();
+        app.session.run("labels.placement", &json!({"layer": rivers, "class": "Big", "position": "curved"})).unwrap();
+        app.ws.recording = Some(Vec::new());
+        let mut h = harness(app);
+        h.run();
+        let mut chosen = "Default";
+        for (class, position, on) in [("Default", "parallel", true), ("Big", "curved", true), ("Big", "curved", false)] {
+            if chosen != class {
+                pick_class(&mut h, chosen, class);
+                chosen = class;
+            }
+            open_tab(&mut h, "Position");
+            h.get_by_role_and_label(Role::CheckBox, "Slide along the line when moved").click();
+            h.run();
+            let step = h.state().ws.recording.as_ref().unwrap().last().unwrap().clone();
+            assert_eq!((step.command.as_str(), &step.params["slide"]), ("labels.placement", &json!(on)));
+            assert_eq!(step.params["position"], json!(position), "{}", step.params);
+        }
+        // A regular step after them.
+        open_tab(&mut h, "Symbol");
+        h.get_by_label("Bold").click();
+        h.run();
+        let app = h.state_mut();
+        let steps = app.ws.recording.take().unwrap();
+        app.session.run("task.new", &json!({"name": "Sliding", "steps": steps})).unwrap();
+        let path = std::env::temp_dir().join(format!("rustgis-slide-task-{}.rgis", std::process::id()));
+        app.session.run("project.saveAs", &json!({"path": path})).unwrap();
+        let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!saved["requires"].to_string().contains("label-along-line"), "{}", saved["requires"]);
+        // As an older version has it: with no `slide`, on the class or in a step.
+        let mut left_out = 0;
+        for step in saved["tasks"][0]["steps"].as_array_mut().unwrap() {
+            left_out += usize::from(step["params"].as_object_mut().unwrap().remove("slide").is_some());
+        }
+        assert_eq!(left_out, 3);
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let mut older = rustgis_engine::Session::new(rustgis_engine::Project::default());
+        older.run("project.open", &json!({"path": path})).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let bold = |s: &rustgis_engine::Session| s.map().layer_by_name("Rivers").unwrap().labels.class("Big").unwrap().bold;
+        older.run("labels.style", &json!({"layer": "Rivers", "class": "Big", "bold": false})).unwrap();
+        older.run("task.run", &json!({"name": "Sliding"})).unwrap();
+        assert!(bold(&older), "the step after the box's was run");
+        let labels = &older.map().layer_by_name("Rivers").unwrap().labels;
+        assert_eq!(["Default", "Big"].map(|c| labels.class(c).unwrap().placement.code()), ["parallel", "curved"]);
     }
 
     /// A line layer's labels can try other places along the line (#1187): the box is there for a
