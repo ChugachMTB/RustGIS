@@ -3215,12 +3215,15 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     let looped = matches!(parts.as_slice(), [part] if part.first() == part.last());
     let there = |share: f64| share_on_line(&parts, if looped && !(0.0..=1.0).contains(&share) { share.rem_euclid(1.0) } else { share });
     let Some(here) = labelled.place_of(app, rect, &parts, &kept) else { return true };
-    // Whether the line's parts from one to another meet, end to start, to within rounding (points on the screen).
+    // Whether the line's parts from one to another meet, end to start, or those two do past others between them (a
+    // spur where they meet), to within rounding (points on the screen).
+    let meet =
+        |(a, b): (&Vec<(f64, f64)>, &Vec<(f64, f64)>)| a.last().zip(b.first()).is_some_and(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1) < 0.01);
     let unbroken = |a: usize, b: usize| {
         // (One of no length isn't drawn, nor is a label ever on it.)
         let long = |part: &&Vec<(f64, f64)>| part.iter().any(|p| Some(p) != part.first());
         let run = parts.iter().take(a.max(b) + 1).skip(a.min(b)).filter(long);
-        run.clone().zip(run.skip(1)).all(|(a, b)| a.last().zip(b.first()).is_some_and(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1) < 0.01))
+        parts.get(a.min(b)).zip(parts.get(a.max(b))).is_some_and(meet) || run.clone().zip(run.skip(1)).all(meet)
     };
     // How far the arrow's way each step takes it: none over a gap between the line's parts.
     let gain = |on: OnLine| {
@@ -11397,7 +11400,7 @@ mod tests {
     }
 
     /// A gap shorter than an arrow's step stops the label too, from either side of it. Parts that meet, to within
-    /// rounding, have none, whatever part of no length is between them.
+    /// rounding, have none, whatever part of no length is between them, or short spur where they meet.
     #[test]
     fn an_arrow_stops_at_a_gap_shorter_than_its_step() {
         for (next, between, stops) in [
@@ -11406,7 +11409,9 @@ mod tests {
             ([1.0, 0.0], None, true),
             ([0.0, 0.0], None, false),
             ([1e-6, -1e-6], None, false),
-            ([0.0, 0.0], Some([30.0, 30.0]), false),
+            ([0.0, 0.0], Some([[30.0, 30.0]; 2]), false),
+            ([0.0, 0.0], Some([[0.0, 0.0], [0.0, 2.0]]), false),
+            ([1.0, 0.0], Some([[0.0, 0.0], [0.0, 2.0]]), true),
         ] {
             let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
             let id = h.state().session.map().layer_by_name("Trails").unwrap().id;
@@ -11420,14 +11425,16 @@ mod tests {
                 at.and_then(|at| map.to_lonlat(at)).map(|c| [c.x, c.y]).unwrap()
             };
             let mut parts = vec![vec![place(-100.0, 0.0), place(0.0, 0.0)]];
-            parts.extend(between.map(|[x, y]| vec![place(x, y); 2]));
+            parts.extend(between.map(|spur| spur.map(|[x, y]| place(x, y)).to_vec()));
             parts.push(vec![place(next[0], next[1]), place(next[0] + 100.0, next[1])]);
             let shape = json!({"type": "MultiLineString", "coordinates": parts});
             h.state_mut().run("edit.setGeometry", json!({"layer": id, "row": 0, "geometry": shape})).unwrap();
             ridge(&mut h);
             drag_ridge(&mut h, vec2(12.0, 0.0), egui::Modifiers::NONE);
             for (from, key) in [(-0.5, egui::Key::ArrowRight), (0.5, egui::Key::ArrowLeft)] {
-                let along = (100.0 + from) / 200.0;
+                // (The spur is before the second part.)
+                let spur = between.map_or(0.0, |[a, b]| (b[0] - a[0]).hypot(b[1] - a[1]));
+                let along = (100.0 + from + if from > 0.0 { spur } else { 0.0 }) / (200.0 + spur);
                 h.state_mut().run("labels.move", json!({"layer": id, "row": 0, "along": along, "side": "left"})).unwrap();
                 let was = ridge_moved(&h).unwrap();
                 ridge(&mut h);
