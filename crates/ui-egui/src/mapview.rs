@@ -3421,7 +3421,9 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     let Some(here) = labelled.place_of(app, rect, &parts, &kept) else { return true };
     // It is drawn clear of its part's ends, a name too long for that at the part's middle.
     let Some(part) = parts.get(here.part) else { return true };
-    let (whole, len) = (long(part), f64::from(len));
+    // (A tilted view draws it shorter than it is laid out, by where it is: there a step is from its place itself.)
+    let tilted = app.session.map().projection != Projection::Globe && app.session.map().camera.pitch > 0.0;
+    let (whole, len) = (long(part), if tilted { 0.0 } else { f64::from(len) });
     if parts.len() == 1 && len >= whole {
         return true;
     }
@@ -12379,6 +12381,31 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// In a tilted view a name on a line that runs away from the viewer is drawn shorter than it is laid out: an
+    /// arrow back from the line's end moves its place one step, and one moves it on a line about as long as it.
+    #[test]
+    fn an_arrow_moves_a_name_one_step_near_a_lines_end_in_a_tilted_view() {
+        for (line, along) in [([1.0, 3.0], 1.0), ([1.9, 2.2], 0.5)] {
+            let mut h = trail_harness(&line.map(|y| [2.0, y]));
+            h.state_mut().session.map_mut().camera.pitch = 60.0;
+            drag_ridge(&mut h, vec2(0.0, 12.0), egui::Modifiers::NONE);
+            assert!(h.state().map.slid_label.is_some(), "{line:?}");
+            h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
+            ridge(&mut h);
+            let size = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap().size;
+            let place = |h: &TestUi<'_>| {
+                let at = ridge_moved(h).unwrap().at;
+                lonlat_to_screen(h.state(), h.state().map.view_rect.unwrap().0, Coord::new(at[0], at[1])).unwrap()
+            };
+            let (was, camera) = (place(&h), h.state().session.map().camera);
+            h.key_press(egui::Key::ArrowDown);
+            h.step();
+            assert_eq!(h.state().session.map().camera, camera, "{line:?}");
+            let steps = (place(&h) - was).y / (size * 1.33 / 4.0);
+            assert!((steps - 1.0).abs() < 0.1, "{line:?}: moved {steps} steps");
+        }
     }
 
     /// A name slid in one map isn't moved by the arrows in another, though a copy has the same ids.
