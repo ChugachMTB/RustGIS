@@ -4993,6 +4993,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             slid = moved.as_ref().zip(m.along.as_ref()).and_then(|(l, line)| {
                 rustgis_engine::render::slide_label(l, &line.runs, line.how, m.place, (f64::from(l.x), f64::from(l.y)))
             });
+            // (Its background as once dropped: none behind curved characters.)
+            if let Some(s) = slid.as_mut() {
+                s.label.background = level_label(app, m).background.filter(|_| s.label.glyphs.is_empty());
+            }
             // (With none of its line in sight, it is shown where it was, and stays there.)
             moved = moved.map(|_| slid.as_ref().map_or_else(|| m.label.clone(), |s| s.label.clone()));
         }
@@ -12221,6 +12225,59 @@ mod tests {
             let l = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap();
             assert!((l.x - shown.x).abs() < 1.0 && (l.y - shown.y).abs() < 1.0 && l.collide.callout.is_some(), "{position}: {l:?}");
             h.state_mut().run("edit.undo", json!({})).unwrap();
+        }
+    }
+
+    /// A label slid along its line shows the background it will have once dropped: none where it curves,
+    /// though it had one where it was, and its class's where it only goes straight, though it had none.
+    #[test]
+    fn a_slid_label_shows_the_background_it_is_dropped_with() {
+        const NONE: egui::Modifiers = egui::Modifiers::NONE;
+        const FILL: Color32 = Color32::from_rgb(1, 200, 3);
+        // The boxes painted behind labels in the last frame.
+        let boxes = |h: &TestUi<'_>| -> Vec<Rect> {
+            let filled = |s: &egui::epaint::ClippedShape| match &s.shape {
+                egui::Shape::Path(p) if p.fill == FILL => Some(p.visual_bounding_rect()),
+                _ => None,
+            };
+            h.output().shapes.iter().filter_map(filled).collect()
+        };
+        // A bend a name curves round, then a spike it can't.
+        let mut line: Vec<[f64; 2]> =
+            (0..=20).map(|i| f64::from(i) / 20.0).map(|t| [3.0 * t, 1.5 + (t * std::f64::consts::PI).sin()]).collect();
+        line.extend([[4.6, 1.5], [3.0, 1.4]]);
+        let (bend, spike) = ([1.5, 2.5], [4.6, 1.5]);
+        let on = |along: f64| json!({"layer": "Trails", "row": 0, "along": along, "side": "left"});
+        let off = json!({"layer": "Trails", "row": 0, "to": [1.5, 3.5]});
+        for (position, background) in [("curved", true), ("parallel", true), ("curved", false), ("parallel", false)] {
+            for (from, boxed, to) in [(&off, true, bend), (&on(0.27), false, spike), (&on(0.77), true, bend)] {
+                let case = format!("{position}, background {background}, {from} to {to:?}");
+                let mut h = trail_harness(&line);
+                h.state_mut().run("labels.placement", json!({"layer": "Trails", "position": position})).unwrap();
+                let style = if background { json!({"fill": "#01C803", "padding": [6, 4]}) } else { json!(null) };
+                h.state_mut().run("labels.style", json!({"layer": "Trails", "halo": true, "background": style})).unwrap();
+                // (Its background drawn larger than its class has it.)
+                let scale = h.state().session.map().scale();
+                let trails = h.state().session.map().layer_by_name("Trails").unwrap().id;
+                h.state_mut().session.map_mut().layer_mut(trails).unwrap().reference_scale = Some(scale * 1.5);
+                h.state_mut().run("labels.move", from.clone()).unwrap();
+                let by = selection_screen(&h, to) - ridge(&mut h);
+                let still = boxes(&h).len();
+                assert_eq!(still, usize::from(background && (boxed || position == "parallel")), "{case}: at first");
+                let at = hold_ridge(&mut h, by, NONE);
+                // (Over the map, which has the label where it was until it is dropped.)
+                let shown = boxes(&h).split_off(still);
+                selection_pointer(&mut h, at, Some(false), NONE);
+                ridge(&mut h);
+                let l = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap();
+                assert_eq!(l.glyphs.is_empty(), position == "parallel" || to == spike, "{case}");
+                let dropped = boxes(&h);
+                assert_eq!(dropped.len(), usize::from(background && l.glyphs.is_empty()), "{case}: once dropped");
+                assert_eq!(shown.len(), dropped.len(), "{case}: as it is dragged");
+                for (a, b) in shown.iter().zip(&dropped) {
+                    assert!((a.min - b.min).length() < 1.5 && (a.max - b.max).length() < 1.5, "{case}: {a:?} {b:?}");
+                }
+            }
         }
     }
 
