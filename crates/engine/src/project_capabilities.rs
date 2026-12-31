@@ -4508,7 +4508,7 @@ fn draws_callouts_anew(class: &rustgis_map::LabelClass) -> bool {
 }
 
 /// A saved `labels.move` along a line: an older reader needs its `to`, or moves the label onto it.
-/// (Not a `labels.placement` with `slide`, which moves nothing: see [`slides_labels`].)
+/// (Not a `labels.class.update` with `slide`, which moves nothing: see [`slides_labels`].)
 fn command_moves_labels_along(id: &str, params: &Value) -> bool {
     match id {
         "labels.move" => ["along", "side"].iter().any(|k| params.get(k).is_some_and(|v| !v.is_null())),
@@ -7239,7 +7239,7 @@ mod tests {
             (&["label-shrink"], "labels.placement", json!({"minSize": 6})),
             (&["label-overrun"], "labels.placement", json!({"overrun": 0})),
             (&["label-along-line"], "labels.move", json!({"feature": 1, "along": 0.5})),
-            (&[], "labels.placement", json!({"slide": true})),
+            (&[], "labels.class.update", json!({"slide": true})),
             (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": true})),
             (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"direction": "y"}})),
             (&["label-repel", "label-repel-breaks"], "labels.placement", json!({"repel": {"breaks": 2}})),

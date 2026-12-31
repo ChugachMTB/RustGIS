@@ -1124,11 +1124,11 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   a drag moves the label anywhere and sets it level, as holding **Alt** does while the box is on
   (it may be pressed or let go during the drag). With the box on, a label off its line goes back onto
   it when dragged. The box is the label class's, saved with the project, and moves no label by
-  itself (`labels.placement={"layer": "Trails", "position": "curved", "slide": true}`). A project with a label on its line
+  itself (`labels.class.update={"layer": "Trails", "slide": true}`). A project with a label on its line
   opens only in a RustGIS that can slide labels; the box alone doesn't ask for that.
   A sliding label keeps the class's distance from the line, bending or turning with it, and changes
   sides once it is dragged a little past the line (at a distance of 0, as at first, it is on the line
-  and shows no side). Its side is its own: **Above** and **Below** move only the others. It goes where you put it even where the map
+  and shows no side). **Above** and **Below** change only labels that haven't been slid: a slid label keeps the side you put it on. It goes where you put it even where the map
   wouldn't: a curved one on a smoother curve where the line bends sharply, or straight where even
   that can't follow it. As it is dragged, a dot on the line beside each end is filled where that end
   is about as far from the line as it should be. The arrow keys then move the last one slid by small
@@ -1434,7 +1434,7 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   same chosen class, and **Labeling › Label Class › Class** chooses it as the pane's list does. By
   command, make them with
   `labels.class.add` (a new class copies Default's field, text symbol, placement and range, or
-  those of the class named by `from`), then `labels.class.rename`, `labels.class.update` (`where` or `visible`),
+  those of the class named by `from`), then `labels.class.rename`, `labels.class.update` (`where`, `visible` or `slide`),
   `labels.class.move` (`to`: 0 first), `labels.class.remove` and `labels.class.clear` (removes
   every class but Default, even when it has been renamed; no error when there are none).
   Field, text symbol, placement and range commands take a `class`; without one they change

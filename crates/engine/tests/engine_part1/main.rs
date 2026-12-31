@@ -17279,9 +17279,9 @@ fn labels_slide_when_moved_by_class() {
     assert!(!old.contains("\"slide\"") && !old.contains("label-along-line"));
     assert_eq!(read(&old), before);
     for bad in [json!(1), json!("no")] {
-        assert!(s.run("labels.placement", &json!({"layer": "Trails", "slide": bad})).is_err(), "{bad}");
+        assert!(s.run("labels.class.update", &json!({"layer": "Trails", "slide": bad})).is_err(), "{bad}");
     }
-    s.run("labels.placement", &json!({"layer": "Trails", "slide": true})).unwrap();
+    s.run("labels.class.update", &json!({"layer": "Trails", "slide": true})).unwrap();
     let on = of(&s);
     assert!(on.default.slide && !on.classes[0].slide);
     assert_eq!((&on.default.moved, &on.classes[0].moved), (&before.default.moved, &before.classes[0].moved));
@@ -17289,10 +17289,19 @@ fn labels_slide_when_moved_by_class() {
     s.run("edit.undo", &json!({})).unwrap();
     assert_eq!(of(&s), before);
     for off in [json!(false), json!(null)] {
-        s.run("labels.placement", &json!({"layer": "Trails", "slide": true})).unwrap();
-        s.run("labels.placement", &json!({"layer": "Trails", "slide": off})).unwrap();
+        s.run("labels.class.update", &json!({"layer": "Trails", "slide": true})).unwrap();
+        s.run("labels.class.update", &json!({"layer": "Trails", "slide": off})).unwrap();
         assert_eq!(of(&s), before);
     }
+    // Kept where it does nothing, for a class not along its lines, and said.
+    let mut said = |position: &str, slide: bool| {
+        s.run("labels.placement", &json!({"layer": "Trails", "position": position})).unwrap();
+        let mark = s.notice_mark();
+        s.run("labels.class.update", &json!({"layer": "Trails", "slide": slide})).unwrap();
+        assert_eq!(of(&s).default.slide, slide);
+        s.notices_since(mark).iter().any(|n| n.text.contains("slide kept, but it does nothing here"))
+    };
+    assert!(said("above", true) && !said("above", false) && !said("parallel", true));
 }
 
 /// A project requires `label-along-line` only while a label is on its line: not for its class's
@@ -17309,7 +17318,7 @@ fn only_a_label_on_its_line_needs_a_newer_reader() {
     let of = |text: &str| new_session(Project::from_json(text).unwrap()).map().layer_by_name("Trails").unwrap().labels.clone();
     s.run("labels.move", &json!({"layer": "Trails", "row": 0, "to": [1, 1]})).unwrap();
     let free = text(&mut s);
-    s.run("labels.placement", &json!({"layer": "Trails", "slide": true})).unwrap();
+    s.run("labels.class.update", &json!({"layer": "Trails", "slide": true})).unwrap();
     let ticked = text(&mut s);
     assert!(ticked.contains("\"slide\":true") && !ticked.contains("label-along-line"));
     // As an older reader has it, the key unread.
@@ -17321,7 +17330,7 @@ fn only_a_label_on_its_line_needs_a_newer_reader() {
     let refused = Project::from_json(&slid.replace("label-along-line", "label-of-a-later-release")).unwrap_err();
     assert!(refused.contains("label-of-a-later-release"), "{refused}");
     // The box off, the label is on its line still.
-    s.run("labels.placement", &json!({"layer": "Trails", "slide": false})).unwrap();
+    s.run("labels.class.update", &json!({"layer": "Trails", "slide": false})).unwrap();
     assert!(text(&mut s).contains("label-along-line"));
     s.run("labels.move", &json!({"layer": "Trails", "row": 0, "to": [1, 1]})).unwrap();
     assert!(!text(&mut s).contains("label-along-line"));
@@ -17963,6 +17972,15 @@ fn a_label_moved_along_its_line_converts_where_it_is_drawn() {
         s.run("labels.convert", &json!({"layer": "Trails"})).unwrap();
         let said = s.notices_since(mark).iter().any(|n| n.text.contains("moved along their lines are now upright points where they were"));
         assert_eq!(said, beside, "{position}");
+        let lost: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss().is_some()).map(|n| (n.loss(), n.text.to_string())).collect();
+        if beside {
+            assert!(
+                matches!(&lost[..], [(Some(rustgis_data::loss::LossCode::ChangedPosition), t)] if t.contains(": 1 label(s)")),
+                "{lost:?}"
+            );
+        } else {
+            assert!(lost.is_empty(), "{lost:?}");
+        }
         let l = s.map().layer_by_name("Trails Annotation").unwrap();
         let g = l.dataset.features.row(0).unwrap().geometry().unwrap().into_owned();
         let rustgis_data::Geometry::Point(at) = l.dataset.geometry_to_lonlat(&g).unwrap().into_owned() else { panic!("a point") };

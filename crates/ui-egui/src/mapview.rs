@@ -10988,7 +10988,8 @@ mod tests {
             l.labels.enabled = true;
             l.labels.default.field = "name".into();
         }
-        h.state_mut().run("labels.placement", json!({"layer": id, "position": "curved", "lineOffset": 2, "slide": true})).unwrap();
+        h.state_mut().run("labels.placement", json!({"layer": id, "position": "curved", "lineOffset": 2})).unwrap();
+        h.state_mut().run("labels.class.update", json!({"layer": id, "slide": true})).unwrap();
         h.state_mut().run("tool.set", json!({"tool": "moveLabel"})).unwrap();
         h
     }
@@ -11120,7 +11121,7 @@ mod tests {
             h.state_mut()
                 .run("labels.move", json!({"layer": "Trails", "row": 0, "to": if free { json!([2, 3]) } else { json!(null) }}))
                 .unwrap();
-            h.state_mut().run("labels.placement", json!({"layer": "Trails", "slide": slide})).unwrap();
+            h.state_mut().run("labels.class.update", json!({"layer": "Trails", "slide": slide})).unwrap();
             let at = hold_ridge(&mut h, vec2(30.0, -20.0), keys);
             let m = h.state().map.moving_label.as_ref().unwrap();
             assert_eq!((m.along.is_some(), m.slides), (slide, slides), "as it is dragged: {case}");
@@ -11154,7 +11155,7 @@ mod tests {
             assert_eq!(ridge_moved(&h).unwrap().line, None, "{position}");
             assert!((ridge(&mut h) - was - vec2(30.0, -20.0)).length() < 1.5, "{position}: put where it was dropped");
             assert!(!needs(&mut h), "{position}");
-            h.state_mut().run("labels.placement", json!({"layer": id, "slide": true})).unwrap();
+            h.state_mut().run("labels.class.update", json!({"layer": id, "slide": true})).unwrap();
             assert!(!needs(&mut h), "{position}: the box alone");
             let at = hold_ridge(&mut h, vec2(10.0, 0.0), NONE);
             assert!(h.state().map.moving_label.as_ref().unwrap().slides, "{position}");
@@ -12037,7 +12038,7 @@ mod tests {
     fn the_arrow_keys_are_the_maps_once_sliding_is_off() {
         let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
         drag_ridge(&mut h, vec2(20.0, 0.0), egui::Modifiers::NONE);
-        h.state_mut().run("labels.placement", json!({"layer": "Trails", "slide": false})).unwrap();
+        h.state_mut().run("labels.class.update", json!({"layer": "Trails", "slide": false})).unwrap();
         ridge(&mut h);
         let (was, moved) = (h.state().session.map().camera, ridge_moved(&h));
         h.key_press(egui::Key::ArrowRight);
@@ -12051,7 +12052,7 @@ mod tests {
         let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
         h.state_mut().ws.recording = Some(Vec::new());
         for (slide, keys) in [(false, egui::Modifiers::NONE), (true, egui::Modifiers::ALT), (true, egui::Modifiers::NONE)] {
-            h.state_mut().run("labels.placement", json!({"layer": "Trails", "slide": slide})).unwrap();
+            h.state_mut().run("labels.class.update", json!({"layer": "Trails", "slide": slide})).unwrap();
             drag_ridge(&mut h, vec2(20.0, -20.0), keys);
             let slid = slide && keys.is_none();
             assert_eq!(ridge_moved(&h).unwrap().line.is_some(), slid);
@@ -12067,7 +12068,8 @@ mod tests {
     fn an_arrow_steps_by_its_own_labels_size_as_classes_are_reordered() {
         let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
         h.state_mut().run("labels.class.add", json!({"layer": "Trails", "name": "Small", "where": "name = 'Ridge'"})).unwrap();
-        h.state_mut().run("labels.placement", json!({"layer": "Trails", "class": "Small", "position": "curved", "slide": true})).unwrap();
+        h.state_mut().run("labels.placement", json!({"layer": "Trails", "class": "Small", "position": "curved"})).unwrap();
+        h.state_mut().run("labels.class.update", json!({"layer": "Trails", "class": "Small", "slide": true})).unwrap();
         h.state_mut().run("labels.class.add", json!({"layer": "Trails", "name": "Large", "where": "name = 'Ridge'"})).unwrap();
         h.state_mut().run("labels.placement", json!({"layer": "Trails", "class": "Large", "position": "above"})).unwrap();
         let id = h.state().session.map().layer_by_name("Trails").unwrap().id;
