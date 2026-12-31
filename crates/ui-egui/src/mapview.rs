@@ -680,8 +680,9 @@ pub struct MapView {
     /// The label last slid along its line, which the arrow keys then move: the project and the map
     /// it was in, and its layer, feature and class.
     slid_label: Option<((u64, u64), u32, u64, String)>,
-    /// Its text's size as last drawn (points), for an arrow pressed while the map is being drawn again.
-    slid_size: f32,
+    /// Its text's size and its length along its line as last drawn (points), for an arrow pressed while the map
+    /// is being drawn again.
+    slid_size: (f32, f32),
     /// Whether it was in view as last drawn, likewise.
     slid_shown: bool,
     sketch: Vec<Coord>,
@@ -895,7 +896,7 @@ impl Default for MapView {
             drag: None,
             moving_label: None,
             slid_label: None,
-            slid_size: 0.0,
+            slid_size: (0.0, 0.0),
             slid_shown: false,
             sketch: Vec::new(),
             sketch_class: None,
@@ -3392,9 +3393,9 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     if app.map.key.is_some_and(|key| key.rev == app.session.revision) {
         let Some(l) = app.map.labels.iter().find(|l| l.collide.source.is_some_and(drawn)) else { return false };
         let shown = app.map.label_camera == app.session.map().camera && rect.contains(rect.min + vec2(l.x, l.y));
-        (app.map.slid_size, app.map.slid_shown) = (l.size, shown);
+        (app.map.slid_size, app.map.slid_shown) = ((l.size, rustgis_engine::render::length_along(l)), shown);
     }
-    let (size, shown) = (app.map.slid_size, app.map.slid_shown);
+    let ((size, len), shown) = (app.map.slid_size, app.map.slid_shown);
     let of = app.session.map().layer(layer).and_then(|l| l.labels.class(&class)).filter(|c| c.slide && c.placement.along_line());
     let Some((kept, line)) = of.and_then(|c| c.moved_label(feature)).and_then(|m| Some((*m, m.line?))) else { return false };
     // (Off its line, it may be in view where its place on that isn't.)
@@ -3410,18 +3411,31 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     // (Its row is looked for only as a key goes down or repeats, not on every frame one is held.)
     let Some(labelled) = labelled_line(app, layer, feature, &class) else { return false };
     let parts = labelled.on_screen(app, rect);
-    let length: f64 = parts.iter().flat_map(|p| p.iter().zip(p.iter().skip(1))).map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1)).sum();
+    let long = |p: &Vec<(f64, f64)>| p.iter().zip(p.iter().skip(1)).map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1)).sum::<f64>();
+    let length: f64 = parts.iter().map(long).sum();
     let step = f64::from(size) * 1.33 / 4.0;
     // Round a loop's start; any other line's label stops at its ends.
-    let looped = matches!(parts.as_slice(), [part] if part.first().zip(part.last()).is_some_and(|(a, b)| ends_meet(*a, *b)));
+    let closed = |p: &Vec<(f64, f64)>| p.first().zip(p.last()).is_some_and(|(a, b)| ends_meet(*a, *b));
+    let looped = matches!(parts.as_slice(), [part] if closed(part));
     let there = |share: f64| share_on_line(&parts, if looped && !(0.0..=1.0).contains(&share) { share.rem_euclid(1.0) } else { share });
     let Some(here) = labelled.place_of(app, rect, &parts, &kept) else { return true };
-    // How far the arrow's way each step takes it: none over a gap between the line's parts.
-    let gain = |on: OnLine| {
-        let (east, south) = (on.point.0 - here.point.0, on.point.1 - here.point.1);
-        joined(&parts, &here, &on, step * 1.01).then_some((east * dx + south * dy, on))
-    };
-    let steps = [-step, step].into_iter().filter_map(|d| gain(there(here.share + d / length)?));
+    // It is drawn clear of its part's ends, a name too long for that at the part's middle.
+    let Some(part) = parts.get(here.part) else { return true };
+    let (whole, len) = (long(part), f64::from(len));
+    if parts.len() == 1 && len >= whole {
+        return true;
+    }
+    let clear = if closed(part) && len < whole { 0.0 } else { len.min(whole) / 2.0 };
+    // How far the arrow's way each step takes it, one back from an end from where it is drawn: none over a gap
+    // between the line's parts.
+    let steps = [-step, step].into_iter().filter_map(|d| {
+        let at = if d < 0.0 { here.at.min(whole - clear) } else { here.at.max(clear) };
+        let drawn = there(here.share + (at - here.at) / length).filter(|_| at != here.at);
+        let from = drawn.as_ref().unwrap_or(&here);
+        let on = there(from.share + d / length)?;
+        let (east, south) = (on.point.0 - from.point.0, on.point.1 - from.point.1);
+        joined(&parts, from, &on, step * 1.01).then_some((east * dx + south * dy, on))
+    });
     // An arrow square to the line, or past where it turns back, moves it neither way.
     let Some((_, on)) = steps.filter(|s| s.0 > 1e-3 * step).max_by(|a, b| a.0.total_cmp(&b.0)) else { return true };
     if let Some((to, along)) = labelled.on_ground(app, rect, on.point, on.way, on.share) {
@@ -5014,7 +5028,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 app.session.notify(text, true);
             }
             if let (Some(c), Some(m)) = (to, app.map.moving_label.take()) {
-                app.map.slid_size = slid.as_ref().map_or(0.0, |s| s.label.size);
+                app.map.slid_size = slid.as_ref().map_or((0.0, 0.0), |s| (s.label.size, rustgis_engine::render::length_along(&s.label)));
                 app.map.slid_shown = slid.as_ref().is_some_and(|s| rect.contains(rect.min + vec2(s.label.x, s.label.y)));
                 let line = slid.map(|s| s.line);
                 let mut to = json!({"layer": m.layer, "class": m.class, "feature": m.feature, "to": [c.x, c.y]});
@@ -12265,6 +12279,51 @@ mod tests {
         }
     }
 
+    /// A name at its line's end is drawn clear of it: one arrow back moves it a step from there, drawn again since
+    /// or not, whichever way the line runs. One longer than its line stays at the middle, with no step to undo.
+    #[test]
+    fn an_arrow_back_from_a_lines_end_moves_the_name_drawn() {
+        let mut wrong = Vec::new();
+        for (line, short) in [([0.0, 4.0], false), ([4.0, 0.0], false), ([2.0, 2.1], true), ([2.1, 2.0], true)] {
+            for (position, spacing, redrawn) in [("curved", 4.0, true), ("curved", 0.0, false), ("parallel", 4.0, false)] {
+                for (key, way) in [(egui::Key::ArrowLeft, -1.0), (egui::Key::ArrowRight, 1.0)] {
+                    let mut h = trail_harness(&line.map(|x| [x, 2.0]));
+                    h.state_mut().run("labels.placement", json!({"layer": "Trails", "position": position})).unwrap();
+                    let id = h.state().session.map().layer_by_name("Trails").unwrap().id;
+                    h.state_mut().session.map_mut().layer_mut(id).unwrap().labels.default.spacing = spacing;
+                    h.state_mut().run("labels.move", json!({"layer": id, "row": 0, "along": 0.5, "side": "left"})).unwrap();
+                    // Dropped past the end the arrow leads back from.
+                    drag_ridge(&mut h, vec2(-600.0 * way, 0.0), egui::Modifiers::NONE);
+                    let kept = ridge_moved(&h).unwrap();
+                    assert!((kept.at[0] - if way < 0.0 { line[0].max(line[1]) } else { line[0].min(line[1]) }).abs() < 0.01, "{kept:?}");
+                    if redrawn {
+                        ridge(&mut h);
+                    }
+                    let (camera, undo) = (h.state().session.map().camera, h.state().session.undo_depth());
+                    h.key_press(key);
+                    h.step();
+                    let what = format!("{line:?} {position} {key:?}");
+                    assert_eq!(h.state().session.map().camera, camera, "{what}");
+                    if short {
+                        if (ridge_moved(&h).unwrap(), h.state().session.undo_depth()) != (kept, undo) {
+                            wrong.push(format!("{what}: edited"));
+                        }
+                        continue;
+                    }
+                    let now = ridge(&mut h);
+                    let size = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap().size;
+                    h.state_mut().run("edit.undo", json!({})).unwrap();
+                    assert_eq!(ridge_moved(&h).unwrap(), kept, "{what}");
+                    let steps = (now.x - ridge(&mut h).x) * way / (size * 1.33 / 4.0);
+                    if (steps - 1.0).abs() > 0.1 {
+                        wrong.push(format!("{what}: drawn {steps} steps on"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A name slid in one map isn't moved by the arrows in another, though a copy has the same ids.
     #[test]
     fn the_arrow_keys_leave_a_copied_maps_label() {
@@ -12492,7 +12551,9 @@ mod tests {
             }
             assert!(was > if stops { 3.9 } else { 4.2 }, "{shape}: {was}");
             let back = press(egui::Key::ArrowLeft);
-            assert!(back < was && back > was - 0.2, "{shape}: {was} {back}");
+            // From its part's end, a step from where the name is drawn, half its length short of that.
+            let far = if stops && shape["type"] == "MultiLineString" { 0.3..0.5 } else { 0.0..0.2 };
+            assert!(back < was && far.contains(&(was - back)), "{shape}: {was} {back}");
         }
     }
 
@@ -12817,12 +12878,13 @@ mod tests {
         let (left, right) = (egui::Key::ArrowLeft, egui::Key::ArrowRight);
         let mut wrong = Vec::new();
         // Each label's place on its line and how far it is dragged (degrees), then where it is: there, and moved
-        // by the arrow keys, each about an eighth of a degree.
+        // by the arrow keys, each about an eighth of a degree: back from an end, from where the name is drawn, half its
+        // length (0.65 of a degree) short of it.
         for (view, line, along, by, on, moves) in [
             (180.0, json!([east]), 0.5, -2.0, [173.0, 0.3], vec![(right, [173.13, 0.313]), (left, [173.0, 0.3])]),
-            (180.0, json!([east]), 0.5, 5.0, [180.0, 1.0], vec![(right, [180.0, 1.0]), (left, [179.87, 0.987])]),
+            (180.0, json!([east]), 0.5, 5.0, [180.0, 1.0], vec![(right, [180.0, 1.0]), (left, [179.23, 0.923])]),
             (-180.0, json!([west]), 0.5, 2.0, [-173.0, 0.7], vec![(right, [-172.87, 0.713]), (left, [-173.0, 0.7])]),
-            (-180.0, json!([west]), 0.5, -5.0, [-180.0, 0.0], vec![(left, [-180.0, 0.0]), (right, [-179.87, 0.013])]),
+            (-180.0, json!([west]), 0.5, -5.0, [-180.0, 0.0], vec![(left, [-180.0, 0.0]), (right, [-179.23, 0.077])]),
             (180.0, json!([east, west]), 0.25, 4.9, [179.9, 0.495], vec![(right, [-179.97, 0.5015]), (left, [179.9, 0.495])]),
             (-180.0, json!([east, west]), 0.75, -4.9, [-179.9, 0.505], vec![(left, [179.97, 0.4985]), (right, [-179.9, 0.505])]),
         ] {

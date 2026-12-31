@@ -58,6 +58,15 @@ fn stretch<'a>(line: impl Iterator<Item = &'a (f64, f64)>, at: f64, reach: f64) 
     (pts, (at - starts.0) as f32)
 }
 
+/// How long a label drawn along its line is, bent along it or straight.
+pub fn length_along(l: &PlacedLabel) -> f32 {
+    if l.glyphs.is_empty() {
+        return text::label_width(l);
+    }
+    let advances: Vec<f32> = l.glyphs.iter().map(|g| text::measure_in(&g.text, l.size, text::label_face(l))).collect();
+    line_labels::curved_len(&advances, l.spacing * 1.33)
+}
+
 /// `name` beside its line at the place `on` it, `offset` points from it. `curved`, as unmoved labels
 /// curve ([`line_labels::Line::curved`]) where they can, else on a smoother course, else straight,
 /// as Parallel labels are; a name longer than its line at the line's middle. `size` and `spacing`
@@ -362,6 +371,17 @@ mod tests {
                 assert!((a.x - b.x).hypot(a.y - b.y) < 0.05, "{x} {curved}: {} {}, not {} {}", a.x, a.y, b.x, b.y);
                 assert!(a.glyphs.len() == b.glyphs.len() && a.glyphs.iter().zip(&b.glyphs).all(|(a, b)| (a.angle - b.angle).abs() < 0.01));
             }
+        }
+    }
+
+    /// At its line's end a name is drawn half its length along the line short of it.
+    #[test]
+    fn a_name_at_its_lines_end_is_half_its_length_from_it() {
+        for (curved, spacing) in [(true, 0.0), (false, 0.0), (true, 4.0), (false, 4.0)] {
+            let name = PlacedLabel { spacing, ..label("AVAVA Tay Way", 0.0, 0.0) };
+            let s = slide_label(&name, &[vec![(0.0, 0.0), (400.0, 0.0)]], (OFF, curved), None, (400.0, 0.0)).unwrap().label;
+            assert_eq!(s.glyphs.is_empty(), !curved);
+            assert!((400.0 - s.x - length_along(&s) / 2.0).abs() < 0.05, "{curved} {spacing}: {} {}", s.x, length_along(&s));
         }
     }
 
