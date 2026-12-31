@@ -5002,9 +5002,16 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             {
                 (to, s.line.along) = (Some(there), along);
             }
-            // Over a tilted map's sky or past the globe's edge there is no place to keep it at.
+            // Over a tilted map's sky or past the globe's edge there is no place to keep it at; nor on a line none
+            // of which is in sight.
             if moved.is_some() && to.is_none() {
-                app.session.notify(tl!("No place there to move the label to; it stays where it was."), true);
+                let unseen = slides && slid.is_none();
+                let text = if unseen {
+                    tl!("The label's line is out of sight; the label stays where it was.")
+                } else {
+                    tl!("No place there to move the label to; it stays where it was.")
+                };
+                app.session.notify(text, true);
             }
             if let (Some(c), Some(m)) = (to, app.map.moving_label.take()) {
                 app.map.slid_size = slid.as_ref().map_or(0.0, |s| s.label.size);
@@ -12556,6 +12563,37 @@ mod tests {
         h.state_mut().session.map_mut().camera = camera;
         selection_pointer(&mut h, under, None, egui::Modifiers::NONE);
         assert_eq!(side(&h), Some(LineSide::Left));
+    }
+
+    /// A label let go with none of its line in sight says so; let go over the sky, off its line, that there is no
+    /// place there; and on its line, over the sky, it slides and says nothing.
+    #[test]
+    fn a_label_that_stays_where_it_was_says_why() {
+        let (free, slid) = (egui::Modifiers::ALT, egui::Modifiers::NONE);
+        let unseen = "The label's line is out of sight; the label stays where it was.";
+        let nowhere = "No place there to move the label to; it stays where it was.";
+        for (what, keys, says) in [("far side", slid, Some(unseen)), ("sky", free, Some(nowhere)), ("sky", slid, None)] {
+            let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+            if what != "sky" {
+                h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
+            }
+            h.state_mut().run("map.zoomToExtent", json!({"extent": [-1, -1, 5, 5]})).unwrap();
+            let mut at = hold_ridge(&mut h, vec2(20.0, 0.0), keys);
+            let map = h.state_mut().session.map_mut();
+            if what == "sky" {
+                map.camera.set_pitch(85.0);
+                at = h.state().map.view_rect.unwrap().0.center_top() + vec2(0.0, 4.0);
+            } else {
+                map.camera.center = rustgis_engine::geom::lonlat_to_merc(Coord::new(-178.0, 2.0));
+            }
+            selection_pointer(&mut h, at, None, keys);
+            let mark = h.state().session.notice_mark();
+            selection_pointer(&mut h, at, Some(false), keys);
+            let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.to_string()).collect();
+            assert_eq!(said, Vec::from_iter(says), "{what}, {keys:?}");
+            let trails = h.state().session.map().layer_by_name("Trails").unwrap();
+            assert_eq!(trails.labels.default.moved.len(), usize::from(says.is_none()), "{what}, {keys:?}");
+        }
     }
 
     /// A drag keeps its line's runs on the screen from frame to frame, and makes them again once the map is

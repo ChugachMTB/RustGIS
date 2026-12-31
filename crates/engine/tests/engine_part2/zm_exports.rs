@@ -1235,7 +1235,7 @@ fn discarded_flips_leave_labels_on_their_side() {
         ds.push(Some(Geometry::Line(vec![line])), vec![rustgis_data::Value::Text("Ridge".into())]);
     }
     rustgis_data::io::write_path(&ds, &path).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap();
     s.map_mut().editing.settings.enabled = true;
     s.run("labels.placement", &json!({"layer": "T", "position": "curved"})).unwrap();

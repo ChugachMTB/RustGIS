@@ -7,7 +7,7 @@ use super::*;
 /// projects saved before it too: kept with the project, moving no label, and undone.
 #[test]
 fn labels_slide_when_moved_by_class() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
     let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
     s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
@@ -53,7 +53,7 @@ fn labels_slide_when_moved_by_class() {
 /// label is off its line again. One that doesn't know the capability refuses the project by name.
 #[test]
 fn only_a_label_on_its_line_needs_a_newer_reader() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
     let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
     s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
@@ -84,7 +84,7 @@ fn only_a_label_on_its_line_needs_a_newer_reader() {
 /// side; saved, undone and put back as any move, and refused for labels that aren't along lines.
 #[test]
 fn labels_move_along_their_lines() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
     let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
     s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line.clone(), "attributes": {"name": "Ridge"}})).unwrap();
@@ -148,7 +148,7 @@ fn labels_move_along_their_lines() {
 /// `labels.move` with no class is the class every other label falls to, whatever it is called.
 #[test]
 fn a_label_slides_in_the_default_class_when_that_is_renamed() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
     let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
     s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
@@ -164,7 +164,7 @@ fn a_label_slides_in_the_default_class_when_that_is_renamed() {
 /// Flip Line leaves a label moved along its line where it is, in every class, as one step to undo.
 #[test]
 fn flip_line_leaves_a_label_moved_along_it_where_it_is() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
     let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
     s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
@@ -192,7 +192,7 @@ fn flip_line_leaves_a_label_moved_along_it_where_it_is() {
 /// one the same step then moved is where that put it.
 #[test]
 fn a_line_changed_by_any_command_keeps_its_slid_label() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
     let line = |c: Value| json!({"type": "LineString", "coordinates": c});
     s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line(json!([[0, 0], [10, 0]])), "attributes": {"name": "Ridge"}}))
@@ -261,7 +261,7 @@ fn a_script_keeps_a_slid_label_on_its_side() {
         (format!("{flip}{}", place(0.6).replace(",\"side\":\"left\"", "")), 4.0, 0.6, "right"),
         (format!("{back}{}", place(0.6).replace(",\"side\":\"left\"", "")), 4.0, 0.6, "right"),
     ] {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
         s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line(json!([[0, 0], [10, 0]])), "attributes": {"name": "Ridge"}}))
             .unwrap();
@@ -281,7 +281,7 @@ fn a_script_keeps_a_slid_label_on_its_side() {
 
 /// A layer of these lines, each named, with their labels on the line and the first line selected.
 fn slid_labels(lines: &[Value]) -> Session {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
     for (i, line) in lines.iter().enumerate() {
         let line = json!({"type": "LineString", "coordinates": line});
@@ -596,7 +596,7 @@ fn a_slid_label_of_a_project_opened_by_a_script_stays_on_its_side() {
     std::fs::remove_file(&path).unwrap();
     let open = json!({"text": text});
     let turn = json!({"layer": "Trails", "row": 0, "geometry": {"type": "LineString", "coordinates": [[10, 0], [0, 0]]}});
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("script.run", &json!({"script": format!("project.openText {open}\nedit.setGeometry {turn}\n")})).unwrap();
     assert_eq!(slid_sides(s.map().layer_by_name("Trails").unwrap()), ["right"]);
 }
@@ -638,7 +638,7 @@ fn a_slid_label_of_a_layer_added_by_the_script_stays_on_its_side() {
     let file = std::env::temp_dir().join(format!("rustgis-slid-{}.rgislyr", std::process::id()));
     let path = json!({"path": file.display().to_string()});
     s.run("layer.save", &json!({"layer": "Trails", "path": path["path"]})).unwrap();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let script = format!("layer.addLayerFile {path}\nselect.rows {{\"layer\": \"Trails\", \"rows\": [0]}}\nedit.flip {{}}\n");
     s.run("script.run", &json!({"script": script})).unwrap();
     assert_eq!(slid_sides(s.map().layer_by_name("Trails").unwrap()), ["right"]);
@@ -658,8 +658,7 @@ fn a_slid_label_of_a_layer_loaded_whole_by_the_script_stays_on_its_side() {
     std::fs::create_dir_all(&dir).unwrap();
     let shp = dir.join("trails.shp");
     rustgis_data::io::write_path(&ds, &shp).unwrap();
-    rustgis_data::source::shp::use_temporary_index_dir();
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     let id = s.run("layer.addData", &json!({"path": shp.display().to_string(), "stream": true})).unwrap()["layer"].clone();
     let view = |s: &mut Session, south: f64, north: f64| {
         let id = id.as_u64().unwrap() as u32;
@@ -703,7 +702,7 @@ fn a_flip_come_home_keeps_the_offline_areas_label_on_its_side() {
 #[test]
 fn a_label_moved_along_its_line_converts_where_it_is_drawn() {
     for (position, beside) in [("curved", true), ("parallel", true), ("above", false)] {
-        let mut s = Session::new(Project::default());
+        let mut s = new_session(Project::default());
         s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
         let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
         s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
@@ -745,7 +744,7 @@ fn a_label_moved_along_its_line_converts_where_it_is_drawn() {
 /// not where the line was when the label was moved.
 #[test]
 fn a_label_moved_along_an_edited_line_converts_onto_the_line() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
     let line = json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]});
     s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
@@ -773,7 +772,7 @@ fn a_label_moved_along_an_edited_line_converts_onto_the_line() {
 /// the globe), a label is kept at that place, not taken onto the straight line between its ends.
 #[test]
 fn a_place_given_with_its_share_is_kept_as_it_is() {
-    let mut s = Session::new(Project::default());
+    let mut s = new_session(Project::default());
     s.run("layer.template", &json!({"template": "lines", "name": "Trails"})).unwrap();
     let line = json!({"type": "LineString", "coordinates": [[-60, 50], [60, 50]]});
     s.run("edit.addFeature", &json!({"layer": "Trails", "geometry": line, "attributes": {"name": "Ridge"}})).unwrap();
@@ -782,4 +781,28 @@ fn a_place_given_with_its_share_is_kept_as_it_is() {
     let r = s.run("labels.move", &p).unwrap();
     assert_eq!(r["at"], json!([30.0, 64.2]), "{r}");
     assert!((r["line"]["along"].as_f64().unwrap() - 0.75).abs() < 1e-6, "{r}");
+}
+
+/// A line moved away and then back, in two edits, has its label where it was put: its place on the ground is kept,
+/// not the part of the line it went to in between.
+#[test]
+fn a_line_moved_away_and_back_has_its_label_where_it_was() {
+    for (line, along) in [(vec![[0.0, 0.0], [10.0, 0.0]], 0.25), (vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]], 0.125)] {
+        for side in ["left", "right"] {
+            let mut s = slid_labels(&[json!(line)]);
+            s.run("labels.move", &json!({"layer": "Trails", "row": 0, "along": along, "side": side})).unwrap();
+            let label = |s: &Session| s.map().layer_by_name("Trails").unwrap().labels.default.moved[0];
+            let put = label(&s);
+            for (east, end) in [(5.0, true), (0.0, false)] {
+                let moved: Vec<_> = line.iter().map(|[x, y]| [x + east, *y]).collect();
+                let shape = json!({"type": "LineString", "coordinates": moved});
+                s.run("edit.setGeometry", &json!({"layer": "Trails", "row": 0, "geometry": shape})).unwrap();
+                let now = label(&s);
+                let share = if end { 0.0 } else { along };
+                assert_eq!((now.id, now.at), (put.id, put.at));
+                let place = json!(now.line);
+                assert!((place["along"].as_f64().unwrap() - share).abs() < 1e-9 && place["side"] == side, "{line:?} {east}: {place}");
+            }
+        }
+    }
 }
