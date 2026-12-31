@@ -4,19 +4,22 @@ use std::borrow::Cow;
 
 use crate::{Project, RunResult, Session, sample};
 
+#[path = "../tests/common/credit_fixture.rs"]
+mod credit_fixture;
+#[path = "../tests/common/layout_notices.rs"]
+mod layout_notices;
+#[path = "../tests/common/picture_fixture.rs"]
+mod picture_fixture;
+#[path = "../tests/common/raster_fixture.rs"]
+mod raster_fixture;
+
+use layout_notices::legend_said;
+use raster_fixture::{dem_b64, utm_tiff_b64};
+
 #[path = "tests/checkpoints.rs"]
 mod checkpoints;
 #[path = "tests/layout_page_noted.rs"]
 mod layout_page_noted;
-
-#[path = "tests/layout_publication_veiled.rs"]
-mod layout_publication_veiled;
-
-/// An extent indicator's fill (#4019).
-#[path = "tests/layout_extent_fill.rs"]
-mod layout_extent_fill;
-#[path = "tests/layout_removed_layer.rs"]
-mod layout_removed_layer;
 
 #[path = "tests/additive_blend.rs"]
 mod additive_blend;
@@ -24,9 +27,6 @@ mod additive_blend;
 mod drop_shadow;
 #[path = "tests/empty_group_order.rs"]
 mod empty_group_order;
-#[cfg(not(target_arch = "wasm32"))]
-#[path = "tests/export_selected.rs"]
-mod export_selected;
 #[path = "tests/parquet_columns.rs"]
 mod parquet_columns;
 #[path = "tests/parquet_crs.rs"]
@@ -39,8 +39,6 @@ mod shared_raster_files;
 mod style_apply_notices;
 #[path = "tests/style_file_label_losses.rs"]
 mod style_file_label_losses;
-#[path = "tests/symbology_copy.rs"]
-mod symbology_copy;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/add_sql_ahead.rs"]
@@ -83,23 +81,11 @@ mod layer_tone;
 mod plugin_fetch_post;
 #[path = "tests/plugin_fetch_ranges.rs"]
 mod plugin_fetch_ranges;
-#[path = "tests/raster_mask.rs"]
-mod raster_mask;
-#[cfg(not(target_arch = "wasm32"))]
-#[path = "tests/scene_losses.rs"]
-mod scene_losses;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/services_own.rs"]
 mod services_own;
-#[path = "tests/unplaced_gp.rs"]
-mod unplaced_gp;
 #[path = "tests/unplaced_read_coded.rs"]
 mod unplaced_read_coded;
-#[path = "tests/unread_settings.rs"]
-mod unread_settings;
-#[cfg(not(target_arch = "wasm32"))]
-#[path = "tests/wfs_cut_answers.rs"]
-mod wfs_cut_answers;
 
 mod model_script;
 #[cfg(not(target_arch = "wasm32"))]
@@ -113,8 +99,6 @@ mod missing_codes;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/cancellation.rs"]
 mod cancellation;
-#[path = "tests/change_notices.rs"]
-mod change_notices;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/refused_download.rs"]
@@ -139,8 +123,6 @@ mod cube_web;
 #[path = "tests/plugin_summaries.rs"]
 mod plugin_summaries;
 
-mod field_time_zone;
-mod frame_export_limits;
 #[path = "tests/heat_map.rs"]
 mod heat_map;
 mod inverted_polygons;
@@ -148,13 +130,13 @@ mod keyframe_turn;
 mod label_convert_callout;
 mod label_convert_sites;
 mod label_line_style;
-mod label_lock_pictures;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
 mod label_priority;
 mod label_repel;
 mod label_report;
 mod label_shrink;
+mod label_slid;
 mod label_stack;
 mod line_arrows;
 mod line_gradients;
@@ -216,23 +198,15 @@ mod feature_heights;
 mod held_layers;
 #[path = "tests/polygon_on_left.rs"]
 mod polygon_on_left;
-#[path = "tests/zm_exports.rs"]
-mod zm_exports;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/engineering_crs.rs"]
 mod engineering_crs;
 
-#[path = "tests/map_system_places.rs"]
-mod map_system_places;
-#[path = "tests/mercator_terrain.rs"]
-mod mercator_terrain;
 #[path = "tests/project_crs.rs"]
 mod project_crs;
 #[path = "tests/shown.rs"]
 mod shown;
-#[path = "tests/terrain_edges.rs"]
-mod terrain_edges;
 
 #[path = "tests/task_reentry.rs"]
 mod task_reentry;
@@ -258,53 +232,27 @@ mod deferred_rasters;
 #[path = "tests/engine_guards.rs"]
 mod engine_guards;
 mod scaled_in_place;
-mod scaled_tiles;
 #[path = "tests/tiled_files.rs"]
 mod tiled_files;
 
 #[path = "tests/layout_pictures.rs"]
 mod layout_pictures;
 
-#[path = "tests/layout_picture_clip.rs"]
-mod layout_picture_clip;
-
 #[path = "tests/layout_anchor.rs"]
 mod layout_anchor;
 
-#[path = "tests/layout_title.rs"]
-mod layout_title;
-
-#[path = "tests/layout_empty_series.rs"]
-mod layout_empty_series;
-#[path = "tests/layout_series_margin.rs"]
-mod layout_series_margin;
-
-#[path = "tests/layout_repair_losses.rs"]
-mod layout_repair_losses;
-
-#[path = "tests/layout_removed_map.rs"]
-mod layout_removed_map;
-
-#[path = "tests/layout_edge.rs"]
-mod layout_edge;
-
-#[path = "tests/layout_chart_notices.rs"]
-mod layout_chart_notices;
-
 #[path = "tests/info_chart.rs"]
 mod info_chart;
+#[path = "tests/layout_empty_series.rs"]
+mod layout_empty_series;
 
 #[path = "tests/chlorophyll_and_gemi_indices.rs"]
 mod chlorophyll_and_gemi_indices;
 
 #[path = "tests/layer_credit.rs"]
 mod layer_credit;
-#[path = "tests/layout_credits.rs"]
-mod layout_credits;
 #[path = "tests/layout_page_scale.rs"]
 mod layout_page_scale;
-#[path = "tests/layout_publication_sources.rs"]
-mod layout_publication_sources;
 #[path = "tests/map_credits.rs"]
 mod map_credits;
 #[cfg(not(target_arch = "wasm32"))]
@@ -316,31 +264,21 @@ mod transparent_export;
 #[path = "tests/layout_preview.rs"]
 mod layout_preview;
 
-#[path = "tests/tile_json_zoom.rs"]
-mod tile_json_zoom;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "../tests/common/process_fixture.rs"]
+mod process_fixture;
+#[cfg(unix)]
+use process_fixture::isolated_run_failure;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use process_fixture::{isolate_process_test, isolate_process_test_with};
 
-#[path = "tests/elevation_tiles.rs"]
-mod elevation_tiles;
-#[path = "tests/tile_fetch_error.rs"]
-mod tile_fetch_error;
-
-#[path = "tests/layout_legend_class_details.rs"]
-mod layout_legend_class_details;
 #[path = "tests/layout_legend_class_labels.rs"]
 mod layout_legend_class_labels;
 
-#[path = "tests/layout_legend_frame.rs"]
-mod layout_legend_frame;
-
 #[path = "tests/layout_legend_headings.rs"]
 mod layout_legend_headings;
-#[path = "tests/layout_legend_heat.rs"]
-mod layout_legend_heat;
 #[path = "tests/layout_legend_hidden_classes.rs"]
 mod layout_legend_hidden_classes;
-
-#[path = "tests/layout_legend_patches.rs"]
-mod layout_legend_patches;
 
 #[path = "tests/layout_legend_order.rs"]
 mod layout_legend_order;
@@ -354,23 +292,13 @@ mod layout_legend_shared_names;
 #[path = "tests/layout_legend_levels.rs"]
 mod layout_legend_levels;
 
-#[path = "tests/layout_legend_wrap.rs"]
-mod layout_legend_wrap;
-
 #[path = "tests/layout_update_unchanged.rs"]
 mod layout_update_unchanged;
 
-#[path = "tests/layout_frame_scale.rs"]
-mod layout_frame_scale;
 mod layout_frame_shape_layer;
-
-#[path = "tests/layout_publication_moves.rs"]
-mod layout_publication_moves;
 
 #[path = "tests/layer_ids.rs"]
 mod layer_ids;
-#[path = "tests/zip_geotiff.rs"]
-mod zip_geotiff;
 
 /// A saved step that opens a project from its text (#3462, #3476).
 #[path = "tests/capabilities_inline_project.rs"]
@@ -384,25 +312,11 @@ mod capabilities_inline_items;
 #[path = "tests/layout_scale_font.rs"]
 mod layout_scale_font;
 
-#[path = "tests/layout_publication_slides.rs"]
-mod layout_publication_slides;
-
-#[path = "tests/layout_publication_sheet_options.rs"]
-mod layout_publication_sheet_options;
-#[path = "tests/layout_scale_division.rs"]
-mod layout_scale_division;
-
 /// A mosaic publication sheet (#3513).
 #[path = "tests/layout_mosaic.rs"]
 mod layout_mosaic;
-
-/// Layout elements past the page's edge (#3389).
-#[path = "tests/layout_off_page.rs"]
-mod layout_off_page;
-
-/// An element's name is its own, and addresses it (#4352).
-#[path = "tests/layout_element_names.rs"]
-mod layout_element_names;
+#[path = "tests/layout_publication_sheet_options.rs"]
+mod layout_publication_sheet_options;
 
 /// The heading over Unique Values' classes (#2549).
 #[path = "tests/unique_heading.rs"]
@@ -475,53 +389,6 @@ fn map_layout(s: &mut Session) {
 /// project isn't saved (#3390).
 fn temp_path(name: &str) -> String {
     std::env::temp_dir().join(name).display().to_string()
-}
-
-/// Runs a test that owns process-wide state in a fresh instance of the test executable.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn isolate_process_test(name: &str) -> bool {
-    isolate_process_test_with(name, &[])
-}
-
-/// [`isolate_process_test`], the fresh instance started with `vars` set in its environment.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn isolate_process_test_with(name: &str, vars: &[(&str, &std::path::Path)]) -> bool {
-    if std::env::var("RUSTGIS_ISOLATED_SCENARIO").as_deref() == Ok(name) {
-        return false;
-    }
-    let started = std::time::Instant::now();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name])
-        .env("RUSTGIS_ISOLATED_SCENARIO", name)
-        .envs(vars.iter().copied())
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if let Some(why) = isolated_run_failure(output.status, &stdout) {
-        panic!(
-            "isolated process scenario {why} ({:.1} s in all):\n{stdout}\n{}",
-            started.elapsed().as_secs_f64(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    true
-}
-
-/// Why a fresh instance's run of one test failed, or `None` when it ran that test and passed. Says
-/// how the instance ended (its exit code, or on Unix the signal that stopped it), as an instance can
-/// pass its test and still end badly: in #5186 one ended non-zero after `test result: ok`, with
-/// nothing on standard error, and the message didn't say how.
-#[cfg(not(target_arch = "wasm32"))]
-fn isolated_run_failure(status: std::process::ExitStatus, stdout: &str) -> Option<String> {
-    let mut summaries = stdout.lines().filter(|line| line.starts_with("test result:"));
-    let ran_one = summaries.next().is_some_and(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;"))
-        && summaries.next().is_none();
-    match (status.success(), ran_one) {
-        (true, true) => None,
-        (true, false) => Some("ran no test, or not just the one".to_string()),
-        (false, true) => Some(format!("passed its test, then the instance ended with {status}")),
-        (false, false) => Some(format!("failed: the instance ended with {status}")),
-    }
 }
 
 /// #5186: a fresh instance that passes its test and still ends badly is reported with how it
@@ -3790,22 +3657,6 @@ fn degenerate_geometry_and_deleted_fields() {
     assert_eq!(l.renderer.kind_label(), "Single Symbol");
     s.run("edit.deleteField", &json!({"layer": "Countries", "field": "name"})).unwrap();
     assert!(!s.map().layer_by_name("Countries").unwrap().labels.enabled);
-}
-
-/// A 3-band 8×6 UTM 17N GeoTIFF near 81°W, 42°N, as base64.
-fn utm_tiff_b64() -> String {
-    static ENCODED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ENCODED
-        .get_or_init(|| {
-            use base64::Engine;
-            use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
-            let gt = GeoTransform { origin_x: 497_000.0, origin_y: 4_651_000.0, pixel_width: 500.0, pixel_height: -500.0 };
-            let bands = (0..3).map(|b| (0..48).map(|i| ((i * 5 + b * 40) % 256) as f32).collect()).collect();
-            let r = Raster::new("utm", 8, 6, bands, gt, Crs::from_epsg(32617).unwrap(), None, ColorHint::Rgb { alpha: false }, "UInt8")
-                .unwrap();
-            base64::engine::general_purpose::STANDARD.encode(geotiff::write(&r, 0).unwrap())
-        })
-        .clone()
 }
 
 /// The sample world with a streamed layer active.
@@ -9649,11 +9500,6 @@ fn legend_sizes(s: &mut Session, frame: u32, asked: &crate::render::layout::Lege
     crate::render::layout::legend_sizes_asked_mm(map, at, asked).unwrap()
 }
 
-/// What a legend says about its box since `mark`, its notices only.
-fn legend_said(s: &Session, mark: u64) -> Vec<String> {
-    s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|n| n.starts_with("the legend")).collect()
-}
-
 /// A title that wraps to a legend's box takes the rows' room (#3129): the legend whose box held
 /// its rows under a title of one line says what it loses when its title is made long, as it would
 /// when its rows grew, and says nothing for a title that fits in a line.
@@ -13249,22 +13095,6 @@ fn mobile_package_keeps_hidden_drawing_inputs() {
     );
 }
 
-/// A 40×40 lon/lat DEM near (10°E, 45°N): a hill in the middle, with a wall to its east.
-fn dem_b64() -> String {
-    use base64::Engine;
-    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
-    let gt = GeoTransform { origin_x: 10.0, origin_y: 45.04, pixel_width: 0.001, pixel_height: -0.001 };
-    let z: Vec<f32> = (0..1600)
-        .map(|i| {
-            let (c, r) = ((i % 40) as f32 - 20.0, (i / 40) as f32 - 20.0);
-            let hill = 100.0 * (-(c * c + r * r) / 60.0).exp();
-            if i % 40 == 30 { 400.0 } else { 200.0 + hill }
-        })
-        .collect();
-    let r = Raster::new("dem", 40, 40, vec![z], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
-    base64::engine::general_purpose::STANDARD.encode(geotiff::write(&r, 0).unwrap())
-}
-
 /// The graticule's type and the measured grid's coordinate system (#1042): a type or system given
 /// shows it; no parameters toggle it as before; a system that isn't projected, can't be read, or
 /// is given for another type is refused, naming it; a project keeps them, and one without them
@@ -14300,73 +14130,6 @@ fn a_script_converts_labels_beside_a_layer_a_line_before_it_updated() {
         let mut said: Vec<_> = made.features.rows().map(|row| row.value(text) == rustgis_data::ValueRef::Text("2")).collect();
         said.sort_unstable();
         assert_eq!(said, [false, changed], "{converted}");
-    }
-}
-
-/// A script that slides a label, changes its line and converts the labels takes the annotation made ahead, with the
-/// label where the same commands run one at a time put it: beside the line, on the side it was on the ground.
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn a_script_converts_a_slid_label_whose_line_it_changed() {
-    use rustgis_analysis::control::Control;
-    use rustgis_data::raster::Crs::WebMercator;
-    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType};
-    use rustgis_geom::Coord;
-    let session = || {
-        let mut s = Session::new(Project::default());
-        let mut ds = Dataset::new("Roads", GeometryType::Polyline, vec![Field::new("n", FieldType::Integer)]);
-        for y in [45.0, 45.3] {
-            let line = [10.0, 10.5, 11.0, 11.5].map(|x| Coord::new(x, y)).to_vec();
-            ds.push(Some(Geometry::Line(vec![line])), vec![rustgis_data::Value::Int(1)]);
-        }
-        ds.hold_as(WebMercator, Some(WebMercator)).unwrap();
-        crate::cmd::layer::add_dataset(&mut s, ds);
-        s.run("labels.by", &json!({"layer": "Roads", "text": "n"})).unwrap();
-        s.run("labels.placement", &json!({"layer": "Roads", "position": "curved", "lineOffset": 8})).unwrap();
-        s.run("map.zoomFull", &json!({})).unwrap();
-        s
-    };
-    let made = |s: &Session| {
-        let ds = &s.map().layer_by_name("Roads Annotation").unwrap().dataset;
-        ds.features.to_rows().iter().map(|row| format!("{row:?}")).collect::<Vec<_>>()
-    };
-    let slide = |side: &str| vec![("labels.move", json!({"layer": "Roads", "row": 0, "along": 0.25, "side": side}))];
-    let flip = vec![("select.rows", json!({"layer": "Roads", "rows": [0]})), ("edit.flip", json!({}))];
-    let geometry = vec![("gp.run", json!({"tool": "calculateGeometry", "params": {"input": "Roads"}}))];
-    for side in ["left", "right"] {
-        let mut unchanged = Vec::new();
-        for (what, changes) in [
-            ("nothing", vec![]),
-            ("a flip", flip.clone()),
-            ("its fields", geometry.clone()),
-            ("both", [flip.clone(), geometry.clone()].concat()),
-        ] {
-            let lines = [slide(side), changes, vec![("labels.convert", json!({"layer": "Roads"}))]].concat();
-            let mut apart = session();
-            for (id, p) in &lines {
-                apart.run(id, p).unwrap_or_else(|e| panic!("{what}, {side}, {id}: {e}"));
-            }
-            let mut s = session();
-            let script: String = lines.iter().map(|(id, p)| format!("{id} {p}\n")).collect();
-            let read = crate::cmd::reads::read_ahead(&mut s, "script.run", &json!({"script": script})).unwrap();
-            let read = std::thread::spawn(move || read.run(&Control::new())).join().unwrap().unwrap();
-            crate::cmd::reads::read_land(&mut s, read).unwrap_or_else(|e| panic!("{what}, {side}: {e}"));
-            assert_eq!(made(&s), made(&apart), "{what}, {side}");
-            let place = |s: &Session| s.map().layer_by_name("Roads").unwrap().labels.default.moved.clone();
-            assert_eq!(place(&s), place(&apart), "{what}, {side}");
-            // Where the label is on the ground: the annotation's point, whatever was done to the line.
-            let l = s.map().layer_by_name("Roads Annotation").unwrap();
-            let point = match l.dataset.features.geometry(0).as_deref() {
-                Some(Geometry::Point(c)) => *c,
-                other => panic!("{other:?}"),
-            };
-            unchanged.push((what, point));
-        }
-        let (_, first) = unchanged[0];
-        assert!(first.x > 1e6, "held in metres, as its layer is: {first:?}");
-        for (what, point) in &unchanged {
-            assert!((point.x - first.x).hypot(point.y - first.y) < 1.0, "{side}, {what}: {point:?}, not {first:?}");
-        }
     }
 }
 
@@ -27395,11 +27158,10 @@ fn geocoding_skips_addresses_too_long_for_the_server() {
     assert_eq!(asked.lock().unwrap().len(), 1);
 }
 
-/// Serves `body` with byte ranges (`Range: bytes=a-b` answered 206) until the test ends; returns
-/// the base address and the count of bytes sent.
-pub(crate) fn serve_ranges(body: Vec<u8>) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    serve_file(body, true)
-}
+#[path = "../tests/common/range_server_fixture.rs"]
+mod range_server_fixture;
+pub(crate) use range_server_fixture::serve_ranges;
+use range_server_fixture::{read_request_head, serve_file, serve_gated, serve_refusing_first, serve_refusing_from, serve_with_revision};
 
 /// A large, unselected western tile makes a whole-file read observable.
 fn extract_fixture() -> Vec<u8> {
@@ -27419,150 +27181,6 @@ fn extract_session(mut s: Session, url: &str) -> Session {
     // The requests counted here are only those made by the extract.
     s.run("map.addTiles", &json!({"id":"atlas","name":"Atlas","url":format!("{url}/world.pmtiles")})).unwrap();
     s
-}
-
-/// [`serve_ranges`], or (`ranges` false) a server that ignores `Range` and answers every request
-/// with the whole file.
-fn serve_file(body: Vec<u8>, ranges: bool) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    serve_gated(body, ranges, None)
-}
-
-/// [`serve_ranges`] refusing the first `n` requests with a 503 and `Retry-After: 1` (a server
-/// busy for a moment), answering the rest.
-fn serve_refusing_first(body: Vec<u8>, n: usize) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    serve_with(body, true, None, n, 0)
-}
-
-/// [`serve_ranges`], answering the first `n - 1` requests (a file's header) and refusing the rest
-/// with a 500: a file whose header reads but whose tiles can't be.
-fn serve_refusing_from(body: Vec<u8>, n: usize) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    serve_with(body, true, None, 0, n)
-}
-
-/// [`serve_file`] holding every answer until `gate` is set (a request still under way, for as long
-/// as a test needs).
-fn serve_gated(
-    body: Vec<u8>,
-    ranges: bool,
-    gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    serve_with(body, ranges, gate, 0, 0)
-}
-
-/// Reads a whole request head (up to the blank line) into `buf` and returns its length. One
-/// `read` can return only the first TCP segment, with the `Range` header still on its way, which
-/// answered a ranged request with the whole file. `after_read` is told how many bytes each `read`
-/// took, so a test can tell when a fragment has been consumed.
-fn read_request_head(s: &mut impl std::io::Read, buf: &mut [u8], mut after_read: impl FnMut(usize)) -> usize {
-    let mut read = 0;
-    while read < buf.len() && !buf[..read].windows(4).any(|w| w == b"\r\n\r\n") {
-        match s.read(&mut buf[read..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                read += n;
-                after_read(read);
-            }
-        }
-    }
-    read
-}
-
-/// [`serve_gated`], refusing the first `refuse` requests (see [`serve_refusing_first`]), and every
-/// request from the `refuse_from`th on (see [`serve_refusing_from`]; 0 for none).
-fn serve_with(
-    body: Vec<u8>,
-    ranges: bool,
-    gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    refuse: usize,
-    refuse_from: usize,
-) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    serve_with_revision(body, ranges, gate, refuse, refuse_from, None)
-}
-
-// A replacement keeps the same request/Range handling as the other HTTP fixtures.
-fn serve_with_revision(
-    body: Vec<u8>,
-    ranges: bool,
-    gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    refuse: usize,
-    refuse_from: usize,
-    revision: Option<std::sync::Arc<std::sync::Mutex<(Vec<u8>, String)>>>,
-) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-    use std::io::Write;
-    let refusals = std::sync::Arc::new(std::sync::Mutex::new(refuse));
-    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let count = sent.clone();
-    let body = std::sync::Arc::new(body);
-    std::thread::spawn(move || {
-        // Each connection on its own thread: a layer read in place asks for its tiles together,
-        // and answering them one by one would hold a fetch worker for each while the others wait
-        // (the fetch workers are shared by every test in the process).
-        for stream in listener.incoming() {
-            let Ok(mut s) = stream else { continue };
-            let (body, count, gate, refusals, seen, revision) =
-                (body.clone(), count.clone(), gate.clone(), refusals.clone(), seen.clone(), revision.clone());
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 8192];
-                let read = read_request_head(&mut s, &mut buf, |_| {});
-                // Refused from the `refuse_from`th request on: a file whose tiles can't be read.
-                let nth = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                if refuse_from > 0 && nth >= refuse_from {
-                    let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                    return;
-                }
-                // Refused while there are refusals left: busy, ask again in a second.
-                let refused = {
-                    let mut left = refusals.lock().unwrap();
-                    let refused = *left > 0;
-                    *left = left.saturating_sub(1);
-                    refused
-                };
-                if refused {
-                    let _ = s
-                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                    return;
-                }
-                if let Some(g) = &gate {
-                    let start = std::time::Instant::now();
-                    while !g.load(std::sync::atomic::Ordering::Relaxed) && start.elapsed() < std::time::Duration::from_secs(60) {
-                        std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: hold fixture replies until the release flag is set
-                    }
-                }
-                let replacement = revision.as_ref().map(|r| r.lock().unwrap().clone());
-                let (body, validator) = match &replacement {
-                    Some((bytes, validator)) => (bytes.as_slice(), validator.as_str()),
-                    None => (body.as_slice(), ""),
-                };
-                let req = String::from_utf8_lossy(&buf[..read]).to_ascii_lowercase();
-                // A HEAD request is answered with the length alone.
-                if req.starts_with("head ") {
-                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-                    return;
-                }
-                let range = req.lines().filter(|_| ranges).find_map(|l| l.strip_prefix("range: bytes=")).and_then(|r| {
-                    let (a, b) = r.trim().split_once('-')?;
-                    // A suffix (`-n`): the last n bytes.
-                    if a.is_empty() {
-                        let n = b.parse::<usize>().ok()?.min(body.len());
-                        return Some((body.len() - n, body.len().saturating_sub(1)));
-                    }
-                    Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))
-                });
-                let (status, part) = match range {
-                    Some((a, b)) if a < body.len() => ("206 Partial Content", &body[a..=b.min(body.len() - 1)]),
-                    Some(_) => ("416 Range Not Satisfiable", &body[..0]),
-                    None => ("200 OK", body),
-                };
-                count.fetch_add(part.len(), std::sync::atomic::Ordering::Relaxed);
-                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{validator}Connection: close\r\n\r\n", part.len());
-                let _ = s.write_all(part);
-            });
-        }
-    });
-    (format!("http://{addr}"), sent)
 }
 
 /// One answer must never combine a cached header/tile with a replaced remote object.
@@ -30185,29 +29803,9 @@ fn a_palette_without_its_table_says_so_when_its_pixels_land() {
     }
 }
 
-/// Draws the map as the app does each frame (the view over the example files), until `landed`
-/// or 20 seconds, then a few frames more: what lands is said on the frame it lands, and never again.
-/// A cloud-optimised GeoTIFF tile layer shown asks for its header, as drawing its tiles does.
-fn draw_until(s: &mut Session, landed: impl Fn(&Session) -> bool) {
-    use std::time::Duration;
-    let view = rustgis_geom::Extent::new(10.0, 45.0, 11.0, 46.0);
-    let draw = |s: &mut Session| {
-        crate::render::rustgis_tiles::cache::wait(Duration::from_millis(50));
-        s.read_in_place_again();
-        s.map_mut().sync_sources(&view, 1000.0, false);
-        for t in s.map().tiles.iter().filter(|t| t.draws() && t.opacity > 0.0 && t.kind == rustgis_map::tiles::TileKind::Cog) {
-            let _ = crate::render::rustgis_tiles::cog::info(&t.url);
-        }
-        s.notice_landed_rasters();
-    };
-    let start = std::time::Instant::now();
-    while !landed(s) && start.elapsed() < Duration::from_secs(20) {
-        draw(s);
-    }
-    for _ in 0..3 {
-        draw(s);
-    }
-}
+#[path = "../tests/common/scaled_raster_fixture.rs"]
+mod scaled_raster_fixture;
+use scaled_raster_fixture::{draw_until, scaled_tiff};
 
 /// A cloud-optimised GeoTIFF with losses in its header, added without waiting before its header is
 /// in (the browser, where nothing may wait), says them once its pixels land as the map draws: once,
@@ -30291,22 +29889,6 @@ fn a_cog_tile_layer_added_before_its_header_is_in_says_its_losses_once_it_lands(
         draw_until(&mut t, landed);
         check(cube(&t, mark));
     }
-}
-
-/// A 2 × 2 GeoTIFF of `values` near 43° W, 21° S (no-data -9999) in `dir`, named `name`, with a
-/// `.aux.xml` sidecar giving band 1 a scale of 0.1, as WaPOR's files give theirs (#3882).
-fn scaled_tiff(dir: &std::path::Path, name: &str, values: [f32; 4]) -> std::path::PathBuf {
-    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
-    let gt = GeoTransform { origin_x: -43.0, origin_y: -20.7, pixel_width: 0.1, pixel_height: -0.1 };
-    let r = Raster::new(name, 2, 2, vec![values.to_vec()], gt, Crs::LonLat, Some(-9999.0), ColorHint::Gray, "Int16").unwrap();
-    let path = dir.join(format!("{name}.tif"));
-    std::fs::write(&path, geotiff::write(&r, 0).unwrap()).unwrap();
-    std::fs::write(
-        dir.join(format!("{name}.tif.aux.xml")),
-        r#"<PAMDataset><PAMRasterBand band="1"><Scale>0.1</Scale></PAMRasterBand></PAMDataset>"#,
-    )
-    .unwrap();
-    path
 }
 
 /// A folder of its own for one #3882 test's files, removed when it goes, whether the test passed.
@@ -37501,7 +37083,6 @@ mod ogc_dataset;
 
 mod qgis_import_ahead;
 mod qgis_layouts;
-mod qgis_services;
 
 #[path = "../../../tests/support/esripbf.rs"]
 mod esripbf_answers;
@@ -51338,8 +50919,6 @@ fn bundled_ca_roots_are_said_once_a_session() {
 #[cfg(not(target_arch = "wasm32"))]
 mod archive_render_revision;
 
-mod value_edit_copies;
-
 /// `gp.threads` sets the shared count every place that starts threads for CPU work takes (#1562),
 /// says it, the default's and the cores, refuses what it can't take, and `null` goes back to the
 /// default. No undo step and no change to the project: it is the process's, not the project's.
@@ -51970,6 +51549,124 @@ fn a_stac_search_read_on_its_thread_opens_a_remembered_login() {
             assert!(asked.lock().unwrap().iter().all(|(_, sent)| !sent) && !asked.lock().unwrap().is_empty(), "{asked:?}");
         }
     }
+}
+
+/// The other commands read on a thread open a remembered login as they are asked too: each asks
+/// its server with it, as it does run directly (#6425).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn service_and_cube_reads_on_their_thread_open_a_remembered_login() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    const KEY: &str = "RGSYNTH_read_ahead_6425";
+    let (base, asked) = serve_stac_items_behind_a_key(&["a"], Some(KEY), "");
+    let store: std::sync::Arc<dyn rustgis_data::secrets::SecretStore> = std::sync::Arc::new(rustgis_data::secrets::MemorySecrets::new());
+    let mut first = Session::new(Project::default());
+    first.database_logins.set_store(Some(store.clone()));
+    let new = json!({"kind": "stac", "name": "Saved", "address": base, "auth": "header", "keyName": "X-Key"});
+    let connection = first.run("connection.new", &new).unwrap()["id"].as_str().unwrap().to_string();
+    first.run("connection.login", &json!({"id": connection, "apiKey": KEY, "remember": true, "allowInsecure": true})).unwrap();
+    let url = format!("{base}/a.json");
+    let cube = json!({"url": url, "collection": "c", "asset": "data", "bbox": [0, 0, 1, 1], "start": "2025-01-01", "end": "2025-01-02"});
+    for (command, mut q) in [
+        ("service.layers", json!({"url": url, "type": "wms"})),
+        ("service.add", json!({"url": url, "type": "wms", "layer": "a"})),
+        ("stac.addCube", cube.clone()),
+        ("cube.trend", cube.clone()),
+        ("cube.reduce", {
+            let mut q = cube;
+            q["stat"] = json!("mean");
+            q
+        }),
+    ] {
+        // cube.trend and cube.reduce declare no `connection`.
+        for named in [false, true] {
+            if named && command.starts_with("cube.") {
+                continue;
+            }
+            if named {
+                q["connection"] = json!(connection);
+            }
+            let mut s = Session::new(Project::default());
+            s.database_logins.set_store(Some(store.clone()));
+            s.connections.connections = first.connections.connections.clone();
+            asked.lock().unwrap().clear();
+            let read = read_ahead(&mut s, command, &q).and_then(|read| read.run(&Control::new()));
+            // The server's answer isn't what these commands expect: only how it was asked counts.
+            if let Err(why) = read.and_then(|read| read_land(&mut s, read)) {
+                // A wrong key would be answered 401: the log records only that one was sent.
+                assert!(!why.contains("account changed") && !why.contains("401") && !why.contains(KEY), "{command}, named {named}: {why}");
+            }
+            let asked = asked.lock().unwrap();
+            assert!(!asked.is_empty() && asked.iter().all(|(_, sent)| *sent), "{command}, named {named}: {asked:?}");
+        }
+    }
+}
+
+/// A trend or summary of the map's own layers opens no web login, whatever `collection` and `url`
+/// come with them: `layers` comes first, as when it is worked out (#6425).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_cube_of_layers_leaves_a_remembered_login_unopened() {
+    let store: std::sync::Arc<dyn rustgis_data::secrets::SecretStore> = std::sync::Arc::new(rustgis_data::secrets::MemorySecrets::new());
+    let mut first = Session::new(Project::default());
+    first.database_logins.set_store(Some(store.clone()));
+    let new = json!({"kind": "stac", "name": "Saved", "address": "http://127.0.0.1:9", "auth": "header", "keyName": "X-Key"});
+    let connection = first.run("connection.new", &new).unwrap()["id"].as_str().unwrap().to_string();
+    let login = json!({"id": connection, "apiKey": "RGSYNTH_layers_6425", "remember": true, "allowInsecure": true});
+    first.run("connection.login", &login).unwrap();
+    for command in ["cube.trend", "cube.reduce"] {
+        let mut s = Session::new(Project::default());
+        s.database_logins.set_store(Some(store.clone()));
+        s.connections.connections = first.connections.connections.clone();
+        let q = json!({"layers": [], "collection": "c", "url": "http://127.0.0.1:9/a.json", "stat": "mean"});
+        assert!(s.run(command, &q).is_err(), "{command}: no layers make no cube");
+        assert!(!crate::service_logins::logged_in(&s, &s.connections.connections[0]), "{command}");
+    }
+}
+
+/// A `service.add` refused for its mask opens no remembered login first (#2530, #6425).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refused_mask_leaves_a_remembered_login_unopened() {
+    let store: std::sync::Arc<dyn rustgis_data::secrets::SecretStore> = std::sync::Arc::new(rustgis_data::secrets::MemorySecrets::new());
+    let mut first = Session::new(Project::default());
+    first.database_logins.set_store(Some(store.clone()));
+    let new = json!({"kind": "stac", "name": "Saved", "address": "http://127.0.0.1:9", "auth": "header", "keyName": "X-Key"});
+    let connection = first.run("connection.new", &new).unwrap()["id"].as_str().unwrap().to_string();
+    let login = json!({"id": connection, "apiKey": "RGSYNTH_mask_6425", "remember": true, "allowInsecure": true});
+    first.run("connection.login", &login).unwrap();
+    let mut s = world();
+    s.database_logins.set_store(Some(store.clone()));
+    s.connections.connections = first.connections.connections.clone();
+    let q = json!({"url": "http://127.0.0.1:9/wfs", "type": "wfs", "layer": "a", "mask": "Countries"});
+    let why = s.run("service.add", &q).unwrap_err();
+    assert!(why.contains("mask is only supported"), "{why}");
+    assert!(!crate::service_logins::logged_in(&s, &s.connections.connections[0]));
+}
+
+/// `cube.open` of a STAC entry read on a thread opens a remembered login as it is asked too
+/// (#6425). Cancelled before it runs: the entry's API is a public one, which no test asks.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_cube_opened_on_its_thread_opens_a_remembered_login() {
+    use crate::cmd::reads::read_ahead;
+    let store: std::sync::Arc<dyn rustgis_data::secrets::SecretStore> = std::sync::Arc::new(rustgis_data::secrets::MemorySecrets::new());
+    let mut first = Session::new(Project::default());
+    first.database_logins.set_store(Some(store.clone()));
+    let catalog = first.run("cube.catalog", &json!({})).unwrap();
+    let entry = catalog["cubes"].as_array().unwrap().iter().find(|e| e["id"] == "bdc-mod13q1-ndvi").unwrap().clone();
+    let new = json!({"kind": "stac", "name": "Saved", "address": entry["url"], "auth": "header", "keyName": "X-Key"});
+    let connection = first.run("connection.new", &new).unwrap()["id"].as_str().unwrap().to_string();
+    first.run("connection.login", &json!({"id": connection, "apiKey": "RGSYNTH_cube_open_6425", "remember": true})).unwrap();
+    let mut s = Session::new(Project::default());
+    s.database_logins.set_store(Some(store.clone()));
+    s.connections.connections = first.connections.connections.clone();
+    let stop = rustgis_analysis::control::Control::new();
+    stop.cancel();
+    let read = read_ahead(&mut s, "cube.open", &json!({"id": entry["id"], "bbox": [-50, -10, -49, -9]}));
+    let why = read.and_then(|read| read.run(&stop)).err().expect("a cancelled read ran");
+    assert!(!why.contains("account changed") && crate::service_logins::logged_in(&s, &s.connections.connections[0]), "{why}");
 }
 
 /// A STAC search limited to a shape (`intersects`, from GeoJSON or the selected features, widened

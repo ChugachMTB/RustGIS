@@ -12,6 +12,8 @@ pub mod arcgis;
 mod client_pool;
 pub mod credentials;
 #[cfg(not(target_arch = "wasm32"))]
+mod db_rows;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod duckdb;
 pub mod edits;
 #[cfg(not(target_arch = "wasm32"))]
@@ -42,7 +44,11 @@ pub mod read_budget;
 pub mod remote;
 pub mod sdefile;
 #[cfg(not(target_arch = "wasm32"))]
+mod server_table;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod shp;
+#[cfg(not(target_arch = "wasm32"))]
+mod spatial_window;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sqlserver;
 

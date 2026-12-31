@@ -536,6 +536,12 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, data_upload: b
                 .push((rustgis_ui_egui::tl!("Shortcut file exceeds the size limit.").into(), true));
             continue;
         }
+        if mark.is_empty()
+            && let Some(text) = rustgis_ui_egui::setup_file_too_large(&name, size)
+        {
+            notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
+            continue;
+        }
         if mark.starts_with(rustgis_ui_egui::GCP_PICK) && size > rustgis_ui_egui::GCP_FILE_MAX_BYTES as f64 {
             let text = rustgis_ui_egui::gcp_file_too_large(&name);
             notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
@@ -794,8 +800,8 @@ async fn fetch_reached(
                 let request = arcgis.as_deref().unwrap_or(login_url);
                 // URL parsing in a browser can normalize a numeric or escaped hostname. Judge
                 // that actual destination against the already checked, prepared address.
-                let normalized = web_sys::Url::new(request).map_err(|_| "not a valid request address")?;
-                address::check_reach(&normalized.href(), ceiling)?;
+                let normalized = web_sys::Url::new(request).map_err(|_| "not a valid request address")?.href();
+                address::check_reach(&normalized, ceiling)?;
                 let others = prepared.signed || arcgis.is_some() || login.is_some() || copernicus.is_some();
                 let authenticated = others || earthdata.is_some();
                 let redirects = crate::request::redirects_for(earthdata.is_some(), others, url);
@@ -851,14 +857,19 @@ async fn fetch_reached(
                 // it goes to Harmony, whose redirect is followed and its landing address checked
                 // below (`redirects_for`).
                 init.set_redirect(redirect_mode(redirects));
-                // A credential-bearing address goes nowhere else: no referrer from it, no cookies with it.
-                // An anonymous request sends no cookies either.
+                // Anonymous requests and those carrying a login omit cookies. OSM requires a
+                // referrer for public tiles (#6306). Send only the origin, never the page path or query.
                 if arcgis.is_some() || login.is_some() || token.is_some() || prepared.anonymous {
-                    init.set_referrer_policy(web_sys::ReferrerPolicy::NoReferrer);
+                    let policy = if crate::request::public_osm_tile_origin(&normalized, prepared.anonymous, authenticated) {
+                        web_sys::ReferrerPolicy::Origin
+                    } else {
+                        web_sys::ReferrerPolicy::NoReferrer
+                    };
+                    init.set_referrer_policy(policy);
                     init.set_credentials(web_sys::RequestCredentials::Omit);
                 }
                 let follows = redirects == crate::request::Redirects::Follow;
-                Ok((window, normalized.href(), init, abort, range, tail, max, destination, bound.to_string(), authenticated, follows, !bare && login.is_none()))
+                Ok((window, normalized, init, abort, range, tail, max, destination, bound.to_string(), authenticated, follows, !bare && login.is_none()))
             },
             |(window, request, init, abort, range, tail, max, url, bound, authenticated, follows, carries)| {
                 (window.fetch_with_str_and_init(&request, &init), abort, range, tail, max, url, bound, authenticated, follows, carries)
@@ -1663,6 +1674,8 @@ fn services(
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Colour ramps"), crate::picker::RAMP_EXTS)
             } else if purpose == "layout" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("RustGIS layout"), crate::picker::LAYOUT_EXTS)
+            } else if purpose == "setup" {
+                rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("RustGIS setup"), crate::picker::SETUP_EXTS)
             } else if purpose == "plugin" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("RustGIS plugin"), crate::picker::PLUGIN_EXTS)
             } else if delimited.is_some() {

@@ -14,8 +14,10 @@
 //! What a server sends is hostile input: geometry is decoded by [`wkb`], reads are bounded by
 //! `LIMIT`, and statements time out.
 
+use super::db_rows::{self, Decoded, EXACT_COUNT_BELOW, Probe, TableName, geometry_type};
 use super::pg_where::{self, Dialect, Kind};
-use super::{Batch, Family, FeatureSource, Narrowed, Reproject, Request, SourceInfo, clamp_limit, stride};
+use super::server_table::ServerTable;
+use super::{Batch, Family, FeatureSource, Narrowed, Reproject, Request, SourceInfo, stride};
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, wkb};
 use mysql::prelude::Queryable;
 use rustgis_geom::Extent;
@@ -31,9 +33,6 @@ const PROBE_TIMEOUT: u64 = 10;
 
 /// How long connecting may take, when the connection doesn't say.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Tables with an estimated row count above this aren't counted exactly when opened.
-const EXACT_COUNT_BELOW: u64 = 2_000_000;
 
 /// The rows read to measure a table's extent when it opens (an evenly spread sample of a larger
 /// table): MySQL has no extent aggregate, and its envelopes fail on geographic coordinates.
@@ -614,22 +613,19 @@ pub struct Table {
 }
 
 impl Table {
+    fn parts(&self) -> TableName<'_> {
+        TableName { schema: &self.schema, table: &self.name, column: &self.column, current: self.current, several: self.several }
+    }
+
     /// Its name: with its schema unless that is the connection's, and `:column` when it has
     /// several.
     pub fn label(&self) -> String {
-        let base = if self.current { self.name.clone() } else { format!("{}.{}", self.schema, self.name) };
-        if self.several { format!("{base}:{}", self.column) } else { base }
+        self.parts().label()
     }
 
     /// Whether `name` (`table`, `schema.table`, either with `:column`, any case) names it.
     pub fn is_named(&self, name: &str) -> bool {
-        let (table, column) = match name.rsplit_once(':') {
-            Some((t, c)) => (t, Some(c)),
-            None => (name, None),
-        };
-        let full = format!("{}.{}", self.schema, self.name);
-        let table_ok = table.eq_ignore_ascii_case(&self.name) || table.eq_ignore_ascii_case(&full);
-        table_ok && column.is_none_or(|c| c.eq_ignore_ascii_case(&self.column))
+        self.parts().is_named(name)
     }
 
     fn sql_from(&self) -> String {
@@ -650,15 +646,6 @@ fn family_of(kind: &str) -> Option<Family> {
         "linestring" => Some(Family::Lines),
         "polygon" => Some(Family::Polygons),
         _ => None,
-    }
-}
-
-fn geometry_type(f: Option<Family>) -> GeometryType {
-    match f {
-        Some(Family::Points) => GeometryType::Point,
-        Some(Family::Lines) => GeometryType::Polyline,
-        Some(Family::Polygons) => GeometryType::Polygon,
-        None => GeometryType::None,
     }
 }
 
@@ -762,12 +749,7 @@ pub fn tables(conn: &Conn) -> Result<Vec<Table>> {
 
 /// The table named `name` (`table`, `schema.table`, `…:column`).
 pub fn find_table(conn: &Conn, name: &str) -> Result<Table> {
-    let all = tables(conn)?;
-    all.iter()
-        .find(|t| t.label().eq_ignore_ascii_case(name))
-        .or_else(|| all.iter().find(|t| t.is_named(name)))
-        .cloned()
-        .ok_or_else(|| DataError::Format(format!("no table '{name}' with a geometry column")))
+    db_rows::find(&tables(conn)?, name, Table::parts)
 }
 
 /// The geometry families a table holds: its column type's, or for a `geometry` column those its
@@ -786,20 +768,9 @@ pub fn families(conn: &Conn, table: &Table) -> Result<Vec<Family>> {
         r => r.map(Some),
     })?;
     let Some(rows) = rows else {
-        return Ok(vec![Family::Points, Family::Lines, Family::Polygons]);
+        return Ok(Family::ALL.to_vec());
     };
-    let mut out: Vec<Family> = rows
-        .iter()
-        .filter_map(|r| match int_of(at(r, 0))? {
-            0 => Some(Family::Points),
-            1 => Some(Family::Lines),
-            2 => Some(Family::Polygons),
-            _ => None,
-        })
-        .collect();
-    out.sort_by_key(|f| *f as u8);
-    out.dedup();
-    Ok(out)
+    Ok(db_rows::families(rows.iter().filter_map(|r| int_of(at(r, 0)))))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1017,11 +988,11 @@ impl MysqlSource {
         select.extend(casts);
 
         let family = family.or(table.declared_family());
-        let mut src = MysqlSource {
+        let src = MysqlSource {
             info: SourceInfo {
                 name: table.label(),
                 format: if server.mariadb { "MariaDB" } else { "MySQL" },
-                geometry_type: geometry_type(family),
+                geometry_type: family.map_or(GeometryType::None, geometry_type),
                 fields,
                 extent: Extent::EMPTY,
                 count: None,
@@ -1045,18 +1016,29 @@ impl MysqlSource {
             columns,
             pushed: None,
         };
-        src.info.indexed = src.has_index();
-        let estimate = src.row_estimate();
-        src.info.count = src.count_rows(estimate);
-        src.check_other_srid(estimate);
-        if src.info.count != Some(0) {
-            src.info.extent = src.measure();
-            if src.info.extent.is_empty() {
-                src.info.notes.push("the table's extent couldn't be measured in time: zooming to the layer does nothing");
-            }
-        }
-        crate::progress::check()?;
-        Ok(src)
+        src.finish_open()
+    }
+}
+
+impl ServerTable for MysqlSource {
+    const PROBE_SECONDS: u64 = PROBE_TIMEOUT;
+    const SAMPLE_ROWS: usize = EXTENT_SAMPLE;
+
+    fn metadata(&mut self) -> &mut SourceInfo {
+        &mut self.info
+    }
+
+    fn projection(&self) -> &Reproject {
+        &self.reproject
+    }
+
+    fn window(&self, req: &Request) -> Result<Option<String>> {
+        native_window(req, self.info.extent, &self.reproject)
+    }
+
+    fn inspect_rows(&mut self, estimate: Option<u64>) {
+        self.info.count = self.count_rows(estimate);
+        self.check_other_srid(estimate);
     }
 
     /// The table's spatial index on the column, if it has one (a view has none of its own).
@@ -1090,6 +1072,12 @@ impl MysqlSource {
             .flatten()
     }
 
+    fn sample(&self, req: &Request, limit: usize, window: Option<&str>, timeout: Option<u64>) -> Result<Batch> {
+        self.fetch_sample(req, limit, window, timeout)
+    }
+}
+
+impl MysqlSource {
     /// Counts rows omitted only because an unconstrained column carries another SRID. Large tables
     /// (at or above [`EXACT_COUNT_BELOW`]) and tables whose row count already timed out skip the
     /// scan and say only that rows in another SRID are left out; a completed zero is silent.
@@ -1097,15 +1085,12 @@ impl MysqlSource {
         if self.constrained || self.raw_srid == 0 {
             return;
         }
-        let srid = i64::from(self.raw_srid);
-        if estimate.is_some_and(|n| n >= EXACT_COUNT_BELOW) {
-            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::LargeTable));
-            return;
+        if let Some(note) = db_rows::other_srid(i64::from(self.raw_srid), estimate, self.info.count, PROBE_TIMEOUT, || self.probe_srid()) {
+            self.info.notes.push(note);
         }
-        if self.info.count.is_none() {
-            self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount));
-            return;
-        }
+    }
+
+    fn probe_srid(&self) -> Result<Probe> {
         let g = ident(&self.table.column);
         let mut filter = format!("{g} IS NOT NULL AND ST_SRID({g}) <> {}", self.raw_srid);
         if let Some(f) = self.family.filter(|_| self.table.declared_family().is_none()) {
@@ -1121,22 +1106,11 @@ impl MysqlSource {
             Err(e) if Server::timed_out(&e) => Ok(None),
             result => result.map(Some),
         });
-        match probe {
-            Ok(Some(Some(Some(rows)))) => {
-                if let Some(note) = super::other_srid_note(srid, rows) {
-                    self.info.notes.push(note);
-                }
-            }
-            Ok(Some(_)) => {
-                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::NoCount));
-            }
-            Ok(None) => {
-                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::TimedOut(PROBE_TIMEOUT)));
-            }
-            Err(e) => {
-                self.info.notes.push(super::other_srid_unchecked_note(srid, super::OtherSridUnchecked::Error(&e.to_string())));
-            }
-        }
+        Ok(match probe? {
+            Some(Some(Some(rows))) => Probe::Count(rows),
+            Some(_) => Probe::NoCount,
+            None => Probe::TimedOut,
+        })
     }
 
     /// The rows with a geometry (of the family read), exactly unless the table is large.
@@ -1151,21 +1125,6 @@ impl MysqlSource {
                 self.conn.with(|c| c.query_first::<Option<u64>, _>(sql.as_str())).ok().flatten().flatten()
             }
         }
-    }
-
-    /// The table's extent in longitude/latitude, from an evenly spread sample of its rows (all of
-    /// them for a table that isn't large).
-    fn measure(&self) -> Extent {
-        let Ok(b) = self.read_within(&Request { extent: None, limit: EXTENT_SAMPLE, own: None }, Some(PROBE_TIMEOUT)) else {
-            return Extent::EMPTY;
-        };
-        // Read in the table's own system: each placed in longitude/latitude, vertex by vertex.
-        b.features
-            .into_iter()
-            .filter_map(|f| f.geometry)
-            .filter_map(|g| self.reproject.read(g))
-            .filter_map(|p| p.lonlat)
-            .fold(Extent::EMPTY, |e, l| e.union(&l))
     }
 
     /// The `WHERE` condition: a geometry, of the family read, in `window` (a polygon's text from
@@ -1206,8 +1165,7 @@ impl MysqlSource {
     /// and the fields, in the order of the select, with the geometry's box in longitude/latitude
     /// (`None` for one with no place there, [`Reproject::read`]). `None` without an id or a
     /// geometry RustGIS reads. A value of a date field that isn't a date RustGIS holds is null, counted in `unread` ([`Batch::unread_dates`]).
-    /// Last, whether the geometry kept only some of its parts ([`wkb::decode_parts`]).
-    fn row_feature(&self, r: &mysql::Row, unread: &mut Vec<usize>) -> Option<(Feature, Option<Extent>, bool)> {
+    fn row_feature(&self, r: &mysql::Row, unread: &mut Vec<usize>) -> Option<Decoded> {
         let id = id_of(at(r, 0))?;
         let (geometry, part) = wkb::decode_parts(cell_wkb(at(r, 1))?)?;
         let super::Placed { geometry, lonlat } = self.reproject.read(geometry)?;
@@ -1230,76 +1188,30 @@ impl MysqlSource {
             })
             .collect();
         // A negative key keeps its bits: still one id per row, and the same on every read.
-        Some((Feature::new(id, Some(geometry), attrs), lonlat, part))
+        Some(Decoded { feature: Feature::new(id, Some(geometry), attrs), lonlat, part, infinite: false })
     }
 }
 
 /// A request's native query polygon, or no predicate for an intentional whole-table read.
 /// Refuse a box the projection cannot bound before considering the whole-table shortcut.
 fn native_window(req: &Request, all: Extent, reproject: &Reproject) -> Result<Option<String>> {
-    let Some(e) = req.extent else { return Ok(None) };
-    let native = reproject.database_extent(&e)?;
-    // The table extent can be sampled; retain the existing shortcut for a view containing it.
-    if !all.is_empty() && e.min_x <= all.min_x && e.min_y <= all.min_y && e.max_x >= all.max_x && e.max_y >= all.max_y {
-        return Ok(None);
-    }
+    let Some(native) = super::spatial_window::native_extent(req, all, reproject)? else { return Ok(None) };
     Ok(box_text(&native, reproject.is_lonlat()))
 }
 
-/// A box in a column's coordinates as a polygon's text, only finite numbers (it goes into the SQL
-/// as a literal; `lonlat`: geographic, held in range and kept from MySQL's geodesic edges);
-/// `None` for an empty or unbounded one.
-fn box_text(n: &Extent, lonlat: bool) -> Option<String> {
-    if n.is_empty() || ![n.min_x, n.min_y, n.max_x, n.max_y].iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    // MySQL takes a geographic polygon's edges as geodesics, which leave a parallel toward
-    // its pole, into the box on one side: a point every 10 degrees keeps them within a
-    // tenth of a degree (the sagitta, at most Δλ²/16 radians), and the box is padded by
-    // that. (A point every degree is ten times slower to query.)
-    let steps = if lonlat { ((n.width() / 10.0).ceil() as usize).clamp(1, 36) } else { 1 };
-    let pad = if lonlat { (n.width() / steps as f64).to_radians().powi(2).to_degrees() / 16.0 } else { 0.0 };
-    // Geographic coordinates out of range fail on MySQL.
-    let (a, b, c, d) = if lonlat {
-        (n.min_x.max(-180.0), (n.min_y - pad).max(-90.0), n.max_x.min(180.0), (n.max_y + pad).min(90.0))
-    } else {
-        (n.min_x, n.min_y, n.max_x, n.max_y)
-    };
-    // A box clamped to nothing (wholly past ±180°) has no ring; one of no width or height is
-    // given a little, so its ring is a polygon.
-    if a > c || b > d {
-        return None;
-    }
-    let (c, d) = (if c > a { c } else { a + 1e-9 }, if d > b { d } else { b + 1e-9 });
-    let x = |i: usize| a + (c - a) * i as f64 / steps as f64;
-    let mut ring: Vec<String> = (0..=steps).map(|i| format!("{} {b}", x(i))).collect();
-    ring.extend((0..=steps).map(|i| format!("{} {d}", x(steps - i))));
-    ring.push(format!("{a} {b}"));
-    Some(format!("POLYGON(({}))", ring.join(", ")))
+fn box_text(n: &Extent, geographic: bool) -> Option<String> {
+    use super::spatial_window::{Bounds, polygon};
+    polygon(n, if geographic { Bounds::MysqlGeographic } else { Bounds::Planar })
 }
 
 impl MysqlSource {
-    /// Reads what a request asks for, each statement timing out after `timeout` seconds when
-    /// given (else the session's). Refuses unbounded views before sampling on the server.
-    fn read_within(&self, req: &Request, timeout: Option<u64>) -> Result<Batch> {
+    fn fetch_sample(&self, req: &Request, limit: usize, window: Option<&str>, timeout: Option<u64>) -> Result<Batch> {
+        let mut out = Batch::default();
         let timed = |sql: String| match timeout {
             Some(secs) => self.conn.server.timed(&sql, secs),
             None => sql,
         };
-        let limit = clamp_limit(req.limit);
-        let mut out = Batch::default();
-        // A geographic table has nothing past ±180°/±90° (a view panned off the world).
-        if self.reproject.is_lonlat()
-            && let Some(e) = req.extent
-            && !e.intersects(&Extent::new(-180.0, -90.0, 180.0, 90.0))
-        {
-            return Ok(out);
-        }
-        let window = native_window(req, self.info.extent, &self.reproject)?;
-        if limit == 0 {
-            return Ok(out);
-        }
-        let filter = self.filter(window.as_deref());
+        let filter = self.filter(window);
         let from = self.table.sql_from();
         let cols: Vec<String> = self.select.iter().enumerate().map(|(i, e)| format!("{e} AS c{i}")).collect();
         // A sample keeps every `step`-th row, numbered on the server, so only those are converted
@@ -1362,17 +1274,7 @@ impl MysqlSource {
     /// counted in `out` when it is kept. Returns whether its shape kept only some of its parts.
     fn kept(&self, r: &mysql::Row, req: &Request, out: &mut Batch) -> Option<(Feature, bool)> {
         let mut unread = Vec::new();
-        let Some((f, lonlat, part)) = self.row_feature(r, &mut unread) else {
-            out.skipped += 1;
-            return None;
-        };
-        // The index matched the request's box in the table's coordinates, which holds more
-        // than the request when they are projected: placed in longitude/latitude to compare.
-        if !Reproject::within(lonlat.as_ref(), req.extent.as_ref()) {
-            return None;
-        }
-        super::add_unread_dates(&mut out.unread_dates, &unread);
-        Some((f, part))
+        db_rows::kept(self.row_feature(r, &mut unread), &unread, req, out)
     }
 
     /// The statement a walk reads: every row matching `filter`, numbered as a complete read
