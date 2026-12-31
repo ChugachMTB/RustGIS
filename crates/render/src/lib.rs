@@ -3396,6 +3396,9 @@ struct Gathered {
     merges: std::collections::HashMap<u32, ObstacleMerge>,
     /// The samples a tilted view's bands walked of their lines so far (`MAX_LINE_SAMPLES`).
     line_samples: usize,
+    /// The place on its line of each label slid along it (by layer, feature and class), in the map's units: found
+    /// once for all the bands, as it takes a walk of the whole line.
+    slid: std::collections::HashMap<(u32, u64, usize), Option<Coord>>,
 }
 
 impl From<Vec<Candidate>> for Gathered {
@@ -4539,7 +4542,7 @@ fn gpu_turned(
 /// text and where they land, to a few points. Extruded
 /// features' labels go up onto their roofs, and on terrain every label onto the ground's relief.
 fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, ground: Option<&terrain::Ground>) -> Placement {
-    let Gathered { mut candidates, mut obstacles, raised, merges: _, line_samples: _ } = gathered.into();
+    let Gathered { mut candidates, mut obstacles, raised, merges: _, line_samples: _, slid: _ } = gathered.into();
     let mut seen = std::collections::HashSet::new();
     let mut seen_tile = std::collections::HashSet::new();
     let mut seen_repeat = std::collections::HashSet::new();
@@ -9780,21 +9783,29 @@ fn draw_frame_attempt(
                         // Moved along its line, beside its place on that.
                         let slid = moved.and(fid).and_then(|id| class.moved_label(id)).filter(|m| m.line.is_some());
                         if let (Some(at), Some(kept), Geometry::Line(parts)) = (moved, slid, g) {
-                            // (Of a tilted view's bands, the one whose ground it is on, at its scale.)
-                            if let Labels::Tilted(to, _) = &labels_to
-                                && !on_bands_ground(to, ctx.view, at)
-                            {
-                                continue;
-                            }
                             let how = (class.line_offset * 1.33 * label_factor, class.placement == LabelPlacement::Curved);
                             let Some(line) = kept.line else { continue };
-                            let way = || {
+                            let way = |drawn: &dyn Fn(Coord) -> Option<(f64, f64)>| {
                                 let shape = ds_ptr.features.row(row)?.geometry()?;
                                 let shape = ds_ptr.geometry_to_lonlat(&shape).ok()?;
                                 let Geometry::Line(parts) = shape.as_ref() else { return None };
-                                let there = |c| if globe.is_some() { Some(c) } else { flat.forward_checked(c) };
-                                slide_labels::way_on_screen(parts, kept, |c| ctx.screen(there(c)?))
+                                slide_labels::way_on_screen(parts, kept, drawn)
                             };
+                            let mut at = at;
+                            // (Of a tilted view's bands, the one whose ground it is on, at its scale: by its place on
+                            // its line, which may have moved from where it was put.)
+                            if let Labels::Tilted(to, out) = &mut labels_to {
+                                let find = || {
+                                    let there = |c| flat.forward_checked(c).map(|p| (p.x, p.y));
+                                    let put = there(Coord::new(kept.at[0], kept.at[1]))?;
+                                    slide_labels::place_on(parts, put, line.along, 0.5 * to.camera.res, || way(&there))
+                                };
+                                let place = *out.slid.entry((lid, fid.unwrap_or_default(), ci)).or_insert_with(find);
+                                let Some(place) = place.filter(|p| on_bands_ground(to, ctx.view, *p)) else { continue };
+                                at = ctx.view.to_screen(place);
+                            }
+                            let there = |c| if globe.is_some() { Some(c) } else { flat.forward_checked(c) };
+                            let way = || way(&|c| ctx.screen(there(c)?));
                             let beside = label_beside(ctx, parts, (at, way), line, &text, (size, spacing, face), how);
                             let Some(((x, y), angle, glyphs)) = beside else { continue };
                             places.push((0, x, y, angle, glyphs));
@@ -12743,10 +12754,9 @@ pub fn globe_line_on_screen(g: &Globe, part: &[Coord]) -> Vec<Vec<(f64, f64)>> {
     globe_line_runs(g, part).into_iter().map(|run| run.into_iter().map(|v| g.project(v)).collect()).collect()
 }
 
-/// Whether the place drawn at `at` in `band`, one of the bands of the tilted view `to`, is on that band's
-/// own ground, not another's.
-fn on_bands_ground(to: &View, band: &View, at: (f64, f64)) -> bool {
-    let place = band.camera.to_map(at.0, at.1, band.width, band.height);
+/// Whether `place`, in the map's units, is on the own ground of `band`, one of the bands of the tilted view
+/// `to`, not another's.
+fn on_bands_ground(to: &View, band: &View, place: Coord) -> bool {
     let Some(scale) = to.camera.depth_scale(place, to.height) else { return false };
     let bands = to.camera.tilt_bands(to.width, to.height);
     let own = bands.iter().find(|b| 1.0 / scale <= b.depth.1).or(bands.last());

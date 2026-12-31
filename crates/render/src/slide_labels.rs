@@ -120,6 +120,19 @@ fn on_ground(parts: &[Vec<Coord>]) -> Vec<Vec<(f64, f64)>> {
     parts.iter().map(|part| part.iter().map(|c| lonlat_to_merc_unclamped(*c)).map(|m| (m.x, m.y)).collect()).collect()
 }
 
+/// The place on its line (`parts`, in the map's units) of a label put at `at` and kept a share `along` it, found
+/// as [`leg_there`] does.
+pub(crate) fn place_on(
+    parts: &[Vec<Coord>],
+    at: (f64, f64),
+    along: f64,
+    same: f64,
+    way: impl FnOnce() -> Option<(f64, f64)>,
+) -> Option<Coord> {
+    let parts: Vec<Vec<_>> = parts.iter().map(|part| part.iter().map(|c| (c.x, c.y)).collect()).collect();
+    leg_there(&parts, at, along, same, way).map(|on| Coord::new(on.point.0, on.point.1))
+}
+
 /// The way its line (`parts`, in longitude and latitude) runs on the screen where label `m` was kept
 /// on it: which leg it is on, where another passes ([`leg_there`]).
 pub fn way_on_screen(parts: &[Vec<Coord>], m: &MovedLabel, screen: impl Fn(Coord) -> Option<(f64, f64)>) -> Option<(f64, f64)> {

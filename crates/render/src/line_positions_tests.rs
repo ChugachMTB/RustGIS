@@ -1099,3 +1099,87 @@ fn a_slid_label_keeps_its_letters_apart_in_a_tilted_view() {
     }
     assert!(far > 0, "one far off");
 }
+
+/// In a tilted view a label slid along a line since moved is drawn once, at the nearest place on its line, as in a
+/// flat view, though where it was put is behind the camera; and so is one whose line didn't move.
+#[test]
+fn a_slid_label_is_drawn_once_in_a_tilted_view_when_its_line_has_moved() {
+    use rustgis_map::line_place::{LinePlace, LineSide};
+    let lat = |north: f64| (north * 750.0_f64 / 6_378_137.0).to_degrees();
+    for pitch in [0.0, 30.0, 45.0, 60.0] {
+        // Its line in view, and how far toward the viewer (points on the ground) the label was put.
+        for line in [0.0, 60.0, 120.0] {
+            let drawn = |toward: f64| {
+                let (mut map, id, view) = off_line_map(LabelPlacement::Curved, 5.0);
+                let layer = map.layer_mut(id).unwrap();
+                let ends = [-4.0, 4.0].map(|x| Coord::new(x, lat(line))).to_vec();
+                layer.dataset.features.set_geometry(0, Some(Geometry::Line(vec![ends])), &mut rustgis_data::ZmDrops::default());
+                layer.touch_geometry();
+                let row = layer.dataset.features.row(0).unwrap().id();
+                let kept = LinePlace { along: 0.5, side: LineSide::Left };
+                assert!(layer.labels.default.move_label_along(row, Some([0.0, lat(line - toward)]), Some(kept)));
+                let view = View { camera: Camera { pitch, ..view.camera }, ..view };
+                let mut there: Vec<_> = render(&mut map, &view).unwrap().labels.into_iter().filter(|l| l.text == "road").collect();
+                assert_eq!(there.len(), 1, "pitch {pitch}, line {line}, put {toward} nearer");
+                there.remove(0)
+            };
+            let own = drawn(0.0);
+            for toward in [150.0, 300.0, 450.0, 600.0, 900.0, 3000.0] {
+                let l = drawn(toward);
+                assert!(near((l.x, l.y), (own.x, own.y)), "{pitch} {line} {toward}: {} {}, not {} {}", l.x, l.y, own.x, own.y);
+                let same = |a: &LabelGlyph, b: &LabelGlyph| near((a.dx, a.dy), (b.dx, b.dy));
+                assert!(l.glyphs.len() == own.glyphs.len() && l.glyphs.iter().zip(&own.glyphs).all(|(a, b)| same(a, b)));
+            }
+        }
+    }
+}
+
+/// Wherever along the view its place is, at the edge of two of a tilted view's bands too, just one band draws a slid
+/// label: also where legs of its line pass that place no further apart than a band can tell.
+#[test]
+fn one_band_draws_a_slid_label_wherever_its_line_is() {
+    use rustgis_map::line_place::{LinePlace, LineSide};
+    for pitch in [30.0, 45.0, 60.0] {
+        let (mut map, id, view) = off_line_map(LabelPlacement::Curved, 5.0);
+        let view = View { camera: Camera { pitch, ..view.camera }, ..view };
+        let bands = view.camera.tilt_bands(view.width, view.height);
+        // Where one band's ground ends and the next one's begins.
+        let depth = |y: f64| 1.0 / view.camera.depth_scale(Coord::new(0.0, y), view.height).unwrap();
+        let edges = bands.iter().rev().skip(1).map(|b| {
+            let (mut lo, mut hi) = (-150.0 * 750.0, 1e6);
+            for _ in 0..80 {
+                let mid = (lo + hi) / 2.0;
+                if depth(mid) <= b.depth.1 { lo = mid } else { hi = mid }
+            }
+            lo
+        });
+        let mut places: Vec<f64> = edges.flat_map(|y| [-0.4, -1e-9, 0.0, 1e-9, 0.4].map(|d| y + d * 750.0)).collect();
+        places.extend([-60.0, 0.0, 60.0].map(|y| y * 750.0));
+        for y in places {
+            // Out and back, a little further off.
+            for back in [0.2 * 750.0, 0.6 * 750.0] {
+                let at = |x: f64, y: f64| rustgis_geom::merc_to_lonlat(Coord::new(x, y));
+                let line = vec![at(-3e5, y), at(3e5, y), at(3e5, y + back), at(-3e5, y + back)];
+                for (put, along) in [(y, 0.25), (y + back, 0.75), (y - 900.0 * 750.0, 0.75)] {
+                    let layer = map.layer_mut(id).unwrap();
+                    let line = Some(Geometry::Line(vec![line.clone()]));
+                    layer.dataset.features.set_geometry(0, line, &mut rustgis_data::ZmDrops::default());
+                    layer.touch_geometry();
+                    let row = layer.dataset.features.row(0).unwrap().id();
+                    let put = at(0.0, put);
+                    let kept = LinePlace { along, side: LineSide::Left };
+                    assert!(layer.labels.default.move_label_along(row, Some([put.x, put.y]), Some(kept)));
+                    let mut out = Gathered::default();
+                    for b in &bands {
+                        let v = band_view(&view, b);
+                        let to = Labels::Tilted(&view, &mut out);
+                        render_frame(&mut map, &v, false, Backend::Cpu, to, false, &mut None, &Env::default()).unwrap();
+                    }
+                    let drawn = out.candidates.iter().filter(|c| c.label.text == "road").count();
+                    let far = view.camera.depth_scale(Coord::new(0.0, y), view.height).unwrap() < LABEL_MIN_DEPTH_SCALE;
+                    assert_eq!(drawn, usize::from(!far), "pitch {pitch}, line at {y}, {back} apart, {along} along");
+                }
+            }
+        }
+    }
+}
