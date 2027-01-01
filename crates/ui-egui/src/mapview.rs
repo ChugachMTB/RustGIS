@@ -13268,14 +13268,19 @@ mod tests {
         let back_over_180 = over_180.map(|[x, y]| [x - 360.0, y]);
         let over_0 = [[-10.0, 50.0], [-5.0, 51.0], [1.0, 52.0], [5.0, 53.0]];
         let mut wrong = Vec::new();
-        for (projection, line, edge) in
-            [(&robinson, &over_180[..], 180.0), (&robinson, &back_over_180[..], -180.0), (&turned, &over_0[..], 0.0)]
+        // (Each with a label small enough for its name to have room on the line's longer piece in any font.)
+        for (projection, line, edge, size) in
+            [(&robinson, &over_180[..], 180.0, 8.0), (&robinson, &back_over_180[..], -180.0, 8.0), (&turned, &over_0[..], 0.0, 6.0)]
         {
             let (first, last) = (line[0][0], line[line.len() - 1][0]);
+            // How many of the arrows found the name with room to move.
+            let mut room = 0;
             for (along, by) in
                 [(0.3, -10.0), (0.3, 10.0), (0.3, -300.0), (0.3, 300.0), (0.8, -10.0), (0.8, 10.0), (0.8, -300.0), (0.8, 300.0)]
             {
                 let mut h = trail_harness(line);
+                let id = h.state().session.map().layer_by_name("Trails").unwrap().id;
+                h.state_mut().session.map_mut().layer_mut(id).unwrap().labels.default.size = size;
                 h.state_mut().run("map.projection", projection.clone()).unwrap();
                 h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
                 let at = ridge_moved(&h).unwrap().at;
@@ -13332,6 +13337,7 @@ mod tests {
                     let end = if way > 0.0 { hi } else { lo };
                     let left = if lo < hi { (end - before.max(lo).min(hi)) * way } else { 0.0 };
                     let moved = (after - before) * way;
+                    room += usize::from(left > 0.6);
                     if moved < -0.01 || (left > 0.6 && moved < 0.5) {
                         missed.push(format!("{first} {along} {by} {key:?}: from {before} to {after}"));
                     }
@@ -13340,6 +13346,9 @@ mod tests {
                     missed.push(format!("{first} {along} {by}: dropped at {x}, {} points along", now - was));
                 }
                 wrong.append(&mut missed);
+            }
+            if room == 0 {
+                wrong.push(format!("{first}: no arrow found the name with room to move"));
             }
         }
         assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
