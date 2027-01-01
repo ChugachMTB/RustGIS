@@ -3416,9 +3416,9 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     let long = |p: &Vec<(f64, f64)>| p.iter().zip(p.iter().skip(1)).map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1)).sum::<f64>();
     let length: f64 = parts.iter().map(long).sum();
     let step = f64::from(size) * 1.33 / 4.0;
-    // Round a loop's start; any other line's label stops at its ends.
-    let closed = |p: &Vec<(f64, f64)>| p.first().zip(p.last()).is_some_and(|(a, b)| ends_meet(*a, *b));
-    let looped = matches!(parts.as_slice(), [part] if closed(part));
+    // Round a loop's start; any other line's label stops at its ends. (A loop as it is drawn: ends that only
+    // nearly meet are ends to the name.)
+    let looped = matches!(parts.as_slice(), [part] if rustgis_engine::render::drawn_as_loop(part));
     let there = |share: f64| share_on_line(&parts, if looped && !(0.0..=1.0).contains(&share) { share.rem_euclid(1.0) } else { share });
     let Some(here) = labelled.place_of(app, rect, &parts, &kept) else { return true };
     // It is drawn clear of its part's ends, a name too long for that at the part's middle.
@@ -3429,7 +3429,7 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     if parts.len() == 1 && len >= whole {
         return true;
     }
-    // (A loop as it is drawn, which has no ends for the name: ends that only nearly meet are ends to it.)
+    // (A part drawn as a loop has no ends for a name shorter than it.)
     let round = rustgis_engine::render::drawn_as_loop(part) && len < whole;
     let clear = if round { 0.0 } else { len.min(whole) / 2.0 };
     // How far the arrow's way each step takes it, from where it is drawn: none over a gap between the line's parts.
@@ -12402,15 +12402,24 @@ mod tests {
     }
 
     /// A line whose ends only nearly meet is drawn with ends, a name at one of them clear of it: one arrow back
-    /// moves the name a step from there. Round a loop, which has no ends, an arrow at its start takes the leg that
-    /// runs most nearly its way, as anywhere else on it.
+    /// moves the name a step from there, and none takes it over the end to the line's start. Round a loop, which
+    /// has no ends, an arrow at its start takes the leg that runs most nearly its way, as anywhere else on it.
     #[test]
     fn an_arrow_at_the_ends_of_a_line_that_nearly_closes_moves_the_name_drawn() {
         let mut wrong = Vec::new();
         // How far short of its first point its last is, in points of the screen (a loop, and ends that `ends_meet`),
         // and the label's share of it. From where both are, its first leg runs up and a little to the right, its
-        // last comes from the right and a little below: the way the arrow leads back.
-        for (gap, along) in [(0.005, 1.0), (0.0, 1.0), (0.0, 0.0)] {
+        // last comes from the right and a little below. The leg each arrow takes the label along: none is no move.
+        let (right, up) = (egui::Key::ArrowRight, egui::Key::ArrowUp);
+        let cases = [
+            (0.005, 1.0, right, Some("last")),
+            (0.005, 1.0, up, None),
+            (0.0, 1.0, right, Some("last")),
+            (0.0, 0.0, right, Some("last")),
+            (0.0, 1.0, up, Some("first")),
+        ];
+        for (gap, along, key, leg) in cases {
+            let what = format!("gap {gap}, {along} along, {key:?}");
             let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
             h.state_mut().run("map.zoomToExtent", json!({"extent": [-1, -1, 5, 5]})).unwrap();
             // (Slid, it is the label the arrows move.)
@@ -12423,20 +12432,24 @@ mod tests {
             h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
             let was = ridge(&mut h);
             let (first, last) = (selection_screen(&h, [0.0, 2.0]), selection_screen(&h, [short, 2.0 - short]));
-            assert!(ends_meet((f64::from(first.x), f64::from(first.y)), (f64::from(last.x), f64::from(last.y))), "{gap}");
-            assert_eq!(first == last, gap == 0.0, "{gap}: drawn as a loop only with its ends at one place");
+            assert!(ends_meet((f64::from(first.x), f64::from(first.y)), (f64::from(last.x), f64::from(last.y))), "{what}");
+            assert_eq!(first == last, gap == 0.0, "{what}: drawn as a loop only with its ends at one place");
             let size = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap().size;
-            let camera = h.state().session.map().camera;
-            h.key_press(egui::Key::ArrowRight);
+            let (put, camera, undo) = (ridge_moved(&h).unwrap(), h.state().session.map().camera, h.state().session.undo_depth());
+            h.key_press(key);
             h.step();
-            assert_eq!(h.state().session.map().camera, camera, "{gap} {along}: the label's key, not the map's");
-            // Onto or along its last leg, which is below its first point.
+            assert_eq!(h.state().session.map().camera, camera, "{what}: the label's key, not the map's");
             let kept = ridge_moved(&h).unwrap();
             let now = ridge(&mut h);
             let steps = (now - was).length() / (size * 1.33 / 4.0);
-            // (With ends, it is all on that leg: a step is a step of the name drawn, down and to the right.)
-            if kept.at[1] >= 2.0 || (gap > 0.0 && ((steps - 1.0).abs() > 0.1 || now.x <= was.x || now.y <= was.y)) {
-                wrong.push(format!("gap {gap}, {along} along: {kept:?}, drawn {steps} steps on, {was:?} to {now:?}"));
+            let good = match leg {
+                None => (kept, h.state().session.undo_depth()) == (put, undo),
+                Some("first") => kept.at[1] > 2.0,
+                // (With ends, it is all on its last leg: a step is a step of the name drawn, down and to the right.)
+                Some(_) => kept.at[1] < 2.0 && (gap == 0.0 || ((steps - 1.0).abs() < 0.1 && now.x > was.x && now.y > was.y)),
+            };
+            if !good {
+                wrong.push(format!("{what}: {put:?} to {kept:?}, drawn {steps} steps on, {was:?} to {now:?}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
