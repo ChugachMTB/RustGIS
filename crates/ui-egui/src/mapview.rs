@@ -3416,9 +3416,9 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     let long = |p: &Vec<(f64, f64)>| p.iter().zip(p.iter().skip(1)).map(|(a, b)| (b.0 - a.0).hypot(b.1 - a.1)).sum::<f64>();
     let length: f64 = parts.iter().map(long).sum();
     let step = f64::from(size) * 1.33 / 4.0;
-    // Round a loop's start; any other line's label stops at its ends. (A part's own ends that meet carry a step
-    // over them, as two parts' ends do in `joined`: drawn with ends, its name stops at each, and an arrow on takes
-    // it over.)
+    // Round a loop's start; any other line's label stops at its ends. (The ends of a line that shows as one part
+    // carry a step over them where they meet, as two parts' ends do in `joined`: drawn with ends, its name stops
+    // at each, and an arrow on takes it over.)
     let closed = |p: &Vec<(f64, f64)>| p.first().zip(p.last()).is_some_and(|(a, b)| ends_meet(*a, *b));
     let looped = matches!(parts.as_slice(), [part] if closed(part));
     let there = |share: f64| share_on_line(&parts, if looped && !(0.0..=1.0).contains(&share) { share.rem_euclid(1.0) } else { share });
@@ -5039,10 +5039,11 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             {
                 (to, s.line.along) = (Some(there), along);
             }
-            // Over a tilted map's sky or past the globe's edge there is no place to keep it at; nor on a line none
-            // of which is in sight.
+            // Over a tilted map's sky or past the globe's edge there is no place to keep it at; nor on a line the
+            // view can show none of.
             if moved.is_some() && to.is_none() {
-                // (Its line may be in sight with no place for it: one shorter on the screen than can be told.)
+                // (That is a line with no two points in a row on the screen. One with them may still have no place
+                // for it: shorter on the screen than can be told, or all of it under a tilted map's sky.)
                 let unseen = slides && slid.is_none() && held.is_none_or(|line| line.runs.iter().all(|run| run.len() < 2));
                 let text = if unseen {
                     tl!("The label's line is out of sight; the label stays where it was.")
@@ -12942,9 +12943,9 @@ mod tests {
         assert_eq!(side(&h), Some(LineSide::Left));
     }
 
-    /// A label let go with none of its line in sight says so; let go over the sky, off its line, that there is no
-    /// place there, as with its line in sight but too small on the screen to lay it along; and on its line, over
-    /// the sky, it slides and says nothing.
+    /// A label let go with its line where the view can show none of it says so; let go over the sky, off its
+    /// line, that there is no place there, as with its line in sight but too small on the screen to lay it
+    /// along; and on its line, over the sky, it slides and says nothing.
     #[test]
     fn a_label_that_stays_where_it_was_says_why() {
         let (free, slid) = (egui::Modifiers::ALT, egui::Modifiers::NONE);

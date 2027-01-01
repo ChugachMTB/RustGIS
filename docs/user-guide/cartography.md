@@ -1202,7 +1202,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   that can't follow it. As it is dragged, a dot on the line beside each end is filled where that end
   is about as far from the line as it should be. The arrow keys then move the last one slid by small
   steps while it is in view, as far as a gap in the line, a tight turn back, a sharp corner where two of its
-  parts meet, or a part of the line drawn the other way or out of order (drag it past those);
+  parts meet (in a flat view or on the globe), or a part of the line drawn the other way or out of order
+  (drag it past those);
   click the map or leave the tool for them to pan again. It keeps its
   place on the line as the map zooms, as other parts of the line are edited or it is flipped, and
   when the position changes between Curved and Parallel; under any other position it goes where its
