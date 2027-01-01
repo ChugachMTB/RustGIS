@@ -318,6 +318,45 @@ or the first supported variable when those choices are absent. Imported Zarr sto
 one at a time with a 128 MiB download-buffer limit; larger slices must be reduced or opened
 through the desktop data workflow.
 
+### ArcGIS Pro layers and maps
+
+On the **Project › Start** page, choose **ArcGIS Pro Layers…** under **New Project**, or drop
+a `.lyrx` or `.mapx` file to make a new map. Undo removes the map. The command line, Python
+and scripts can run
+`project.importArcgisPro={"path":"places.mapx"}`. With inline JSON or XML (`text`) or
+base64 (`data`), pass `dir` for the folder that holds the data.
+
+The desktop reads local feature data referenced by the document, including shapefiles,
+GeoJSON and named layers in GeoPackages and file geodatabases. Feature classes in a
+feature dataset are opened by their name in the geodatabase. Only open documents
+you trust. The Assistant and MCP cannot approve hidden file reads.
+The browser receives the document through the file picker. It cannot read neighbouring
+files. Unavailable data leaves an empty layer and a notice. On desktop a missing
+file geodatabase is identified by `error.file-not-found` in that layer’s note.
+
+The importer reads feature layers, groups, visibility, transparency, simple symbols,
+unique values and manual breaks. It uses solid fills and strokes and round point markers. RGB, HSV, grey and
+unprofiled CMYK colours retain their opacity. CMYK uses the standard unprofiled
+fallback formula, so printed colours can differ. A layer with no renderer takes the default symbol. Hidden classes and
+the hidden default category use transparent symbols. A notice counts
+each symbol whose original opacity is lost. A class break with an omitted upper bound ends at zero.
+An explicit invalid bound drops that class with a notice. A unique value can come
+from a field or a simple concatenation such as `$feature.city + ", " + $feature.state`.
+A sum of two fields is reported as an unsupported expression.
+A single group's heading is kept over the classes; the headings of several groups are counted.
+Other expressions, marker artwork, labels, pop-ups, tables and raster layers are among
+the details reported in Messages. The returned `notes` give the layer, loss code and count.
+Editor and cache settings and inactive display filters do not generate warnings.
+Column aliases are applied when the field exists. Messages count hidden fields that
+become visible and custom number formats. Lab colours use the ICC D50 white point and colours outside
+sRGB are clipped with a notice. Check the result before saving. The original
+document is never changed.
+
+The reader accepts CIM 2 and 3 documents up to 8 MiB, less when memory is tight.
+It limits nesting to 48 levels, groups to eight levels, layer definitions to 512 and
+structural tokens to 200,000. Split a larger map into layer files. Project archives,
+layouts, style libraries and web maps are outside this command.
+
 ### QGIS projects and styles
 
 A QGIS project (`.qgs`, or a `.qgz` archive) opens as a new map of the current project: **Open**
@@ -1161,8 +1200,11 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   front; the basemap, projection and extent of new maps, and whether RustGIS starts with the sample
   or a blank map; the theme, interface scale, language, worldview, measurement units and
   [extensions](index.md#extensions). It never holds passwords, connections, plugins, recent files or
-  paths. **Open Setup…**, or dropping the file on the window, uses it until RustGIS closes: your own
-  settings aren't changed, and the open project is left as it is, but for the sample not yet edited,
+  paths. **Open Setup…**, or dropping the file on the window, uses it until RustGIS closes; a
+  double-click on the file, `rustgis lesson1.rgissetup`, or the web app's
+  [`?setup=<address>`](../installation.md) starts RustGIS with it, on the map it asks for (on macOS,
+  a double-click opens it once RustGIS has started, so the map already there stays). Your own settings
+  aren't changed either way, and the open project is left as it is, but for the sample not yet edited,
   whose borders follow the worldview. New Map and New Project take the setup's projection and extent
   too, and a project's own coordinate system comes before them. While it is in use, a setting it
   names that you change is changed in the setup only; any other is saved as yours. Its name at the
@@ -1232,7 +1274,10 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   and says why. After a crash it starts with the sample too, in case the project is what crashed, and offers
   back the [recovery copy](#autosave-and-recovery) autosave kept of unsaved work, if any;
   starting `rustgis --sample` also skips the start-up project. The choices are remembered on this
-  computer, or in this browser for the web app. Opening files from the command line starts a blank
-  map.
+  computer, or in this browser for the web app. **Start With** supplies the default for the next
+  launch. A launch option such as `?blank` can override it.
+  In an embedded web view, **This Session Only** sets the basemap of new maps during that visit.
+  The host controls which project opens.
+  Opening files from the command line starts a blank map.
   The Project › Start page's **Recent Projects** list (the desktop app, [see Projects](index.md#projects)) is
   kept the same way and doesn't change what RustGIS opens with.

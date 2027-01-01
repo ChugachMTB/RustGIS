@@ -306,6 +306,18 @@ impl Input {
         Ok(Input { held, layer: l.id, layer_name: l.name.clone(), file, open_guard: rl.open_guard.clone() })
     }
 
+    /// A layer whose file is read again at full size, whether or not it is read in place.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn of_file(
+        layer: u32,
+        layer_name: &str,
+        held: std::sync::Arc<Raster>,
+        path: &str,
+        open_guard: rustgis_data::open_guard::Kept,
+    ) -> Input {
+        Input { held, layer, layer_name: layer_name.to_string(), file: Some(path.to_string()), open_guard }
+    }
+
     /// The raster layer named `name`.
     pub(crate) fn of(input: &impl super::InputSource, name: &str) -> Result<Input, String> {
         let context = input.input_context();
@@ -733,7 +745,7 @@ pub(crate) fn ground_prepared(s: &mut Session, input: &Input, along: &Along, com
 /// A raster a command's work reads ([`Input::read`]), counted in
 /// [`rustgis_data::memory::held`] while it is held when it was read from its file.
 pub(crate) struct Read {
-    raster: std::sync::Arc<Raster>,
+    pub(crate) raster: std::sync::Arc<Raster>,
     _count: Option<std::sync::Arc<rustgis_data::memory::Holding>>,
     /// For a part of a file ([`Input::read_part`]), where it lies in the grid it was read from.
     #[cfg(not(target_arch = "wasm32"))]
@@ -845,6 +857,19 @@ impl Drop for RunReads {
             self.end();
         }
     }
+}
+
+/// Runs `work` so the files it reads are read at full size ([`Input::read`]), and gives what to
+/// say of those reads.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn noting_reads<T>(work: impl FnOnce() -> T) -> (T, Vec<rustgis_data::loss::Note>) {
+    let mut run = RunReads::start();
+    let done = work();
+    let read: Vec<super::gp::ReadNote> = run.end().into_iter().map(|r| r.note).collect();
+    let (plain, losses) = super::gp::tiled_read_said(&read, "its");
+    let plain = plain.into_iter().map(rustgis_data::loss::Note::plain);
+    let losses = losses.into_iter().map(|lost| rustgis_data::loss::Note::loss(lost.code, lost.text));
+    (done, plain.chain(losses).collect())
 }
 
 /// Runs `work` (command `name`'s) so the raster layers read in place it reads are read from their
@@ -2224,6 +2249,7 @@ pub(crate) fn ahead_on_copy_with_sql(
         copy.zones_ahead = Some(super::imagery::ZonesAhead::Recording(Vec::new()));
         copy.points_ahead = Some(super::imagery::PointsAhead::Recording(Vec::new()));
         copy.models_ahead = Some(ModelsAhead::Recording(Vec::new()));
+        copy.geocodes_ahead = Some(super::geocode::Ahead::Recording(Vec::new()));
         rustgis_data::source::duckdb::with_local_passwords(|| {
             let prefix = copy.run(command, &p);
             let mut ran = super::gp::ran_ahead(&mut copy);
@@ -3722,7 +3748,7 @@ fn made_hillshade(raster: Raster, defaults: &rustgis_map::RasterDefaults) -> Res
 /// A hillshade made, drawn as one: stretched in grey, as the raster defaults have it.
 fn hillshade_look(mut m: Made, defaults: &rustgis_map::RasterDefaults) -> Made {
     let style = &mut m.layer.style;
-    style.renderer = rustgis_map::RasterRenderer::Stretch { band: 0, ramp: defaults.ramp.clone(), invert: defaults.invert };
+    style.renderer = rustgis_map::RasterRenderer::Stretch { band: 0, ramp: defaults.ramp.clone(), invert: defaults.invert, stops: None };
     style.stretch = defaults.stretch;
     style.resampling = defaults.resampling;
     m
@@ -4626,8 +4652,10 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
             return Ok(m);
         }
         // Ground with no data hides nothing, and bilinear heights read the nearest cell beside
-        // it: said, with how many cells it touched. Rays that don't cross the raster's east–west
-        // edge, said too.
+        // it: said, with how many cells it touched (in bilinear mode the reference-plane sweep
+        // propagates these flags conservatively across predecessor dependencies). Rays that don't
+        // cross the raster's east–west edge, said too.
+        let bilinear = heights == rasterops::Heights::Bilinear;
         let then: Then = Box::new(move |s: &mut Session, _: &mut Value| {
             if seam {
                 s.notify(
@@ -4638,16 +4666,22 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
                 );
             }
             if through_gaps > 0 {
-                s.notify(
+                let msg = if bilinear {
+                    format!(
+                        "{dem_name}: up to {through_gaps} cell(s) of the viewshed may depend on ground with no data, taken as hiding nothing"
+                    )
+                } else {
                     format!(
                         "{dem_name}: {through_gaps} cell(s) of the viewshed were seen across ground with no data, taken as hiding nothing"
-                    ),
-                    false,
-                );
+                    )
+                };
+                s.notify(msg, false);
             }
             if read_nearest > 0 {
                 s.notify(
-                    format!("{dem_name}: {read_nearest} cell(s) were worked out with the nearest cell's height next to ground with no data, not between cells"),
+                    format!(
+                        "{dem_name}: up to {read_nearest} cell(s) may have used the nearest cell's height next to ground with no data, not between cells"
+                    ),
                     false,
                 );
             }

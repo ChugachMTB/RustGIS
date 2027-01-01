@@ -55,12 +55,14 @@ pub fn opens_as_project(name: &str) -> bool {
 }
 
 /// The command that opens a file given by its path, as the desktop app's command line and a file
-/// dropped on its window do: native projects replace it, GeoLibre projects import a map, a
+/// dropped on its window do: native projects replace it, GeoLibre and ArcGIS Pro files import a map, a
 /// Photoshop curves file (`.acv`, any case) is the selected raster's tone curve, as Tone Curve's
 /// Open… and the browser's item list read it, and other files are added as data.
 pub fn open_command(path: &str) -> &'static str {
     if rustgis_map::geolibre::is_project_file(path) {
         "project.importGeolibre"
+    } else if rustgis_map::cim::is_file(path) {
+        "project.importArcgisPro"
     } else if opens_as_project(path) {
         "project.open"
     } else if path.trim().to_ascii_lowercase().ends_with(".acv") {
@@ -114,11 +116,14 @@ pub const CAPABILITIES: &[&str] = &[
     "ascii-grid-crs",
     "geotiff-crs",
     "grads-undef-kept",
+    "grads-grid",
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
     "layout-text-justify",
+    "layout-text-polygon",
     "layout-text-markup",
+    "layout-text-markup-size",
     "layout-text-literal",
     "layout-curved-lines",
     "layout-chart-data",
@@ -200,6 +205,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-extent-fill",
     "layout-frame-layer-shape",
     "layout-frame-shape-buffer",
+    "layout-frame-shape-selected",
     "layout-legend-order",
     "layout-legend-column-breaks",
     "layout-legend-one-row",
@@ -236,6 +242,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layer-tone-mask",
     "layer-joins",
     "layer-credit",
+    "layer-credit-sources",
     "add-data-credit",
     ATTENTION_EXCLUSIONS,
     "unique-keep-order",
@@ -244,6 +251,7 @@ pub const CAPABILITIES: &[&str] = &[
     FILL_LEVELS,
     LINE_ARROWS,
     LINE_GRADIENTS,
+    LINE_GRADIENT_EXPRESSIONS,
     "tile-resampling",
     "tile-source-style",
     "pmtiles-flavour",
@@ -302,7 +310,16 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-picture-clip",
     BLEND_ADD,
     FEATURE_BLEND,
+    BLEND_TONES,
+    SELECT_TABLE,
+    DELETE_TABLE_ROWS,
+    RASTER_COLOR_STOPS,
 ];
+/// A layer or tile layer blended with Soft Light, Hard Light, Color or Luminosity
+/// (`Blend::is_tones`, #3998): an older reader doesn't know the mode, so it can't read the layer.
+pub(crate) const BLEND_TONES: &str = "blend-tones";
+/// A raster coloured at fixed values (#4002).
+pub(crate) const RASTER_COLOR_STOPS: &str = "raster-color-stops";
 /// A layer whose features blend with each other (`Layer::feature_blend`, #2521): an older reader
 /// would draw them over one another and save the project again without it.
 pub(crate) const FEATURE_BLEND: &str = "feature-blend";
@@ -312,6 +329,12 @@ pub(crate) const BLEND_ADD: &str = "blend-add";
 /// A standalone table with a definition query (`Table::definition_query`, #4075): an older reader
 /// would open the table without it and save the project again without the query.
 pub(crate) const TABLE_DEFINITION_QUERY: &str = "table-definition-query";
+/// A saved `select.byAttributes` given a standalone table (`"table"`, #4602): an older reader would
+/// ignore it and select in a layer.
+pub(crate) const SELECT_TABLE: &str = "select-table";
+/// A saved `edit.delete` given a standalone table (`"table"`, #6501): an older reader would ignore
+/// it and delete the selected features.
+pub(crate) const DELETE_TABLE_ROWS: &str = "delete-table-rows";
 /// A soft shadow on a layout map frame, picture or text with a background (`Element::shadow`,
 /// #3458): an older reader whose rectangles and ellipses alone cast one would drop it on load and
 /// save the layout without it.
@@ -384,6 +407,10 @@ pub(crate) const LINE_ARROWS: &str = "line-arrows";
 /// A line stroke that keeps a gradient along its line (`LineStroke::gradient`, #2524): an older
 /// reader would draw the stroke in one colour and save the project without the gradient.
 pub(crate) const LINE_GRADIENTS: &str = "line-gradients";
+/// A line layer whose gradients take a colour from an expression (`SymbolBy::gradient_from`,
+/// `gradient_to`, #2524): an older reader would draw every feature in the stroke's own two colours
+/// and save the project without the expressions.
+pub(crate) const LINE_GRADIENT_EXPRESSIONS: &str = "line-gradient-expressions";
 /// A point layer drawn displaced (`Aggregation::displacement`, #882 piece 8c): an older reader
 /// would draw it as bins and save it so.
 pub(crate) const POINT_DISPLACEMENT: &str = "point-displacement";

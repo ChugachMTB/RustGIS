@@ -1194,6 +1194,7 @@ fn tile_layers(ui: &mut Ui, app: &mut RustGisApp, t: &Tokens) {
     if let Some((cmd, p)) = action {
         let _ = app.run(cmd, p);
     }
+    auto_refresh_row(app, ui);
     ui.horizontal(|ui| {
         if ui.button(tl!("Add Tile Layer…")).on_hover_text(tl!("Add raster tiles, vector tiles or a map style by address.")).clicked() {
             let _ = app.run("ui.dialog", json!({"name": "addTiles"}));
@@ -1209,6 +1210,42 @@ fn tile_layers(ui: &mut Ui, app: &mut RustGisApp, t: &Tokens) {
             ui.close();
         }
     });
+}
+
+/// The Basemap menu's Auto-refresh row, for a map with web overlays (or while it is on).
+fn auto_refresh_row(app: &mut RustGisApp, ui: &mut Ui) {
+    let on = crate::autorefresh::minutes(app);
+    if on.is_none() && !crate::autorefresh::offered(app) {
+        return;
+    }
+    let mut picked = None;
+    submenu_row(ui, "", tl!("Auto-refresh overlays"), |ui| {
+        let off = choice_row(ui, on.is_none(), tl!("Off"));
+        crate::widgets::picked(ui, &off);
+        if off.clicked() {
+            picked = Some(0);
+        }
+        // An interval set by the command that isn't one of the menu's is listed, so it shows.
+        let mut choices = crate::autorefresh::CHOICES.to_vec();
+        choices.extend(on.filter(|m| !crate::autorefresh::CHOICES.contains(m)));
+        choices.sort_unstable();
+        for m in choices {
+            let minutes = m.to_string();
+            let label = if m == 1 {
+                tl!("Every minute").to_string()
+            } else {
+                crate::i18n::fmt("Every {minutes} minutes", &[("minutes", &minutes)])
+            };
+            let row = choice_row(ui, on == Some(m), label);
+            crate::widgets::picked(ui, &row);
+            if row.clicked() {
+                picked = Some(m);
+            }
+        }
+    });
+    if let Some(minutes) = picked {
+        let _ = app.run("ui.map.autoRefresh", json!({"minutes": minutes}));
+    }
 }
 
 fn offline_group(app: &mut RustGisApp, ui: &mut Ui) {
@@ -4067,6 +4104,17 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
         if big(ui, app, "g_text", "Text", "Add a text element.", "ui.menu", Value::Null, false, false).clicked() {
             add(app, json!({"kind": "text"}));
         }
+        big(
+            ui,
+            app,
+            "polygon_text",
+            "Polygon\nText",
+            "Draw the boundary of a paragraph on the layout.",
+            "ui.layoutPolygonText",
+            Value::Null,
+            app.layout.drawing_text(),
+            false,
+        );
         big_menu(ui, app, "dynamic_text", "Dynamic\nText", "Add text that updates: page, date, scale, map and more.", |ui, app| {
             for (token, what) in [
                 ("{date}", "Current date"),
@@ -4584,7 +4632,15 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
         language_menu(app, ui);
         worldview_menu(app, ui);
     });
-    group(ui, "Start-up", |ui| start_project_menu(app, ui));
+    let startup_caption = if app.embedded { "This Session Only" } else { "Start-up" };
+    group_as(ui, "Start-up", startup_caption, |ui| {
+        if !app.embedded {
+            start_project_menu(app, ui);
+            start_projection_menu(app, ui);
+            start_extent_menu(app, ui);
+        }
+        start_basemap_menu(app, ui);
+    });
     group(ui, "Zoom", |ui| {
         point_scale_menu(app, ui);
         scale_list_menu(app, ui);
@@ -4945,6 +5001,13 @@ fn start_project_menu(app: &mut RustGisApp, ui: &mut Ui) {
         "What RustGIS opens with: the World Atlas sample or a blank map."
     };
     big_menu(ui, app, "map", &label, tip, move |ui, app| {
+        let note = if app.web_preview {
+            "Preview settings last until this page closes."
+        } else {
+            "The saved choice is the default for the next launch."
+        };
+        ui.label(tl!(note));
+        ui.separator();
         for (w, name) in [(StartWith::Sample, tl!("World Atlas")), (StartWith::Blank, tl!("Blank Map"))] {
             if choice_row(ui, with == w, name).clicked() {
                 let _ = app.run("ui.startup", json!({"project": w.json()}));
@@ -4983,9 +5046,6 @@ fn start_project_menu(app: &mut RustGisApp, ui: &mut Ui) {
             }
         }
     });
-    start_projection_menu(app, ui);
-    start_extent_menu(app, ui);
-    start_basemap_menu(app, ui);
 }
 
 /// Settings › Start-up › Basemap: what new maps are drawn on, and the blank one's paper colour.
@@ -6989,6 +7049,21 @@ fn apply_label_size_drag(app: &mut RustGisApp, drag: LabelSizeDrag) {
     }
 }
 
+/// The heading as drawn and its logical name for assistive technology.
+fn labeling_layer_heading(name: &str) -> (String, String) {
+    use rustgis_engine::data::display_marks::back_to_front;
+
+    let logical = crate::i18n::fmt_raw("Labels for {layer}", &[("layer", name)]);
+    // Egui lays out the whole heading in the direction of its first strong character.
+    // Start with the layer when a left-to-right prefix would reverse its letters.
+    let shown = if back_to_front(name) && !back_to_front(&logical) {
+        crate::i18n::fmt("{layer} · Labels", &[("layer", name)])
+    } else {
+        crate::i18n::display(&logical)
+    };
+    (shown, logical)
+}
+
 /// The label groups edit the class chosen in the Labeling pane, and choose it too (#858).
 fn label_groups(app: &mut RustGisApp, ui: &mut Ui) {
     let Some(layer) = app.session.active_layer.and_then(|id| app.session.map().layer(id)).cloned() else { return };
@@ -7010,7 +7085,9 @@ fn label_groups(app: &mut RustGisApp, ui: &mut Ui) {
     });
     group(ui, "Label Class", |ui| {
         ui.vertical(|ui| {
-            ui.add_space(6.0);
+            let (shown, accessible) = labeling_layer_heading(&layer.name);
+            ui.add_sized(vec2(172.0, 16.0), egui::Label::new(egui::RichText::new(shown).font(semibold(11.5))).truncate().selectable(false))
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &accessible));
             ui.horizontal(|ui| {
                 let input_label = ui.label(egui::RichText::new(tl!("Class")).size(11.5));
                 crate::labelpane::class_combo(app, ui, &layer, &c, 140.0)
@@ -7492,6 +7569,36 @@ mod tests {
         );
         h.run();
         h
+    }
+
+    #[test]
+    fn start_with_is_hidden_in_an_embedded_view() {
+        let mut h = tab_harness(RustGisApp::with_sample(), settings_tab);
+        assert!(h.query_by_label_contains("Start With").is_some(), "the normal app offers the startup choice");
+
+        h.state_mut().embedded = true;
+        h.run();
+        assert!(h.query_by_label_contains("Start With").is_none(), "an embedded app cannot save a startup project");
+        assert!(h.query_by_label_contains("Projection").is_none(), "embedded views cannot apply a startup projection");
+        assert!(h.query_by_label_contains("Extent").is_none(), "embedded views cannot apply a startup extent");
+        assert!(h.query_by_label_contains("Basemap").is_some(), "the basemap still applies to new maps");
+    }
+
+    #[test]
+    fn start_with_explains_how_long_preferences_last() {
+        let mut h = tab_harness(RustGisApp::with_sample(), settings_tab);
+        h.get_by_label_contains("Start With").click();
+        h.run();
+        let saved = "The saved choice is the default for the next launch.";
+        assert!(h.query_by_label(saved).is_some());
+
+        h.state_mut().web_preview = true;
+        h.run();
+        assert!(
+            h.query_by_label("Preview settings last until this page closes.").is_some(),
+            "the preview explains its preference lifetime"
+        );
+        assert!(h.query_by_label(saved).is_none());
     }
 
     /// The Display Filters box is the selected layer's: its own filter, or what was typed for it,
@@ -8481,6 +8588,30 @@ mod tests {
         h.run();
         assert_eq!(h.state().ui.right, Some(crate::RightPane::LayerProperties));
         assert_eq!(h.state().ui.layer_properties_tab, crate::layerprops::Topic::Query);
+    }
+
+    #[test]
+    fn the_labeling_heading_draws_a_right_to_left_name_in_order() {
+        let (shown, accessible) = labeling_layer_heading("فارسی");
+        assert!(rustgis_engine::data::display_marks::back_to_front(&shown), "the painted line must start right to left");
+        assert_eq!(crate::i18n::outgoing(&shown), "فارسی · Labels");
+        assert_eq!(accessible, "Labels for فارسی");
+    }
+
+    #[test]
+    fn the_labeling_ribbon_names_the_active_layer() {
+        let mut h = tab_harness(cities(), labeling_tab);
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::Label, "Labels for Cities").is_some(),
+            "the ribbon names the selected layer"
+        );
+        h.state_mut().run("layer.select", json!({"layer": "Countries"})).unwrap();
+        h.run();
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::Label, "Labels for Countries").is_some(),
+            "the ribbon follows the new selection"
+        );
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Label, "Labels for Cities").is_none(), "the previous target is gone");
     }
 
     /// The Labeling tab holds every label group (#897): a feature layer's, then the map's, which

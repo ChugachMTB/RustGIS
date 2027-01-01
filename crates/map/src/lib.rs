@@ -5,6 +5,7 @@ pub mod adapt;
 pub mod antimeridian;
 pub mod arcgis_style;
 pub mod camera;
+pub mod cim;
 pub mod color;
 pub mod content;
 pub mod curve;
@@ -419,9 +420,14 @@ pub struct Layer {
     pub anonymous: bool,
     /// Who the data is from, for the map's credit line and a publication's sources: `None` takes
     /// what the file says (a GeoTIFF's Copyright tag), `Some("")` shows none, and other text
-    /// replaces it. At most [`MAX_CREDIT`] characters (`layer.credit`).
+    /// replaces it. At most [`MAX_CREDIT`] characters when typed (`layer.credit`); a layer made from
+    /// others has all of theirs ([`Self::set_credits`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit: Option<String>,
+    /// The credits of the layers this one was made from, each as it was given, when the credit it
+    /// shows joins several. A credit's own text is never taken apart to find them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credit_sources: Vec<String>,
     /// What the user said is fine in it for Needs attention, with why ([`exclusions`]): shared by
     /// the layer's copies, as the features are, until a command changes it.
     #[serde(default, skip_serializing_if = "exclusions::Exclusions::is_empty")]
@@ -683,6 +689,7 @@ impl Layer {
             connection: _,
             anonymous: _,
             credit: _,
+            credit_sources: _,
             exclusions: _,
             instance_id: _,
             replacement_rev: _,
@@ -1013,6 +1020,7 @@ impl Layer {
             connection: String::new(),
             anonymous: false,
             credit: None,
+            credit_sources: Vec::new(),
             exclusions: Default::default(),
             projected: Default::default(),
             projected_own: false,
@@ -1070,6 +1078,24 @@ impl Layer {
     pub fn file_credit(&self) -> Option<&str> {
         let data = self.raster.as_ref().and_then(|r| r.preview_ok("reading the file's copyright metadata"))?;
         data.copyright.as_deref().map(str::trim).filter(|c| !c.is_empty())
+    }
+
+    /// The credits the map shows for this layer, each as it was given: those of the layers it was
+    /// made from while its credit still is what they join, or else [`Self::credit_shown`] whole.
+    pub fn credits_shown(&self) -> Vec<&str> {
+        let Some(shown) = self.credit_shown() else { return Vec::new() };
+        let sources = &self.credit_sources;
+        if sources.iter().all(|c| !c.trim().is_empty()) && join_credits(sources).as_deref() == Some(shown) {
+            return sources.iter().map(String::as_str).collect();
+        }
+        vec![shown]
+    }
+
+    /// Gives this layer, made from others, their `credits` ([`distinct_credits`]); none leaves its own.
+    pub fn set_credits(&mut self, credits: Vec<String>) {
+        let Some(joined) = join_credits(&credits) else { return };
+        self.credit = Some(joined);
+        self.credit_sources = if credits.len() > 1 { credits } else { Vec::new() };
     }
 
     /// A graphics layer.
@@ -2040,11 +2066,10 @@ impl Layer {
     /// label classes that don't apply at `scale` (and `distance`, the viewing distance in metres,
     /// for a class's `closest`/`farthest`) are left out, when one is given.
     pub fn drawing_expressions(&self, scale: Option<f64>, distance: Option<f64>, labels: bool) -> Vec<&str> {
-        let by = &self.symbol_by;
         let mut texts = vec![self.renderer.expression()];
         texts.push(self.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref()));
         texts.extend(self.display_filters.iter().filter(|f| scale.is_none_or(|s| f.applies(s))).map(|f| Some(f.where_.as_str())));
-        texts.extend([by.size.as_deref(), by.fill.as_deref(), by.stroke.as_deref(), by.stroke_width.as_deref(), by.angle.as_deref()]);
+        texts.extend(self.symbol_by.texts().map(Some));
         let drawn = |class: &LabelClass| {
             let at = |s: f64| class.min_scale.is_none_or(|m| s <= m) && class.max_scale.is_none_or(|m| s >= m);
             let away = |d: f64| class.closest.is_none_or(|c| d >= c) && class.farthest.is_none_or(|f| d <= f);
@@ -2202,7 +2227,18 @@ impl Layer {
     /// Whether a stroke's colour changes along its line: one it doesn't, or that markers or an arrow
     /// draw instead, is drawn as any other.
     pub fn fades_along_lines(&self) -> bool {
+        // Two ends of one colour may be given others by an expression.
+        if self.symbol_by.sets_gradient() {
+            return self.draws_stroke_gradients();
+        }
         let fades = |strokes: &[LineStroke]| strokes.iter().any(|s| s.fade().is_some_and(|g| g.from != g.to));
+        fades(&self.line_strokes) || self.renderer.any_class_strokes(fades)
+    }
+
+    /// Whether a stroke of the layer's, or of one of its classes', is drawn with a gradient
+    /// ([`symbology::LineStroke::fade`]), its two colours alike or not.
+    pub fn draws_stroke_gradients(&self) -> bool {
+        let fades = |strokes: &[LineStroke]| strokes.iter().any(|s| s.fade().is_some());
         fades(&self.line_strokes) || self.renderer.any_class_strokes(fades)
     }
 
@@ -3800,6 +3836,21 @@ pub struct ServiceChild {
 
 /// The most characters a layer's credit holds, as a tile layer's (`TileLayer::repair`).
 pub const MAX_CREDIT: usize = 500;
+
+/// Each of `credits` once, in order, as it was given. Two are one when the credit line, which is a
+/// single line, shows them alike.
+pub fn distinct_credits<'a>(credits: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let (mut given, mut shown) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    // Many dates of a cube share one text, which is looked at once.
+    let distinct = credits.into_iter().filter(|c| given.insert(*c));
+    distinct.filter(|c| shown.insert(c.split_whitespace().collect::<Vec<_>>().join(" "))).map(str::to_string).collect()
+}
+
+/// The text of `credits` together; `None` for none. It can pass [`MAX_CREDIT`], which bounds a credit
+/// typed: cut, it would leave a source out.
+pub fn join_credits(credits: &[String]) -> Option<String> {
+    (!credits.is_empty()).then(|| credits.join(" | "))
+}
 
 /// Most layer groups a map keeps (files are hostile).
 pub const MAX_GROUPS: usize = 2000;
@@ -6999,6 +7050,7 @@ impl Layer {
             connection: _,
             anonymous: _,
             credit: _,
+            credit_sources: _,
             exclusions: _,
             instance_id: _,
             projected: _,

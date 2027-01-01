@@ -13,6 +13,7 @@ mod block;
 pub mod cancel;
 mod canvas;
 mod chart_pixels;
+mod color_blend;
 mod diagrams;
 mod effects;
 pub mod families;
@@ -3678,14 +3679,16 @@ enum Labels<'a> {
 /// Labels farther than this (as a fraction of the centre's scale) are left out of a tilted view.
 const LABEL_MIN_DEPTH_SCALE: f64 = 0.3;
 
-/// Adds to `attribution` the credits (`Layer::credit_shown`) of `map`'s layers that `which` takes
+/// Adds to `attribution` the credits (`Layer::credits_shown`) of `map`'s layers that `which` takes
 /// and draw (at any of `scales` when given, else any shown layer), each once and on one line: a
 /// credit typed or read with line breaks is drawn as its words.
 fn add_layer_credits(attribution: &mut Vec<String>, map: &Map, scales: Option<&[f64]>, which: impl Fn(&rustgis_map::Layer) -> bool) {
     let shown = |l: &rustgis_map::Layer| scales.map_or_else(|| map.shows(l), |ss| ss.iter().any(|&s| map.draws_at(l, s)));
-    for credit in map.layers.iter().filter(|l| which(l) && shown(l)).filter_map(rustgis_map::Layer::credit_shown) {
+    // Looked up, not searched for: a project file can list any number of them.
+    let mut seen: std::collections::HashSet<String> = attribution.iter().cloned().collect();
+    for credit in map.layers.iter().filter(|l| which(l) && shown(l)).flat_map(rustgis_map::Layer::credits_shown) {
         let credit = credit.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !attribution.contains(&credit) {
+        if seen.insert(credit.clone()) {
             attribution.push(credit);
         }
     }
@@ -8661,11 +8664,12 @@ fn draw_frame_attempt(
                             continue;
                         }
                         // A point's marks (sized with an expression's size), or its marker turned by a
-                        // field or an expression.
+                        // field or an expression. A line's strokes, with the colours one gives.
                         let turn = styler.marker_turn(row);
                         let marks = match g {
                             Geometry::Point(_) | Geometry::MultiPoint(_) => styler.marks(row, strokes),
-                            _ => std::borrow::Cow::Borrowed(strokes),
+                            Geometry::Line(_) => styler.faded(row, strokes),
+                            Geometry::Polygon(_) => std::borrow::Cow::Borrowed(strokes),
                         };
                         let waits = match g {
                             Geometry::Point(_) | Geometry::MultiPoint(_) => levels || in_turn,
@@ -8705,7 +8709,7 @@ fn draw_frame_attempt(
                                 stacked.push((mesh_tiles::Shape::of(&shape, drawn, row), 0.0, row, false))
                             }
                             Geometry::Line(parts) if !strokes.is_empty() => {
-                                if stroke_paths.draw(ctx, dest, parts, &sym, strokes) && marks_show(row) {
+                                if stroke_paths.draw(ctx, dest, parts, &sym, &marks) && marks_show(row) {
                                     approximations::marks_capped();
                                 }
                             }
@@ -8722,7 +8726,8 @@ fn draw_frame_attempt(
                         let (sym, strokes) = styler.style(row);
                         let marks = match g {
                             Geometry::Point(_) | Geometry::MultiPoint(_) => styler.marks(row, strokes),
-                            _ => std::borrow::Cow::Borrowed(strokes),
+                            Geometry::Line(_) => styler.faded(row, strokes),
+                            Geometry::Polygon(_) => std::borrow::Cow::Borrowed(strokes),
                         };
                         (sym, marks)
                     };
@@ -9110,6 +9115,7 @@ fn draw_frame_attempt(
                             let (sym, strokes) = styler.style(row);
                             (sym, strokes, &[] as &[rustgis_map::fills::FillLayer])
                         };
+                        let strokes = &*styler.faded(row, strokes);
                         // (Stacked strokes are a line's: a polygon is outlined with its symbol's.)
                         // `painted`: whether it is a polygon whose inside shows.
                         let (strokes, lanes, painted) = match (shape, raised) {
@@ -11392,6 +11398,8 @@ fn map_ground_res(view: &View, map: &Map) -> f64 {
     (view.camera.res * map.plane_ground_per_unit(view.camera.center)).max(1e-9)
 }
 
+/// tiny-skia's mode for `b`. Color and Luminosity are drawn by [`color_blend`], as tiny-skia's own
+/// ones leave dark colours too bright.
 pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode {
     use rustgis_map::effects::Blend;
     match b {
@@ -11400,6 +11408,10 @@ pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode
         Blend::Screen => tiny_skia::BlendMode::Screen,
         Blend::Add => tiny_skia::BlendMode::Plus,
         Blend::Overlay => tiny_skia::BlendMode::Overlay,
+        Blend::SoftLight => tiny_skia::BlendMode::SoftLight,
+        Blend::HardLight => tiny_skia::BlendMode::HardLight,
+        Blend::Color => tiny_skia::BlendMode::Color,
+        Blend::Luminosity => tiny_skia::BlendMode::Luminosity,
         Blend::Darken => tiny_skia::BlendMode::Darken,
         Blend::Lighten => tiny_skia::BlendMode::Lighten,
         Blend::Difference => tiny_skia::BlendMode::Difference,
@@ -15001,7 +15013,7 @@ pub fn take_approximations(relays: &[&ApproximationRelay]) -> Vec<(String, rustg
     approximations::take_keyed(relays)
 }
 
-pub use approximations::{Relay as ApproximationRelay, missing_glyphs_note};
+pub use approximations::{Relay as ApproximationRelay, is_frame_shape_unmet, missing_glyphs_note};
 
 /// What to say of the elevation tiles that drew nothing of live tile layer `index`, named `layer`
 /// ([`Live::elevation`]), as (kind, notice) like [`take_approximations`]; the kinds are those a
@@ -20786,6 +20798,7 @@ mod tests {
                 z_adjust: None,
                 tones: None,
                 rock_hachures: None,
+                stops: None,
             };
         };
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1200.0, bearing: 0.0, pitch: 0.0 };
@@ -20835,6 +20848,7 @@ mod tests {
             z_adjust: None,
             tones: None,
             rock_hachures: None,
+            stops: None,
         };
         // Drawn only zoomed out past a scale between the centre's and the far band's.
         l.max_scale = Some((centre + farthest) / 2.0);
@@ -20895,6 +20909,7 @@ mod tests {
                 z_adjust: None,
                 tones: None,
                 rock_hachures: None,
+                stops: None,
             };
             // Drawn only zoomed in past 1:1: or in a group drawn only there.
             if grouped {
@@ -23113,6 +23128,7 @@ mod tests {
             z_adjust: None,
             tones: None,
             rock_hachures: None,
+            stops: None,
         };
         let dem = map.layer_by_name("dem").unwrap().id;
         map.layer_mut(dem).unwrap().visible = false;
@@ -26728,6 +26744,8 @@ mod mask_union_tests;
 
 #[cfg(test)]
 mod additive_blend_tests;
+#[cfg(test)]
+mod blend_tones_tests;
 #[cfg(test)]
 mod feature_blend_tests;
 

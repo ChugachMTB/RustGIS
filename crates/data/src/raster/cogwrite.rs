@@ -41,7 +41,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 
-use super::geotiff::{GeoKeys, fits_bytes, geo_keys};
+use super::geotiff::{GeoKeys, alpha_byte_hits_no_data, fits_bytes, geo_keys};
 use super::{ColorHint, Raster};
 use crate::capped::Limit;
 use crate::{DataError, Result};
@@ -624,8 +624,9 @@ struct Plan {
     stepped: bool,
     /// Grey with 0 as white ([`Raster::white_is_zero`]).
     white_is_zero: bool,
-    /// Rescale alpha to an integer sample's opaque value: only for an explicit `dataType` or
-    /// `noData` ([`plan_with`]); the default keeps alpha as it was written before.
+    /// Rescale alpha to an integer sample's opaque value: for an explicit `dataType` or `noData`
+    /// ([`plan_with`]), and for a float raster's colour or grey alpha; otherwise the default
+    /// keeps alpha as it was written before.
     scale_alpha: bool,
 }
 
@@ -665,7 +666,7 @@ fn sample_of(r: &Raster, bands: &[usize]) -> Option<Sample> {
 
 /// `bands` of `r` as a colour image: red, green and blue first, the last one alpha with
 /// `has_alpha`.
-fn colour_plan(r: &Raster, bands: Vec<usize>, has_alpha: bool) -> Plan {
+fn colour_plan(r: &Raster, bands: Vec<usize>, has_alpha: bool) -> Result<Plan> {
     let color_bands = bands.get(..bands.len().saturating_sub(usize::from(has_alpha))).unwrap_or_default();
     let mut plan = Plan {
         sample: Sample::Float32,
@@ -679,20 +680,30 @@ fn colour_plan(r: &Raster, bands: Vec<usize>, has_alpha: bool) -> Plan {
         scale_alpha: false,
         bands: Vec::new(),
     };
+    // A float raster's alpha is opaque at 1: written as whole numbers, it moves to their scale.
+    let float_alpha = has_alpha && super::alpha_max(&r.data_type) == 1.0;
     // An alpha band that can't share the colour bands' type keeps its place in a float file rather
     // than being dropped.
-    if let Some(sample) = sample_of(r, color_bands).filter(|s| !has_alpha || sample_of(r, &bands) == Some(*s)) {
+    let mut whole = sample_of(r, color_bands).filter(|s| !has_alpha || sample_of(r, &bands) == Some(*s));
+    if whole.is_some()
+        && float_alpha
+        && let Some(a) = bands.last()
+        && alpha_byte_hits_no_data(r, *a)?
+    {
+        whole = None;
+    }
+    if let Some(sample) = whole {
         let nodata = int_nodata(r, if sample == Sample::UInt8 { 255.0 } else { 65_535.0 });
         // Pixels with no value need a way to say so: alpha (see-through, in tile_samples), or a
         // no-data value the samples hold. Otherwise they are written as floats, with NaN.
         let n = r.width as usize * r.height as usize;
         let holes = color_bands.iter().any(|b| r.bands.get(*b).is_some_and(|band| band.stats.count < n));
         if has_alpha || !holes || nodata.is_some() {
-            (plan.sample, plan.nodata) = (sample, nodata);
+            (plan.sample, plan.nodata, plan.scale_alpha) = (sample, nodata, float_alpha);
         }
     }
     plan.bands = bands;
-    plan
+    Ok(plan)
 }
 
 fn plan_inner(r: &Raster, band: usize, probe_steps: bool) -> Result<Plan> {
@@ -702,10 +713,16 @@ fn plan_inner(r: &Raster, band: usize, probe_steps: bool) -> Result<Plan> {
         // A fourth band is alpha only when the raster says so (RGB and near-infrared isn't).
         let has_alpha = r.bands.len() >= 4 && matches!(r.color, ColorHint::Rgb { alpha: true });
         let rgbi = r.bands.len() == 4 && !has_alpha;
-        return Ok(colour_plan(r, (0..if has_alpha || rgbi { 4 } else { 3 }).collect(), has_alpha));
+        return colour_plan(r, (0..if has_alpha || rgbi { 4 } else { 3 }).collect(), has_alpha);
     }
     if matches!(r.color, ColorHint::GrayAlpha) && r.bands.len() >= 2 {
-        let sample = sample_of(&[0, 1]).unwrap_or(Sample::Float32);
+        // As [`colour_plan`]: a float alpha moves to the whole numbers' scale.
+        let float_alpha = super::alpha_max(&r.data_type) == 1.0;
+        let mut whole = sample_of(&[0, 1]);
+        if whole.is_some() && float_alpha && alpha_byte_hits_no_data(r, 1)? {
+            whole = None;
+        }
+        let sample = whole.unwrap_or(Sample::Float32);
         let max = if sample == Sample::UInt8 { 255.0 } else { 65_535.0 };
         let nodata = if sample.is_float() { r.nodata } else { int_nodata(max) };
         return Ok(Plan {
@@ -718,7 +735,7 @@ fn plan_inner(r: &Raster, band: usize, probe_steps: bool) -> Result<Plan> {
             categorical: false,
             stepped: false,
             white_is_zero: r.white_is_zero,
-            scale_alpha: false,
+            scale_alpha: float_alpha && !sample.is_float(),
         });
     }
     let b = r.bands.get(band).ok_or_else(|| err(format!("the raster has no band {}", band + 1)))?;
@@ -950,6 +967,10 @@ fn block(r: &Raster, plan: &Plan, factor: usize, ox: usize, oy: usize, out: &mut
         return;
     }
     let alpha = plan.alpha.and_then(|a| r.bands.get(*plan.bands.get(a)?)).map(|b| b.data.as_slice());
+    // A float alpha is opaque from 1 up, so each is clamped before the mean, or a see-through cell
+    // beside an alpha of 255 would average to opaque, whatever type the file holds.
+    let float_alpha = super::alpha_max(&r.data_type) == 1.0;
+    let (least, most) = if float_alpha { (0.0, 1.0) } else { (f32::NEG_INFINITY, f32::INFINITY) };
     for (s, (o, &b)) in out.iter_mut().zip(&plan.bands).enumerate() {
         let Some(data) = r.bands.get(b).map(|b| &b.data) else {
             *o = f32::NAN;
@@ -965,12 +986,16 @@ fn block(r: &Raster, plan: &Plan, factor: usize, ox: usize, oy: usize, out: &mut
                 // An alpha with no value is see-through: it counts as 0 and stays in the mean, so
                 // a block half of it comes out half opaque, not opaque.
                 let is_alpha = plan.alpha == Some(s);
-                let v = if is_alpha && !r.is_valid(v) { 0.0 } else { v };
+                let v = match (is_alpha, r.is_valid(v)) {
+                    (false, _) => v,
+                    (true, true) => v.clamp(least, most),
+                    (true, false) => 0.0,
+                };
                 if !is_alpha && !valid_in(s, v) {
                     continue;
                 }
                 let k = match arow {
-                    Some(a) => a.get(i).copied().filter(|a| r.is_valid(*a)).map_or(0.0, f64::from),
+                    Some(a) => a.get(i).copied().filter(|a| r.is_valid(*a)).map_or(0.0, |a| f64::from(a.clamp(least, most))),
                     None => 1.0,
                 };
                 sum += f64::from(v) * k;
@@ -1978,7 +2003,7 @@ pub fn write_file_rgb(r: &Raster, bands: &[usize], path: &Path) -> Result<CogInf
         return Err(err("a colour image needs three bands of the raster, or four with its alpha"));
     }
     check_placed(r)?;
-    write_file_with(path, |w| write_plan_to(r, &colour_plan(r, bands.to_vec(), bands.len() > 3), Flavour::Auto, w))
+    write_file_with(path, |w| write_plan_to(r, &colour_plan(r, bands.to_vec(), bands.len() > 3)?, Flavour::Auto, w))
 }
 
 /// [`write_file`] with explicit pixel-type / NoData options.
@@ -2058,8 +2083,11 @@ pub struct TileStream<'a, W: Write + Seek> {
     /// Whole numbers 1 to 255 written as bytes, 0 for no value ([`Samples::Hillshade`]); floats
     /// otherwise.
     bytes: bool,
-    /// Classes, whose overviews take a pixel ([`Samples::Classes`]).
-    classes: bool,
+    /// Per-band categorical flag: bands whose overviews take a pixel ([`Samples::Classes`], a
+    /// colour table's indexes, or named classes) rather than averaging.
+    classes: Vec<bool>,
+    /// A pixel with no value was given that the file's whole numbers can't mark.
+    unheld: bool,
     /// The level kept as it is written ([`TileStream::keeping`]), and its rows so far, a band each.
     kept: Option<(usize, Vec<Vec<f32>>)>,
     /// What the kept level is made into: the template's name, bands' names, place, colour and
@@ -2079,6 +2107,11 @@ pub enum Samples {
     /// A hillshade's whole numbers 1 to 255, as bytes with 0 for no value; averaged, which never
     /// gives 0 (no value) from pixels that have one. One band only.
     Hillshade,
+    /// The template's own pixel type (bytes, 16-bit whole numbers, else 32-bit floats) and, for
+    /// one byte band with a colour table, that table; a copy of a raster file. As for
+    /// [`Samples::Floats`], overviews of a colour table's indexes or named classes take a pixel. A whole-number stream with no no-data value of its type refuses a pixel with
+    /// none ([`TileStream::needs_floats`]).
+    Source,
 }
 
 impl<'a, W: Write + Seek> TileStream<'a, W> {
@@ -2118,15 +2151,47 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
                 Self::most_bands()
             )));
         }
-        let classes = samples == Samples::Classes;
-        let plan = stream_plan(bytes, classes, template.nodata, n, &template.color, template.white_is_zero);
+        let mut classes = vec![samples == Samples::Classes; n];
+        let mut plan = stream_plan(bytes, samples == Samples::Classes, template.nodata, n, &template.color, template.white_is_zero);
+        let whole_numbers = match (samples, template.data_type.as_str()) {
+            (Samples::Source, "UInt8") => Some(Sample::UInt8),
+            (Samples::Source, "UInt16") => Some(Sample::UInt16),
+            (Samples::Source, "Int16") => Some(Sample::Int16),
+            _ => None,
+        };
+        if let Some(sample) = whole_numbers {
+            plan.sample = sample;
+            plan.nodata = template.nodata.filter(|d| sample.holds_nodata(*d));
+            if let (ColorHint::Palette(colors), Sample::UInt8, 1) = (&template.color, sample, n) {
+                plan.palette = Some(colors.clone());
+            }
+        }
+        // A copied or float raster's named classes and colour indexes are codes too, as
+        // [`write_to`] takes them: their overviews pick one, never an average between two. Not
+        // beside alpha or colours, which a pick band by band could mismatch.
+        if matches!(samples, Samples::Source | Samples::Floats) && plan.alpha.is_none() && !plan.rgb {
+            let palette = matches!(template.color, ColorHint::Palette(_));
+            for (b, cat) in classes.iter_mut().enumerate() {
+                if (palette && b == 0) || template.bands.get(b).is_some_and(|band| !band.classes.is_empty()) {
+                    *cat = true;
+                }
+            }
+            if classes.iter().all(|&c| c) {
+                plan.categorical = true;
+            }
+        }
         // With alpha, alpha says which pixels have a value, as [`write_to`] writes it: no no-data
         // value is written, a pixel with none is see-through, its colours what they are (a black
         // one stays black), and an integer template's alpha is held on a float's scale, opaque
         // at 1. Further bands mark a value with none NaN.
         let opaque = super::alpha_max(&template.data_type);
-        let alpha_scale = plan.alpha.filter(|_| !bytes).map(|a| (a, opaque));
-        let file_nodata = if alpha_scale.is_some() { None } else { template.nodata };
+        // A whole-number file keeps its alpha as it is.
+        let alpha_scale = plan.alpha.filter(|_| !bytes).map(|a| (a, if whole_numbers.is_some() { 1.0 } else { opaque }));
+        let file_nodata = match (alpha_scale, whole_numbers) {
+            (Some(_), _) => None,
+            (None, Some(_)) => plan.nodata,
+            (None, None) => template.nodata,
+        };
         let geo = geo_keys(template)?;
         let mut levels = vec![Level::new(width, height, 1)];
         while let Some(last) = levels.last().filter(|l| l.w.max(l.h) > TILE) {
@@ -2137,7 +2202,7 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
             levels.push(Level::new(w, h, f));
         }
         let tiles: usize = levels.iter().map(Level::tiles).sum();
-        let bps = if bytes { 1 } else { 4 };
+        let bps = plan.sample.bytes();
         let layout = super::deflate::Layout { line: TILE as usize * n * bps, predictor: predictor(&plan), sample_bytes: bps };
         // The worst a file can come to, as [`write_to`] reckons it.
         let raw = (tiles as u64).saturating_mul(u64::from(TILE) * u64::from(TILE) * bps as u64).saturating_mul(n as u64);
@@ -2164,7 +2229,7 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
                     // What marks a pixel with none: the template's value, else NaN (its own
                     // pixels, which `entries` looks at, aren't the stream's); with alpha, alpha.
                     e.retain(|e| e.tag != 42113);
-                    if alpha_scale.is_none() {
+                    if alpha_scale.is_none() && (whole_numbers.is_none() || file_nodata.is_some()) {
                         e.push(ascii(42113, &file_nodata.map_or_else(|| "nan".to_string(), |d| d.to_string())));
                     }
                 }
@@ -2196,10 +2261,17 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
             given_nodata,
             alpha_scale,
             bytes,
-            classes: samples == Samples::Classes,
+            classes,
+            unheld: false,
             kept: None,
             template: template.clone(),
         })
+    }
+
+    /// Whether rows were refused because they hold a pixel with no value that the file's whole
+    /// numbers can't mark ([`Samples::Source`]): write them as [`Samples::Floats`] instead.
+    pub fn needs_floats(&self) -> bool {
+        self.unheld
     }
 
     /// How many bands it writes.
@@ -2297,6 +2369,17 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
         if !len.is_multiple_of(w) {
             return Err(err("rows must be whole rows of the image's width"));
         }
+        // Whole numbers with no no-data value (and no alpha) have no way to say a pixel is empty.
+        // Alpha marks the colour bands before it, not the bands after. Only the full image is
+        // looked at: an overview is made from its values.
+        if i == 0 && !self.plan.sample.is_float() && !self.bytes && self.nodata.is_nan() {
+            let unmarked = self.alpha_scale.map_or(0, |(a, _)| a + 1);
+            let empty = rows.iter().skip(unmarked).any(|r| r.iter().any(|v| v.is_nan() || *v == self.given_nodata));
+            if empty {
+                self.unheld = true;
+                return Err(err("a pixel with no value can't be marked in this pixel type"));
+            }
+        }
         let count = (len / w) as u64;
         let given = self.given.get(i).copied().unwrap_or(0).saturating_add(count);
         if given > u64::from(lv.h) {
@@ -2360,8 +2443,8 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
         let (t, given, bytes, spp, holding) = (TILE as usize, self.given_nodata, self.bytes, self.bands(), self.holding());
         // The full image's values, or a classes' overview's, which picks a pixel: a value with
         // none there is one.
-        let full = i == 0 || self.classes;
-        let size = if bytes { 1 } else { 4 };
+        let classes = &self.classes;
+        let size = self.plan.sample.bytes();
         let line = t * spp * size;
         let (sample, predictor) = (self.plan.sample, predictor(&self.plan));
         let layout = super::deflate::Layout { line, predictor, sample_bytes: size };
@@ -2372,13 +2455,16 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
                 for x in 0..t {
                     let col = tx * t + x;
                     for (b, band) in rows.iter().enumerate() {
+                        let full = i == 0 || classes.get(b).copied().unwrap_or(false);
                         let v = if col < w { band.get(y * w + col).copied().unwrap_or(given) } else { given };
-                        let v = holding.of(b, v, full);
-                        if bytes {
-                            raw.push(v.round().clamp(0.0, 255.0) as u8);
-                        } else {
-                            raw.extend_from_slice(&v.to_le_bytes());
+                        let held = holding.of(b, v, full);
+                        let mut out = sample.convert_valid(held);
+                        // An overview's mean that comes to the no-data value of a whole-number
+                        // file moves off it, so it doesn't read as empty.
+                        if !full && !sample.is_float() && !bytes && v != given && holding.nodata == out as f32 {
+                            out += if Some(out + 1.0) <= sample.int_range().map(|r| r.1) { 1.0 } else { -1.0 };
                         }
+                        sample.write_sample(out, raw);
                     }
                 }
             }
@@ -2416,7 +2502,7 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
                 .iter()
                 .enumerate()
                 .map(|(b, r)| match alpha {
-                    _ if self.classes => pick_rows(r, w, given),
+                    _ if self.classes.get(b).copied().unwrap_or(false) => pick_rows(r, w, given),
                     Some((a, ar)) if b < a => average_by_alpha(r, ar, w, given, if i == 0 { given } else { f32::NAN }),
                     // A see-through pixel's alpha is 0, which an overview's averages in.
                     Some((a, _)) if b == a => {
@@ -2467,7 +2553,8 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
         // on a float's scale, no-data as the file says it.
         let mut data = data;
         for (b, band) in data.iter_mut().enumerate() {
-            band.iter_mut().for_each(|v| *v = holding.of(b, *v, level == 0 || self.classes));
+            let band_classes = self.classes.get(b).copied().unwrap_or(false);
+            band.iter_mut().for_each(|v| *v = holding.of(b, *v, level == 0 || band_classes));
         }
         let (data, kind): (Vec<Vec<f32>>, _) = match self.bytes {
             true => (data.into_iter().map(|b| b.into_iter().map(|v| v.round().clamp(0.0, 255.0)).collect()).collect(), "UInt8"),
@@ -2624,7 +2711,8 @@ fn pick_rows(rows: &[f32], w: usize, nodata: f32) -> Vec<f32> {
 
 /// `rows` of `w` pixels made half the size each way: each pixel the mean of the up to four it
 /// covers that have a finite value (not `nodata`), else `nodata`; an odd last row or column
-/// covers itself alone.
+/// covers itself alone. A mean that comes to `nodata` is the next value from it, so it isn't taken
+/// for a pixel with none.
 fn average_rows(rows: &[f32], w: usize, nodata: f32) -> Vec<f32> {
     let h = rows.len() / w.max(1);
     let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
@@ -2644,7 +2732,13 @@ fn average_rows(rows: &[f32], w: usize, nodata: f32) -> Vec<f32> {
                     n += 1;
                 }
             }
-            out.push(if n > 0 { (sum / f64::from(n)) as f32 } else { nodata });
+            let mean = (sum / f64::from(n.max(1))) as f32;
+            out.push(match n {
+                0 => nodata,
+                _ if mean != nodata => mean,
+                _ if mean < f32::MAX => mean.next_up(),
+                _ => mean.next_down(),
+            });
         }
     }
     out
@@ -2663,6 +2757,48 @@ mod tests {
     fn utm(w: u32, h: u32, bands: Vec<Vec<f32>>, color: ColorHint, data_type: &str, nodata: Option<f64>) -> Raster {
         let gt = GeoTransform { origin_x: 500_000.0, origin_y: 4_000_000.0, pixel_width: 30.0, pixel_height: -30.0 };
         Raster::new("t", w, h, bands, gt, Crs::from_epsg(32617).unwrap(), nodata, color, data_type).unwrap()
+    }
+
+    /// The default COG moves a float alpha to the bytes' scale, as the untiled writer does (#6402).
+    #[test]
+    fn a_float_alpha_keeps_its_opacity() {
+        for (alpha, nodata) in [([1.0, 0.0, 1.0], None), ([255.0, 0.0, 128.0], None), ([1.0, 0.0, 1.0], Some(255.0))] {
+            let bands = vec![vec![10.0, 20.0, 30.0], vec![40.0; 3], vec![50.0; 3], alpha.to_vec()];
+            let r = utm(3, 1, bands, ColorHint::Rgb { alpha: true }, "Float32", nodata);
+            let back = geotiff::read(Cursor::new(write(&r, 0).unwrap()), "back").unwrap();
+            let opacity =
+                |r: &Raster, i: usize| ((r.bands[3].data[i] / crate::raster::alpha_max(&r.data_type)).clamp(0.0, 1.0) * 255.0).round();
+            for i in 0..3 {
+                assert_eq!(back.bands[0].data[i], r.bands[0].data[i], "{alpha:?} {nodata:?}");
+                assert_eq!(opacity(&back, i), opacity(&r, i), "{alpha:?} {nodata:?}");
+            }
+            // Grey with alpha is planned apart from colour.
+            let r = utm(3, 1, vec![vec![10.0, 20.0, 30.0], alpha.to_vec()], ColorHint::GrayAlpha, "Float32", nodata);
+            let back = geotiff::read(Cursor::new(write(&r, 0).unwrap()), "back").unwrap();
+            let opaque = crate::raster::alpha_max(&back.data_type);
+            for (i, a) in alpha.iter().enumerate() {
+                assert_eq!((back.bands[1].data[i] / opaque * 255.0).round(), (a.min(1.0) * 255.0).round(), "grey {alpha:?} {nodata:?}");
+            }
+        }
+    }
+
+    /// An overview's alpha is the mean of what is drawn: an alpha of 255 counts as opaque, 1. So
+    /// too in a float file, kept where an opacity byte would be the no-data value.
+    #[test]
+    fn an_overview_averages_float_alpha_as_drawn() {
+        let n = 514 * 2;
+        let overview = |opaque: f32, nodata| {
+            let alpha: Vec<f32> = (0..n).map(|i| if i % 2 == 0 { opaque } else { 0.0 }).collect();
+            let bands = vec![vec![10.0; n], vec![40.0; n], vec![50.0; n], alpha];
+            let r = utm(514, 2, bands, ColorHint::Rgb { alpha: true }, "Float32", nodata);
+            let mut decoder = Decoder::new(Cursor::new(write(&r, 0).unwrap())).unwrap();
+            decoder.next_image().unwrap();
+            decoder.read_chunk(0).unwrap()
+        };
+        let DecodingResult::U8(tile) = overview(255.0, None) else { panic!("byte samples") };
+        assert_eq!(tile[..4], [10, 40, 50, 128]);
+        let DecodingResult::F32(tile) = overview(254.0, Some(255.0)) else { panic!("float samples") };
+        assert_eq!(tile[..4], [10.0, 40.0, 50.0, 0.5]);
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2710,7 +2846,7 @@ mod tests {
     #[test]
     fn an_empty_colour_selection_with_alpha_has_no_bands() {
         let r = utm(1, 1, vec![vec![0.0]], ColorHint::Gray, "UInt8", None);
-        assert!(colour_plan(&r, Vec::new(), true).bands.is_empty());
+        assert!(colour_plan(&r, Vec::new(), true).unwrap().bands.is_empty());
     }
 
     /// Bands picked for a colour image go in the order given, the fourth as alpha, and one may be
@@ -2862,6 +2998,77 @@ mod tests {
         }
     }
 
+    /// A [`Samples::Source`] stream writes the template's own type, and refuses a pixel with no
+    /// value that whole numbers without a no-data value can't mark.
+    #[test]
+    fn a_source_stream_keeps_the_templates_pixel_type() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let template =
+            |kind: &str, nodata| Raster::new("t", 3, 2, vec![vec![1.0; 6]], gt, Crs::LonLat, nodata, ColorHint::Gray, kind).unwrap();
+        for (kind, nodata, values) in
+            [("UInt16", Some(65535.0), vec![0.0, 1.0, 40000.0, 65535.0, 2.0, 3.0]), ("Int16", None, vec![-5.0, 1.0, 2.0, 3.0, 4.0, 5.0])]
+        {
+            let mut out = Cursor::new(Vec::new());
+            let mut stream = TileStream::new(&template(kind, nodata), 3, 2, Samples::Source, &mut out).unwrap();
+            stream.put(&values).unwrap();
+            stream.finish().unwrap();
+            let read = geotiff::read(Cursor::new(out.into_inner()), "t").unwrap();
+            assert_eq!((read.data_type.as_str(), read.nodata), (kind, nodata));
+            assert_eq!(*read.bands[0].data, values);
+        }
+        let mut out = Cursor::new(Vec::new());
+        let mut stream = TileStream::new(&template("Int16", None), 3, 2, Samples::Source, &mut out).unwrap();
+        assert!(stream.put(&[1.0, f32::NAN, 2.0, 3.0, 4.0, 5.0]).is_err());
+        assert!(stream.needs_floats());
+
+        // Alpha marks the grey band before it, not a band after it: that one needs floats.
+        let grey_alpha = Raster::new("t", 3, 2, vec![vec![1.0; 6]; 3], gt, Crs::LonLat, Some(99.0), ColorHint::GrayAlpha, "UInt8").unwrap();
+        let (opaque, plain, holed) = (vec![255.0; 6], vec![1.0; 6], vec![1.0, 99.0, 2.0, 3.0, 4.0, 5.0]);
+        let mut out = Cursor::new(Vec::new());
+        let mut stream = TileStream::new(&grey_alpha, 3, 2, Samples::Source, &mut out).unwrap();
+        stream.put_bands(&[&holed, &opaque, &plain]).unwrap();
+        stream.finish().unwrap();
+        let mut out = Cursor::new(Vec::new());
+        let mut stream = TileStream::new(&grey_alpha, 3, 2, Samples::Source, &mut out).unwrap();
+        assert!(stream.put_bands(&[&plain, &opaque, &holed]).is_err());
+        assert!(stream.needs_floats());
+    }
+
+    /// An overview's mean that comes to the no-data value of a whole-number file, or past it at a
+    /// coarser level, stays a value; four pixels with none stay without.
+    #[test]
+    fn an_overview_mean_equal_to_no_data_is_not_empty() {
+        let (w, h) = (1100u32, 1100u32);
+        let data: Vec<f32> = (0..h)
+            .flat_map(|y| {
+                (0..w).map(move |x| {
+                    if x < 4 && y < 4 {
+                        0.0
+                    } else if x % 2 == 0 {
+                        -1.0
+                    } else {
+                        1.0
+                    }
+                })
+            })
+            .collect();
+        let template = utm(1, 1, vec![vec![0.0]], ColorHint::Gray, "Int16", Some(0.0));
+        let mut out = Cursor::new(Vec::new());
+        let mut stream = TileStream::new(&template, w, h, Samples::Source, &mut out).unwrap();
+        stream.put(&data).unwrap();
+        stream.finish().unwrap();
+        let bytes = out.into_inner();
+        for (lw, lh, empty) in [(550u32, 550u32, 2), (275, 275, 1)] {
+            let level = geotiff::read_limited(geotiff::reader(Cursor::new(&bytes)).unwrap(), "o", (lw * lh) as usize, None).unwrap();
+            assert_eq!((level.width, level.height), (lw, lh));
+            for y in 0..i64::from(lh) {
+                for x in 0..i64::from(lw) {
+                    assert_eq!(level.value(0, x, y).is_none(), x < empty && y < empty, "{lw}: {x},{y}");
+                }
+            }
+        }
+    }
+
     /// An overview's pixel is the mean of the pixels with a value it covers: none, NaN or infinite
     /// left out, an odd last row or column covering itself alone, and no-data where it covers
     /// none with one.
@@ -2873,6 +3080,42 @@ mod tests {
         assert_eq!(average_rows(&[nd, f32::NAN, 3.0, 8.0, nd, nd], 3, nd), [8.0, 3.0]);
         assert_eq!(average_rows(&[nd, nd, 1.0, 3.0], 2, nd), [2.0]);
         assert_eq!(average_rows(&[nd, f32::NEG_INFINITY], 2, nd), [nd]);
+    }
+
+    /// A copy's or a float stream's named classes and colour indexes take a pixel in overviews,
+    /// as [`write_to`] takes them, and keep the stream's pixel type.
+    #[test]
+    fn a_stream_of_class_codes_picks_one_in_its_overviews() {
+        let (w, h) = (1100u32, 2u32);
+        let data: Vec<f32> = (0..w * h).map(|i| if (i % w).is_multiple_of(2) { 1.0 } else { 3.0 }).collect();
+        let mut named = utm(1, 1, vec![vec![1.0]], ColorHint::Gray, "UInt8", None);
+        named.bands[0].classes = vec![String::new(), "Water".into(), String::new(), "Land".into()];
+        let table = utm(1, 1, vec![vec![1.0]], ColorHint::Palette(vec![[0, 0, 0, 255]; 256]), "UInt8", None);
+        for (template, samples, kind) in
+            [(&named, Samples::Source, "UInt8"), (&named, Samples::Floats, "Float32"), (&table, Samples::Floats, "Float32")]
+        {
+            let mut out = Cursor::new(Vec::new());
+            let mut stream = TileStream::new(template, w, h, samples, &mut out).unwrap();
+            stream.put(&data).unwrap();
+            stream.finish().unwrap();
+            let bytes = out.into_inner();
+            let level = geotiff::read_limited(geotiff::reader(Cursor::new(&bytes)).unwrap(), "o", 550, None).unwrap();
+            assert_eq!((level.width, level.height, level.data_type.as_str()), (550, 1, kind));
+            assert!(level.bands[0].data.iter().all(|v| *v == 1.0), "{kind}: a code of the four, not their mean");
+        }
+        // Per-band categorical sampling: class names on band 1 must not stop band 2 from averaging.
+        let continuous: Vec<f32> = (0..w * h).map(|i| if (i % w).is_multiple_of(2) { 10.0 } else { 20.0 }).collect();
+        let mut mixed = utm(1, 1, vec![vec![1.0], vec![10.0]], ColorHint::Gray, "UInt8", None);
+        mixed.bands[0].classes = vec![String::new(), "Water".into(), String::new(), "Land".into()];
+        let mut out = Cursor::new(Vec::new());
+        let mut stream = TileStream::new(&mixed, w, h, Samples::Source, &mut out).unwrap();
+        stream.put_bands(&[data.as_slice(), continuous.as_slice()]).unwrap();
+        stream.finish().unwrap();
+        let bytes = out.into_inner();
+        let level = geotiff::read_limited(geotiff::reader(Cursor::new(&bytes)).unwrap(), "o", 1100, None).unwrap();
+        assert_eq!((level.width, level.height, level.bands.len()), (550, 1, 2));
+        assert!(level.bands[0].data.iter().all(|v| *v == 1.0), "named-class band picks a pixel");
+        assert!(level.bands[1].data.iter().all(|v| *v == 15.0), "unnamed continuous band averages");
     }
 
     /// A classes' overview pixel is a class one of its four pixels is, the first with a value,

@@ -236,7 +236,8 @@ layer.lineStrokes={"layer":"Signs","strokes":[{"color":"#FFFFFF","markers":{"mar
 **By Expression**, under the symbol in the Symbology pane, sets parts of the symbol per feature
 from an [expression](expressions.md): a point's **Size** (points), the **Fill** and **Outline**
 colours (a line's **Color**), the **Outline width** (a line's **Width**, in points) and a point's
-**Angle** (degrees clockwise, in place of the **Rotation** field; where it gives null, the field's). A colour is text: `'#d7301f'`,
+**Angle** (degrees clockwise, in place of the **Rotation** field; where it gives null, the field's),
+and the two colours of a line's gradient, **Gradient start** and **Gradient end**. A colour is text: `'#d7301f'`,
 a CSS colour name such as `'navy'`, or `'r,g,b[,a]'` as `color_rgb()` and `color_rgba()` give it.
 A point with **Marks** scales them all with its **Size**, their sizes and offsets in proportion to
 the symbol's own size (each mark keeps its colours); a size of 0 or less draws nothing. Where an
@@ -246,7 +247,7 @@ reader zooms freely, it is null). They apply on top of the
 renderer: a Unique Values class's colour, then the expression's. An expression applies when its
 box loses focus; one that doesn't read shows why and isn't applied. A layer styled by expression
 is drawn on the CPU; points drawn as counted bins (aggregation) keep the bins' own symbol, and
-a line's stacked strokes keep the colour and width each sets. A shared web map draws each
+a line's stacked strokes keep the colour and width each sets, but for the ends of a gradient. A shared web map draws each
 feature's colours, outline width and size as styled (points as circles, without their angle or
 marks); a layer's MapLibre style (a web layer's, or one exported alone) carries the renderer's
 symbol, without the expressions. By command:
@@ -606,6 +607,19 @@ layer.lineStrokes={"layer":"Rivers","strokes":[{"width":3,"gradient":{"from":"#B
 
 A project with a gradient requires the `line-gradients` capability: an older RustGIS refuses to
 open it rather than draw one colour and save it without the gradient.
+
+The two colours can come from expressions, so that each line fades in its own: **By Expression** has
+**Gradient start** and **Gradient end** on a line layer with a gradient. They change every stroke of
+the layer that has a gradient, a class's own too, and no other. An end without an expression, and one
+whose expression gives a feature no colour, keeps the gradient's own colour. The patches of the panes
+and of a legend show those two own colours, as a sample. Export QGIS Style writes them too, and says
+that the expressions aren't in it. By command:
+
+```text
+layer.symbolBy={"layer":"Rivers","gradientTo":"if(scalerank < 3, '#01579B', '#4FC3F7')"}
+```
+
+A project with one requires the `line-gradient-expressions` capability as well.
 
 A stroke can also draw an arrow along the line, as flows, routes and annotations are drawn, as
 QGIS's arrow line draws it: **Draw** › **Arrow**. Its body runs from a **Start width** at its tail
@@ -1477,6 +1491,9 @@ ribbon and the layer's right-click menu. A tab per topic shows one part at a tim
   (`layer.credit`). A script can give it as the data is added: `layer.addData` with `"credit"`
   sets it on each layer the file adds,
   or on the tile layer of a PMTiles or MBTiles archive.
+  The vector layers a geoprocessing tool makes from vector layers, and the layers of `cube.reduce`,
+  keep the credits of the layers they are made from, each once and as it was given, with a bar
+  between them.
 - **Display**: the visibility range (**Out Beyond**, **In Beyond**, **Clear Limits**),
   **Transparency**, **Layer Blend**, **Masking**, a raster's **Tone** or a feature layer's
   **Reference scale**, and the **Depth priority** that View › Scene › Raise and Lower Priority change (a
@@ -1697,11 +1714,12 @@ that isn't extruded yet refuses the whole list and changes none; the message nam
 (a list whose first layer isn't polygons is refused as that one layer would be).
 
 **Layer Blend** sets how a raster or feature layer's colours combine with what is beneath it:
-**Normal**, **Multiply**, **Screen**, **Additive**, **Overlay**, **Darken**, **Lighten** or
-**Difference**. For a raster it is in **Style › Raster Effects**, for a feature layer in **Style ›
-Drawing Effects**, and for both on the Layer Properties pane's Display tab (`layer.blend`, with
-`"mode": "add"` for Additive). It is the whole layer that blends, as one picture: how its own
-features combine with each other is its **Feature Blend**.
+**Normal**, **Multiply**, **Screen**, **Additive**, **Overlay**, **Soft Light**, **Hard Light**,
+**Color**, **Luminosity**, **Darken**, **Lighten** or **Difference**. For a raster it is in **Style ›
+Raster Effects**, for a feature layer in **Style › Drawing Effects**, and for both on the Layer
+Properties pane's Display tab (`layer.blend`, with `"mode": "add"` for Additive). It is the whole
+layer that blends, as one picture: how its own features combine with each other is its **Feature
+Blend**.
 
 **Additive** sums the layer's colours and those beneath, up to white, so bright points or lines light
 up a dark basemap, and light it more where another additive layer crosses them. Other programs call
@@ -1711,6 +1729,18 @@ Screen, which can be darker, and the export says so
 ([`approximated.pdf-blend`](loss-codes.md#approximated.pdf-blend)). An SVG has it as
 `plus-lighter`, which current web browsers draw; a program that doesn't know that mode may draw
 Screen or no blend.
+
+Four modes put a relief and colours together without the darkening of Multiply:
+
+| Mode | `"mode"` | What it does |
+|---|---|---|
+| **Soft Light** | `softLight` | Darkens below mid grey and lightens above it, gently; mid grey changes nothing. For a grey relief over imagery. |
+| **Hard Light** | `hardLight` | The same, stronger. |
+| **Color** | `color` | The layer's hue and saturation, with the brightness of what is beneath. For a hypsometric tint or a land cover map over a grey relief. |
+| **Luminosity** | `luminosity` | The layer's brightness, with the hue and saturation of what is beneath. For a grey relief over a coloured map. |
+
+QGIS has the first two; a layer with either of the others is exported to a QGIS style as Normal, and
+the export says so.
 
 **Feature Blend** sets how a feature layer's features combine with each other where they overlap, in
 the same modes: at the end of the **Layer Blend** menu and on the Display tab (`layer.blend` with

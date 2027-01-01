@@ -678,7 +678,7 @@ pub(crate) fn in_place_overview(d: &rustgis_data::raster::Raster, tools_read_fil
     let (w, h) = (d.width, d.height);
     Some(if tools_read_file {
         format!(
-            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools, Line Of Sight (except in the app from a script, the Assistant or an attached agent) and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, the Profile pane, plugin tools, Build Mosaic, Train Deep Learning Model, Polygons to Raster's template grid and other raster commands read a {w} × {h} overview"
+            "read in place: the map draws its {fw} × {fh} pixels as it needs them, and geoprocessing tools, Line Of Sight (except in the app from a script, the Assistant or an attached agent), Export Raster and the commands that make a raster read the file (at the finest level they can hold, GeoLibre tools whole), while statistics, histograms, the Profile pane, plugin tools, Build Mosaic, Train Deep Learning Model, Polygons to Raster's template grid and other raster commands read a {w} × {h} overview"
         )
     } else {
         format!(
@@ -1902,6 +1902,9 @@ pub struct Session {
     /// Original grids read by a script worker and consumed at landing without file I/O.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) grids_ahead: Option<image_grid::Ahead>,
+    /// Geocoder answers a script worker fetched, taken as the live script reaches their lines.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) geocodes_ahead: Option<cmd::geocode::Ahead>,
     /// The zones' spectral means a script read on that copy, which its run here takes
     /// ([`cmd::imagery::ZonesAhead`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -2708,6 +2711,8 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             grids_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
+            geocodes_ahead: None,
+            #[cfg(not(target_arch = "wasm32"))]
             zones_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             points_ahead: None,
@@ -3142,6 +3147,15 @@ impl Session {
     /// panic restores it. A command run by itself (not as a part of another) that changes the
     /// project, or reaches a file or a service, goes into the session's log (#797).
     pub fn run(&mut self, id: &str, params: &Value) -> CmdResult {
+        // Before the policy plan or the journal makes a copy of inline document text.
+        if id == crate::cmd::arcgis_pro::ID
+            && let Err(error) = crate::cmd::arcgis_pro::check_size(params)
+        {
+            if self.depth == 0 {
+                self.merge = None;
+            }
+            return Err(error);
+        }
         self.command_epilogue(id, params, |s| {
             let native_maintenance = s.depth == 0 && s.policy_ingress_idle();
             // Before every command, a script's or task's too: one before it in the same script may

@@ -7,11 +7,29 @@ use common::*;
 use rustgis_engine::{Project, Session, sample};
 use serde_json::{Value, json};
 
+mod layer_editing_and_display;
+mod layer_ids;
+mod map_and_label_commands;
+mod map_view_commands;
+mod vector_style_commands;
+
+mod area_selection;
+mod class_alpha;
 mod elevation_tiles;
+mod gradient_expressions;
 mod heights_edits;
 mod label_lock_pictures;
+mod labels_convert;
+mod layer_credit;
+mod layer_order;
+mod map_credits;
 mod message_runs;
+#[path = "../../../../tests/support/ogc_server.rs"]
+mod ogc_server;
+#[path = "../common/range_server_fixture.rs"]
+mod range_server_fixture;
 mod raster_palette;
+mod raster_stops;
 #[cfg(not(target_arch = "wasm32"))]
 mod refused_first_read;
 #[cfg(not(target_arch = "wasm32"))]
@@ -11751,17 +11769,19 @@ fn a_viewshed_says_what_ground_with_no_data_it_saw_across() {
         assert!(across > 100 && across <= v["visibleCells"].as_u64().unwrap(), "{heights}: {v}");
         assert!(walled_across > 0 && walled_across + 100 < across, "{heights}: {walled_across} of {across}");
         let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
-        assert!(
-            said.iter().any(|t| t.contains(&format!("{across} cell(s) of the viewshed were seen across ground with no data"))),
-            "{heights}: {said:?}"
-        );
+        let expected_gap = if heights == "bilinear" {
+            format!("up to {across} cell(s) of the viewshed may depend on ground with no data")
+        } else {
+            format!("{across} cell(s) of the viewshed were seen across ground with no data")
+        };
+        assert!(said.iter().any(|t| t.contains(&expected_gap)), "{heights}: {said:?}");
         let nearest = v["readNearest"].as_u64().unwrap();
         if heights == "nearest" {
             assert_eq!(nearest, 0);
         } else {
             assert!(nearest > 100, "{v}");
             assert!(
-                said.iter().any(|t| t.contains(&format!("{nearest} cell(s) were worked out with the nearest cell's height"))),
+                said.iter().any(|t| t.contains(&format!("up to {nearest} cell(s) may have used the nearest cell's height"))),
                 "{said:?}"
             );
         }

@@ -231,18 +231,18 @@ labels.resetMoved layer? class? all?
 labels.scaleRange layer? class? min? max? clear?
 labels.style layer? class? size? color? halo? haloColor? haloWidth? spacing? stretch? bold? italic? font? background? wrapChar? wrapLength? lineAlign?
 labels.viewUnplaced on?
-layer.addData path name? layer? layers? pdfLayers? paperSpace? blocks? stream? as? crs? encoding? x? y? wkt? delimiter? fields? columns? qgisStyle? scaled? undef? ctl? credit?
+layer.addData path name? layer? layers? pdfLayers? paperSpace? blocks? stream? as? crs? encoding? x? y? wkt? delimiter? fields? columns? qgisStyle? scaled? undef? variable? index? ctl? credit?
 layer.addDataBytes fileName data zoom? layer? name? x? y? wkt? crs? encoding? delimiter? paperSpace? blocks? stream? as? pdfLayers? fields? columns? credit? qgisStyleText? qgisStyleFile? scaled?
 layer.addDataText fileName text name? x? y? wkt? crs? delimiter? layer? paperSpace? blocks? qgisStyleText? qgisStyleFile?
 layer.addDatabase database password? layer? crs? name? stream?
-layer.addDownload id url name? layer? zoom? x? y? wkt? crs? encoding? delimiter? paperSpace? blocks? stream? as? pdfLayers? fields? columns? service? bounds? coverage? coverageCrs? drawingInfo? geolibreProject? geolibreLayer? geolibreZarr? connection? anonymous? request? bbox? where? window? scaled? undef? ctl? cellSize? start? end? unit? interval? format?
+layer.addDownload id url name? layer? layers? zoom? x? y? wkt? crs? encoding? delimiter? paperSpace? blocks? stream? as? pdfLayers? fields? columns? service? bounds? coverage? coverageCrs? drawingInfo? geolibreProject? geolibreLayer? geolibreZarr? connection? anonymous? request? bbox? where? window? scaled? undef? variable? index? ctl? cellSize? start? end? unit? interval? format?
 layer.addEncodedPolyline polyline precision? name?
 layer.addJoin layer? field joinTable joinField?
 layer.addLayerFile path? text? data? group? to?
 layer.addPhotos paths? folder? name?
 layer.addSample name
 layer.addSql sql name? database? password? crs? stream? ran?
-layer.addUrl url bytes? format? name? layer? zoom? x? y? wkt? crs? encoding? delimiter? paperSpace? blocks? stream? as? pdfLayers? fields? columns? whole? cog? bbox? where? cellSize? cube? start? end? unit? interval? dates? connection? allPages? service? bounds? from? fromDocument? anonymous? coverage? coverageCrs? request? scaled? undef? ctl?
+layer.addUrl url bytes? format? name? layer? layers? zoom? x? y? wkt? crs? encoding? delimiter? paperSpace? blocks? stream? as? pdfLayers? fields? columns? whole? cog? bbox? where? cellSize? cube? start? end? unit? interval? dates? connection? allPages? service? bounds? from? fromDocument? anonymous? coverage? coverageCrs? request? scaled? undef? variable? index? ctl?
 layer.addZarr path url variable? index? cells? bbox? crs? name? time? start? end? ran? summary? anonymous?
 layer.aggregation layer? shape size? distance? placement? ring? ringWidth? gap? center? centerSize? centerOutline? symbolSize? fill? outline? count? radius? radiusUnit? weight? max? ramp?
 layer.blend layer? mode features
@@ -305,7 +305,7 @@ layer.shadow layer? dx? dy? blur? color? opacity? off?
 layer.sizeBy layer? field? min? max? minSize? maxSize? scaling?
 layer.strokeLevels layer? on? outlineLevel?
 layer.swipe layer? position? off?
-layer.symbolBy layer? size? fill? stroke? strokeWidth? angle?
+layer.symbolBy layer? size? fill? stroke? strokeWidth? angle? gradientFrom? gradientTo?
 layer.symbology layer? type field? expression? classes? maxClasses? heading? method? breaks? ramp? min? max? minSize? maxSize?
 layer.template template name?
 layer.tone layer? index? saturation? brightness? contrast? mask? reset?
@@ -313,7 +313,7 @@ layer.transparency layer? value
 layer.visibility layer? visible?
 layer.zoomTo layer?
 layout.activate name layout
-layout.addElement layout? kind frame? of? text? size? color? bold? italic? align? letterSpacing? rotation? anchor? wrap? halo? haloColor? haloWidth? valign? lineSpacing? case? markup? literal? font? fallback? title? subtitle? allClasses? hideOther? showNoData? exclude? layerOrder? columnBreaks? oneRow? columns? textSize? xTitle? yTitle? xClasses? yClasses? shares? classLabels? hiddenClasses? classDetails? headings? patches? patchWidth? patchHeight? patchShape? linePatch? pointSymbols? pointScale? rowGap? wrapWidth? titleBold? titleColor? layerNameBold? layerNameColor? labelBold? labelColor? titleSizeFactor? layerNameSizeFactor? labelSizeFactor? sizes? showCounts? showLayerNames? orientation? ticks? tickSide? reverse? fill? width? radius? clip? dash? dir? head? points? angle? length? image? svg? path? layer? field? label? group? statistic? order? bars? other? stack? values? decimals? barColor? classes? labelAlign? mirror? max? hideLabels? barOutline? form? percent? field2? endColors? endNames? rows? fields? header? sort? descending? selectedOnly? inFrameOnly? step? stepY? type? crs? short? mgrs? labels? style? tickLength? format? hemisphere? edges? labelOrientation? labelSize? off? index? name? direction? from? to? highlight? where? scale? at? section? band? side? gap? thickness? unit? lineColor? lineWidth? min? guides? fills? exaggeration? outline? units? divisions? subdivisions? divisionsBeforeZero? labelPosition? unitLabel? unitLabelPosition? divisionValue? fit? x? y? w? h? background? shadow?
+layout.addElement layout? kind frame? of? text? size? color? bold? italic? align? letterSpacing? rotation? anchor? wrap? halo? haloColor? haloWidth? valign? lineSpacing? case? markup? flowPolygon? literal? font? fallback? title? subtitle? allClasses? hideOther? showNoData? exclude? layerOrder? columnBreaks? oneRow? columns? textSize? xTitle? yTitle? xClasses? yClasses? shares? classLabels? hiddenClasses? classDetails? headings? patches? patchWidth? patchHeight? patchShape? linePatch? pointSymbols? pointScale? rowGap? wrapWidth? titleBold? titleColor? layerNameBold? layerNameColor? labelBold? labelColor? titleSizeFactor? layerNameSizeFactor? labelSizeFactor? sizes? showCounts? showLayerNames? orientation? ticks? tickSide? reverse? fill? width? radius? clip? dash? dir? head? points? angle? length? image? svg? path? layer? field? label? group? statistic? order? bars? other? stack? values? decimals? barColor? classes? labelAlign? mirror? max? hideLabels? barOutline? form? percent? field2? endColors? endNames? rows? fields? header? sort? descending? selectedOnly? inFrameOnly? step? stepY? type? crs? short? mgrs? labels? style? tickLength? format? hemisphere? edges? labelOrientation? labelSize? off? index? name? direction? from? to? highlight? where? scale? at? section? band? side? gap? thickness? unit? lineColor? lineWidth? min? guides? fills? exaggeration? outline? units? divisions? subdivisions? divisionsBeforeZero? labelPosition? unitLabel? unitLabelPosition? divisionValue? fit? x? y? w? h? background? shadow?
 layout.addFrame layout? shape? points? map? theme? mapGraticule? x? y? w? h?
 layout.arrange layout? element to
 layout.arrangement favourite? save? arrangement? remove?
@@ -335,7 +335,7 @@ layout.save layout? path
 layout.series layout? layer nameField? frame? margin? off?
 layout.seriesPage layout? page
 layout.seriesRefresh layout?
-layout.update layout? element x? y? w? h? name? visible? locked? text? size? color? bold? italic? align? letterSpacing? rotation? anchor? wrap? markup? literal? halo? haloColor? haloWidth? valign? lineSpacing? case? font? fallback? title? subtitle? allClasses? hideOther? showNoData? exclude? layerOrder? columnBreaks? labels? classLabels? hiddenClasses? classDetails? headings? patches? oneRow? columns? textSize? showLayerNames? patchWidth? patchHeight? patchShape? linePatch? pointSymbols? pointScale? rowGap? wrapWidth? titleBold? titleColor? layerNameBold? layerNameColor? labelBold? labelColor? titleSizeFactor? layerNameSizeFactor? labelSizeFactor? sizes? showCounts? orientation? ticks? tickSide? reverse? xTitle? yTitle? xClasses? yClasses? shares? style? fill? outline? radius? clip? width? dash? dir? head? angle? length? units? divisions? subdivisions? divisionsBeforeZero? labelPosition? unitLabel? unitLabelPosition? divisionValue? fit? map? theme? scale? center? bearing? pitch? grid? extentIndicator? extentNumbers? mapGraticule? shape? points? border? section? layer? field? label? group? statistic? order? bars? other? stack? values? decimals? barColor? classes? labelAlign? mirror? max? band? side? gap? thickness? unit? lineColor? lineWidth? min? guides? exaggeration? fills? highlight? barOutline? hideLabels? form? percent? field2? endColors? endNames? rows? fields? header? sort? descending? selectedOnly? inFrameOnly? image? svg? path? background? shadow?
+layout.update layout? element x? y? w? h? name? visible? locked? text? size? color? bold? italic? align? letterSpacing? rotation? anchor? wrap? markup? flowPolygon? literal? halo? haloColor? haloWidth? valign? lineSpacing? case? font? fallback? title? subtitle? allClasses? hideOther? showNoData? exclude? layerOrder? columnBreaks? labels? classLabels? hiddenClasses? classDetails? headings? patches? oneRow? columns? textSize? showLayerNames? patchWidth? patchHeight? patchShape? linePatch? pointSymbols? pointScale? rowGap? wrapWidth? titleBold? titleColor? layerNameBold? layerNameColor? labelBold? labelColor? titleSizeFactor? layerNameSizeFactor? labelSizeFactor? sizes? showCounts? orientation? ticks? tickSide? reverse? xTitle? yTitle? xClasses? yClasses? shares? style? fill? outline? radius? clip? width? dash? dir? head? angle? length? units? divisions? subdivisions? divisionsBeforeZero? labelPosition? unitLabel? unitLabelPosition? divisionValue? fit? map? theme? scale? center? bearing? pitch? grid? extentIndicator? extentNumbers? mapGraticule? shape? points? border? section? layer? field? label? group? statistic? order? bars? other? stack? values? decimals? barColor? classes? labelAlign? mirror? max? band? side? gap? thickness? unit? lineColor? lineWidth? min? guides? exaggeration? fills? highlight? barOutline? hideLabels? form? percent? field2? endColors? endNames? rows? fields? header? sort? descending? selectedOnly? inFrameOnly? image? svg? path? background? shadow?
 lidar.grid input grid? cellSize? radius
 locator.find locator? text limit? zoom?
 map.activate name
@@ -379,6 +379,7 @@ map.removeTiles name? index? id?
 map.rename name map?
 map.repairTiles name? index? id? path
 map.resetNorth
+map.reverseGeocode lon lat provider? url?
 map.route from to via? mode? avoid? imperial? language? url? addLayer? zoom? answer? route?
 map.save path map?
 map.search query limit? go?
@@ -445,7 +446,7 @@ pg.addLayer table where? limit? name? crs?
 pg.connect connection? host? port? database? user? password? sslmode?
 pg.discardEdits layer?
 pg.disconnect
-pg.exportLayer layer? table schema? replace?
+pg.exportLayer layer? table schema? replace? selectedOnly?
 pg.pendingEdits layer?
 pg.saveEdits layer?
 pg.status
@@ -486,6 +487,7 @@ project.connections
 project.coordinateSystem crs? fromFirstLayer?
 project.exportLog path format?
 project.fromTemplate path? text? data? name?
+project.importArcgisPro path? text? data? dir?
 project.importGeolibre path? url? text? data? dir?
 project.importQgis path? text? data? dir?
 project.log since? until? command? failed? limit?
@@ -544,7 +546,7 @@ raster.scaled layer? scaled?
 raster.setDefaultStyle fromLayer? layer? ramp? invert? stretch? low? high? n? resampling? reset?
 raster.spectral layer lon? lat? points? zone?
 raster.stretch layer? type low? high? n? min? max? like?
-raster.symbology layer? type band? ramp? invert? classes? method? breaks? azimuth? altitude? zFactor? shadow? sky? texture? fill? ambient? balanced? shadowSoftness? aerial? terrain? flats? generalize? rockHachures? rock? adapt? sunColor? shadowColor? zScaling? zPower? zPixelFactor? tones? grey?
+raster.symbology layer? type band? ramp? invert? stops? stepped? classes? method? breaks? azimuth? altitude? zFactor? shadow? sky? texture? fill? ambient? balanced? shadowSoftness? aerial? terrain? flats? generalize? rockHachures? rock? adapt? sunColor? shadowColor? zScaling? zPower? zPixelFactor? tones? grey?
 raster.zarrInfo path url bbox? variable? anonymous?
 report.activate report
 report.attachments report? field

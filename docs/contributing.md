@@ -4,9 +4,9 @@ Contributions are welcome. See [AGENTS.md](https://github.com/opengeos/RustGIS/b
 for the conventions.
 
 1. Fork the repository and create a branch.
-2. Make your change with tests. Engine behaviour is a command in `crates/engine/src/cmd/`;
-   UI-only commands (`ui.*`) live in `crates/ui-egui/src/lib.rs`. See each new or changed test fail:
-   for a fix, run it without the fix and quote the failure in the pull request's Testing section;
+2. Make your change with tests. [I want to add](#i-want-to-add) says where new code goes. See each
+   new or changed test fail: for a fix, run it without the fix and quote the failure in the pull
+   request's Testing section;
    for a new check, name a change that breaks what it checks and say the test then fails.
 3. Run `cargo xtask ci` and `pre-commit run --all-files`.
 4. Open a pull request. Rust CI runs on Linux by default. A maintainer can label it `ci:windows`,
@@ -69,6 +69,30 @@ the written output, restoration of live fields on failure, counted notices and c
 silence. Opaque data needs an explicit preservation policy; recursive removal by key name can
 destroy user data.
 
+## I want to add
+
+The compiler and `cargo xtask ci` name many of the places a new thing must be registered. The last
+column lists the ones they don't; an empty cell means we know of none.
+
+| To add | Start in | Easy to miss: no check catches these |
+| --- | --- | --- |
+| A command | A `CommandSpec` in the `commands()` of a module in `crates/engine/src/cmd/`. A new module also goes in `all()` in `cmd/mod.rs`. Declare its `.effects(…)` and `.roles(…)`, then run `cargo xtask commands` | Its button or menu row, if it has one: `location` doesn't create it, `crates/ui-egui/src/ribbon.rs` does. `ADDS_DATA` in `cmd/project.rs`, if it adds layers from outside Home › Add. `docs/privacy.md`, if it sends anything over the network |
+| A UI-only command (`ui.*`) | `UI_COMMANDS` in `crates/ui-egui/src/uicmds.rs`, and `run_ui` in `lib.rs` | `UiCommand::listed` to offer it in Command Search and the shortcut editor. If it is desktop only, `web: false` hides it there, and its handler and any button need their own check |
+| A geoprocessing tool | A `ToolSpec` in `TOOLS` in `crates/analysis/src/tools.rs`, with the work in a module in `tools/`. If it writes features made from its input's geometry, `heights::of_tool` says what it does with their heights (Z) and measures (M) | In `crates/analysis/src/lib.rs`: `OWN_SYSTEM_TOOLS`, if it can work in its first input's projected coordinate system; `READ_AREAS_IN_THE_PLANE`, if it reads polygons as areas in the analysis plane rather than measuring them on the ground. In `crates/engine/src/model.rs`, unless it writes a file: `SCRIPT_NAMED`, if its result is a layer it can be told to name, or `SCRIPT_NO_LAYER`, if it makes none; otherwise a model using it can't be written as a script. A case in `long_commands` in `crates/engine/src/tests/cancellation.rs`, if its work grows with its input |
+| A vector file format | A `Format` in `FORMATS` in `crates/data/src/formats.rs`, with its reader in `io/vector_read.rs`, its writer in `io/vector_write.rs`, or both. A reader's losses go in the table in `crates/engine/tests/integration/reading_loss_table.rs`. One the browser exports goes in the list the Export Features test in `dialogs.rs` expects | Reading: a clean and a lossy file in `never_silent_reading.rs`, beside that table, which `read_routes.rs` then reads by each route that can carry them, except GDAL and DuckDB: check those yourself. Writing: `dialog_order`, or Export Features doesn't offer it; `table_formats` in `crates/ui-egui/src/dialogs.rs`, if it can't hold a table without geometry; and `FORMATS` in `never_silent_roundtrip.rs`, in the same folder |
+| A right-hand pane | A `RightPane` in `crates/ui-egui/src/lib.rs`, and a `ui.pane.*` command to open it | Its button in View › Windows. `PANES` in `layout_reach/desktop.rs`, or its layout isn't tested. If it can have its own window, `PANES` and `for_pane!` in `panewindow.rs`. If it needs no layer, document or service to open, `RIGHT` in `setup.rs`, so that a setup can open it |
+| A dialog | `Dialogs::open_for` and `show` in `crates/ui-egui/src/dialogs.rs`; `ui.dialog` opens it by name | A layout test: `DIALOGS` in `layout_reach/desktop.rs` if it opens on the sample project, otherwise a surface of its own there |
+| A setting saved in the project | An optional field, whose absence means today's behaviour, on `Project` in `crates/engine/src/project.rs` or the saved type that owns it. Then `cargo xtask schema`, and a fixture in `schema/fixtures/` | If an older RustGIS would lose or misread it: a name in `CAPABILITIES` in `project.rs`, required in `project_capabilities.rs` both where the field is saved and where a saved command sets it, and described in [Maintaining](maintaining.md#saved-files-and-settings) |
+| A loss code | `loss_codes!` in `crates/data/src/loss.rs`, and its entry in the [guide](user-guide/loss-codes.md) | |
+| An expression function | `Func`, its `Func::spec` and its evaluation in `crates/data/src/query.rs`, and the [guide](user-guide/expressions.md) | |
+| An Assistant skill | `crates/assistant/skills/<name>/SKILL.md`, and `built_in` in `skills.rs` | |
+| An AI provider | `PRESETS` in `crates/assistant/src/provider.rs` | The [requirements for a preset](https://github.com/opengeos/RustGIS/blob/main/CONTRIBUTING.md#adding-an-ai-provider) |
+| An interface language | [Languages](i18n.md) | |
+
+Also add anything a user can see to the [user guide](user-guide/index.md), and read the `AGENTS.md`
+in the crate you are changing. Some additions need
+[a maintainer's reply first](https://github.com/opengeos/RustGIS/blob/main/CONTRIBUTING.md#pick-freely-or-coordinate-first).
+
 ## Developer checks
 
 `cargo xtask ci` runs `cargo fmt --all --check`,
@@ -118,6 +142,7 @@ Other workspace tasks:
 | `cargo xtask rows [--update]` | Check that direct `Feature` row accesses outside `rustgis-data` stay within `xtask/row-uses.txt`; `--update` writes a lower count |
 | `cargo xtask memory` | Measure peak memory of representative CLI workflows against `xtask/memory-limits.txt` (Linux); `--formats` only reports what each file format takes once read, as a multiple of its size on disk |
 | `cargo xtask commands` | Refresh `crates/engine/command-surface.txt` after adding, removing or renaming a registered command or parameter |
+| `cargo xtask loss-guide [--check]` | Regenerate `docs/user-guide/loss-codes.md` after editing `crates/data/src/loss/codes.rs`, or verify it is up to date (`--check`) |
 | `cargo xtask schema [--check]` | Regenerate `schema/project.schema.json` from the saved project types, or verify it is up to date (`--check`) |
 | `cargo xtask notices` | Regenerate the shipped `THIRD-PARTY-LICENSES.txt` files after changing dependencies, or after adding code or data from another project to `INCLUDED` in `xtask/src/notices.rs` (with its licence text in `third-party/`); requires `cargo-about` |
 | `cargo xtask notices --check` | Check the notices without writing them; stale notices warn in CI but block releases |
@@ -145,9 +170,9 @@ When a future change would cause an older reader to misinterpret or lose meaning
 information on resaving, name it in the document's `requires` and add the name to `CAPABILITIES`
 where it is read; a format beyond `READ_FORMAT` is for a change a capability can't describe. This
 includes additive fields that parse successfully but disappear when an older writer saves. Task,
-presentation and notebook documents, and models inside a task's steps, don't check `requires` yet:
-a change to them that an older reader would lose needs that check first (see
-[maintaining](maintaining.md#saved-files-and-settings)). A style file needing
+presentation and notebook (`.rgisnb`) documents follow the same rule (see
+[maintaining](maintaining.md#saved-files-and-settings)); a notebook saved as `.ipynb` has no
+`requires`, and none is checked when it is read. A style file needing
 metadata is written as that object, never as the legacy array, which can't hold it.
 A payload or wrapper for such a new format belongs in that future change. Keep existing legacy
 readers and test that unsupported versions fail before typed deserialization, normalization or

@@ -402,7 +402,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   a basin or an island is drawn alone with its outline as the map's edge (#3457): pick
   **Polygons of** the layer in the frame's **Shape** box in the Format pane, and type a **Filter**
   to keep some of them (empty: all), or run `layout.addFrame` or `layout.update` with `"shape": {"layer": "Massif", "where": "name =
-  'Caparaó'"}` (the `where` is optional; the layer's definition query applies too). The outline
+  'Caparaó'"}` (the `where` is optional; the layer's definition query applies too). Check
+  **Selected only** (`"selectedOnly": true` in the shape) to take only the layer's selected
+  features, of those the filter keeps: the frame then follows the selection, and while nothing is
+  selected it is drawn as its rectangle, which is said. Such a frame doesn't highlight that
+  layer's selection. The outline
   is worked out each time the frame is drawn, so it follows a pan, a zoom, a new scale or bearing
   and edits to the layer; holes are kept, and polygons that overlap are joined into one map,
   though the border runs along each polygon's own edge. Polygons that reach past the frame are
@@ -1417,14 +1421,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     line is spread, and `layout.addElement` and `layout.update` say so. Scripts set
     `"align": "justify"`.
 
-  - **Read marks** (#5198) draws parts of a text in a look of their own: `**bold**`, `*italic*`
-    and `{color=#A8431F}a colour{/color}` (`#RRGGBB`, or `#RRGGBBAA` with its opacity). The marks
-    aren't drawn. They nest and may span lines, but stars don't reach across the ends of a colour.
+  - **Read marks** (#5198) draws parts of a text in a look of their own: `**bold**`, `*italic*`,
+    `{color=#A8431F}a colour{/color}` (`#RRGGBB`, or `#RRGGBBAA` with its opacity) and
+    `{size=8}a size{/size}` (in points, 2 to 400). The marks
+    aren't drawn. They nest and may span lines, but stars don't reach across the ends of a colour
+    or a size. The parts of a line share its baseline, and a line is as tall as its largest part,
+    so a smaller second line sits closer, and the block is aligned by its real height.
     A star next to a space on its inner side is no mark (`2 * 3`), a mark without its other end is
     drawn as typed, and a backslash draws the star or backslash after it as it is (`\*`, `\\`).
     Dynamic text is filled in after the marks are read, so a star in a value it shows is
     drawn. Wrapping, justifying, case, outline and hatch work on the marked parts; a halo keeps the
-    text's one colour. Every part has the text's size: `{size=…}` isn't read, nor any other word, and
+    text's one colour. Any other word in braces, such as `{weight=…}`, isn't read, and
     `layout.addElement` and `layout.update` say which marks in braces are drawn as typed. PDF and
     SVG keep each part as text. It is off by default. Scripts set `"markup": true`. A project with
     such a text needs this release or a later one to open.
@@ -1523,8 +1530,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Format** pane, which opens as a tab beside the other right-hand panes. Closing the pane keeps
   the element selected; selecting an element, or clicking the selected one, opens it again. With
   the layout in a [window of its own](#a-layout-in-a-window-of-its-own), the pane is in that
-  window, beside the sheet, and stays there. The
-  wheel zooms the page, and each layout keeps its own zoom and pan while the project is open.
+  window, beside the sheet, and stays there. With a map frame selected, use **Full Extent** near
+  the top of the **Format** pane to fit its map after resizing the frame.
+  The wheel zooms the page, and each layout keeps its own zoom and pan while the project is open.
   **Delete** (or **Backspace**, the delete key on a
   Mac) deletes the selected element, and **Ctrl+D** (**⌘D** on a Mac) duplicates it: the copy is
   placed 5 mm down and to the right, on top, and selected. The **arrow keys** nudge it 1 mm, or
