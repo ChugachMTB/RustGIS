@@ -13074,13 +13074,14 @@ mod tests {
         let (left, right) = (egui::Key::ArrowLeft, egui::Key::ArrowRight);
         let mut wrong = Vec::new();
         // Each label's place on its line and how far it is dragged (degrees), then where it is: there, and moved
-        // by the arrow keys, each about an eighth of a degree: back from an end, from where the name is drawn, half its
-        // length (0.65 of a degree) short of it.
+        // by the arrow keys, each about an eighth of a degree: back from an end (`BACK`), from where the name is drawn,
+        // half its length short of it, as long as its font makes it.
+        const BACK: [f64; 2] = [f64::NAN; 2];
         for (view, line, along, by, on, moves) in [
             (180.0, json!([east]), 0.5, -2.0, [173.0, 0.3], vec![(right, [173.13, 0.313]), (left, [173.0, 0.3])]),
-            (180.0, json!([east]), 0.5, 5.0, [180.0, 1.0], vec![(right, [180.0, 1.0]), (left, [179.23, 0.923])]),
+            (180.0, json!([east]), 0.5, 5.0, [180.0, 1.0], vec![(right, [180.0, 1.0]), (left, BACK)]),
             (-180.0, json!([west]), 0.5, 2.0, [-173.0, 0.7], vec![(right, [-172.87, 0.713]), (left, [-173.0, 0.7])]),
-            (-180.0, json!([west]), 0.5, -5.0, [-180.0, 0.0], vec![(left, [-180.0, 0.0]), (right, [-179.23, 0.077])]),
+            (-180.0, json!([west]), 0.5, -5.0, [-180.0, 0.0], vec![(left, [-180.0, 0.0]), (right, BACK)]),
             (180.0, json!([east, west]), 0.25, 4.9, [179.9, 0.495], vec![(right, [-179.873, 0.5063]), (left, [179.873, 0.4937])]),
             (-180.0, json!([east, west]), 0.75, -4.9, [-179.9, 0.505], vec![(left, [179.873, 0.4937]), (right, [-179.873, 0.5063])]),
         ] {
@@ -13104,6 +13105,12 @@ mod tests {
             check(&h, on, "dropped");
             for (key, on) in moves {
                 ridge(&mut h);
+                // A step and half the name's length back from the meridian, in degrees (the lines are 10 long).
+                let l = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap();
+                let degree = (selection_screen(&h, [view - f64::signum(view), 0.0]).x - selection_screen(&h, [view, 0.0]).x).abs();
+                let back = f64::from((l.size * 1.33 / 4.0 + rustgis_engine::render::length_along(l) / 2.0) / degree);
+                let share = if view > 0.0 { 1.0 - back / 10.0 } else { back / 10.0 };
+                let on = if on[0].is_nan() { [view - f64::signum(view) * back, share] } else { on };
                 h.key_press(key);
                 h.step();
                 check(&h, on, &format!("{key:?}"));
