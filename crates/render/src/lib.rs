@@ -9784,7 +9784,9 @@ fn draw_frame_attempt(
                             };
                             let mut at = at;
                             // (Of a tilted view's bands, the one whose ground it is on, at its scale: by its place on
-                            // its line, which may have moved from where it was put.)
+                            // its line, which may have moved from where it was put. That walks one row's line once a
+                            // redraw, with no look for a stop inside it, as `label_beside` walks it: the frame is
+                            // stopped where the rows' loop above looks for that.)
                             if let Labels::Tilted(to, out) = &mut labels_to {
                                 let find = || {
                                     let there = |c| flat.forward_checked(c).map(|p| (p.x, p.y));
