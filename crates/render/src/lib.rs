@@ -61,7 +61,9 @@ mod text;
 mod value_mask;
 pub use label_census::{CensusLeftOut, CensusPlaced, LabelCensus, label_census};
 pub use label_line::CALLOUT_DOT;
-pub use slide_labels::{Seen, SlidLabel, leg_in_sight, length_along, share_on_ground, slide_label, turn_to_line, way_on_screen};
+pub use slide_labels::{
+    Seen, SlidLabel, drawn_as_loop, leg_in_sight, length_along, share_on_ground, slide_label, turn_to_line, way_on_screen,
+};
 pub use text::CALLOUT_WIDTH;
 mod frame_cache;
 mod layer_meshes;

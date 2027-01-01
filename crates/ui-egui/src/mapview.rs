@@ -3393,7 +3393,9 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     if app.map.key.is_some_and(|key| key.rev == app.session.revision) {
         let Some(l) = app.map.labels.iter().find(|l| l.collide.source.is_some_and(drawn)) else { return false };
         let shown = app.map.label_camera == app.session.map().camera && rect.contains(rect.min + vec2(l.x, l.y));
-        (app.map.slid_size, app.map.slid_shown) = ((l.size, rustgis_engine::render::length_along(l)), shown);
+        let curved = app.session.map().layer(layer).and_then(|l| l.labels.class(&class));
+        let curved = curved.is_some_and(|c| c.placement == rustgis_engine::map::LabelPlacement::Curved);
+        (app.map.slid_size, app.map.slid_shown) = ((l.size, rustgis_engine::render::length_along(l, curved)), shown);
     }
     let ((size, len), shown) = (app.map.slid_size, app.map.slid_shown);
     let of = app.session.map().layer(layer).and_then(|l| l.labels.class(&class)).filter(|c| c.slide && c.placement.along_line());
@@ -3427,7 +3429,9 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     if parts.len() == 1 && len >= whole {
         return true;
     }
-    let clear = if closed(part) && len < whole { 0.0 } else { len.min(whole) / 2.0 };
+    // (A loop as it is drawn, which has no ends for the name: ends that only nearly meet are ends to it.)
+    let round = rustgis_engine::render::drawn_as_loop(part) && len < whole;
+    let clear = if round { 0.0 } else { len.min(whole) / 2.0 };
     // How far the arrow's way each step takes it, from where it is drawn: none over a gap between the line's parts.
     // Drawn as near its part's end as it goes, it goes no nearer: the step is from that end, to the next part where
     // that meets it.
@@ -3444,10 +3448,11 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
         let from = drawn.as_ref().unwrap_or(&here);
         let on = there(from.share + d / length)?;
         let (east, south) = (on.point.0 - from.point.0, on.point.1 - from.point.1);
-        joined(&parts, from, &on, step * 1.01).then_some((end.is_none(), east * dx + south * dy, on))
+        joined(&parts, from, &on, step * 1.01).then_some((end.is_none() || round, east * dx + south * dy, on))
     });
     // An arrow square to the line, or past where it turns back, moves it neither way. Along its own part before
-    // over that part's end: where two parts meet at a bend, both may lead the arrow's way.
+    // over that part's end: where two parts meet at a bend, both may lead the arrow's way. (Round a loop's start
+    // is along its own part.)
     let best = steps.filter(|s| s.1 > 1e-3 * step).max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let Some((_, _, on)) = best else { return true };
     if let Some((to, along)) = labelled.on_ground(app, rect, on.point, on.way, on.share) {
@@ -5035,7 +5040,8 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             // Over a tilted map's sky or past the globe's edge there is no place to keep it at; nor on a line none
             // of which is in sight.
             if moved.is_some() && to.is_none() {
-                let unseen = slides && slid.is_none();
+                // (Its line may be in sight with no place for it: one shorter on the screen than can be told.)
+                let unseen = slides && slid.is_none() && held.is_none_or(|line| line.runs.iter().all(|run| run.len() < 2));
                 let text = if unseen {
                     tl!("The label's line is out of sight; the label stays where it was.")
                 } else {
@@ -5044,7 +5050,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 app.session.notify(text, true);
             }
             if let (Some(c), Some(m)) = (to, app.map.moving_label.take()) {
-                app.map.slid_size = slid.as_ref().map_or((0.0, 0.0), |s| (s.label.size, rustgis_engine::render::length_along(&s.label)));
+                let curved = m.along.as_ref().is_some_and(|line| line.how.1);
+                app.map.slid_size =
+                    slid.as_ref().map_or((0.0, 0.0), |s| (s.label.size, rustgis_engine::render::length_along(&s.label, curved)));
                 app.map.slid_shown = slid.as_ref().is_some_and(|s| rect.contains(rect.min + vec2(s.label.x, s.label.y)));
                 let line = slid.map(|s| s.line);
                 let mut to = json!({"layer": m.layer, "class": m.class, "feature": m.feature, "to": [c.x, c.y]});
@@ -12393,6 +12401,47 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// A line whose ends only nearly meet is drawn with ends, a name at one of them clear of it: one arrow back
+    /// moves the name a step from there. Round a loop, which has no ends, an arrow at its start takes the leg that
+    /// runs most nearly its way, as anywhere else on it.
+    #[test]
+    fn an_arrow_at_the_ends_of_a_line_that_nearly_closes_moves_the_name_drawn() {
+        let mut wrong = Vec::new();
+        // How far short of its first point its last is, in points of the screen (a loop, and ends that `ends_meet`),
+        // and the label's share of it. From where both are, its first leg runs up and a little to the right, its
+        // last comes from the right and a little below: the way the arrow leads back.
+        for (gap, along) in [(0.005, 1.0), (0.0, 1.0), (0.0, 0.0)] {
+            let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+            h.state_mut().run("map.zoomToExtent", json!({"extent": [-1, -1, 5, 5]})).unwrap();
+            // (Slid, it is the label the arrows move.)
+            drag_ridge(&mut h, vec2(12.0, 0.0), egui::Modifiers::NONE);
+            ridge(&mut h);
+            let degree = f64::from(selection_screen(&h, [4.0, 2.0]).x - selection_screen(&h, [0.0, 2.0]).x) / 4.0;
+            let short = gap / degree;
+            let shape = json!({"type": "LineString", "coordinates": [[0, 2], [0.5, 4], [4, 2], [3, 0], [short, 2.0 - short]]});
+            h.state_mut().run("edit.setGeometry", json!({"layer": "Trails", "row": 0, "geometry": shape})).unwrap();
+            h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
+            let was = ridge(&mut h);
+            let (first, last) = (selection_screen(&h, [0.0, 2.0]), selection_screen(&h, [short, 2.0 - short]));
+            assert!(ends_meet((f64::from(first.x), f64::from(first.y)), (f64::from(last.x), f64::from(last.y))), "{gap}");
+            assert_eq!(first == last, gap == 0.0, "{gap}: drawn as a loop only with its ends at one place");
+            let size = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap().size;
+            let camera = h.state().session.map().camera;
+            h.key_press(egui::Key::ArrowRight);
+            h.step();
+            assert_eq!(h.state().session.map().camera, camera, "{gap} {along}: the label's key, not the map's");
+            // Onto or along its last leg, which is below its first point.
+            let kept = ridge_moved(&h).unwrap();
+            let now = ridge(&mut h);
+            let steps = (now - was).length() / (size * 1.33 / 4.0);
+            // (With ends, it is all on that leg: a step is a step of the name drawn, down and to the right.)
+            if kept.at[1] >= 2.0 || (gap > 0.0 && ((steps - 1.0).abs() > 0.1 || now.x <= was.x || now.y <= was.y)) {
+                wrong.push(format!("gap {gap}, {along} along: {kept:?}, drawn {steps} steps on, {was:?} to {now:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// In a tilted view a name on a line that runs away from the viewer is drawn shorter than it is laid out: an
     /// arrow back from the line's end moves its place one step, and one moves it on a line about as long as it.
     #[test]
@@ -12437,7 +12486,7 @@ mod tests {
                     drag_ridge(&mut h, vec2(12.0, 0.0), egui::Modifiers::NONE);
                     ridge(&mut h);
                     let l = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap();
-                    let (size, len) = (l.size, rustgis_engine::render::length_along(l));
+                    let (size, len) = (l.size, rustgis_engine::render::length_along(l, position == "curved"));
                     let whole = (selection_screen(&h, [4.0, 2.0]).x - selection_screen(&h, [0.0, 2.0]).x).abs();
                     // At the end the arrow leads to, then a quarter of its length from it: drawn at the same place.
                     let short = f64::from(len / 4.0 / whole);
@@ -12480,7 +12529,7 @@ mod tests {
                 drag_ridge(&mut h, vec2(12.0, 0.0), egui::Modifiers::NONE);
                 ridge(&mut h);
                 let l = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap();
-                let (size, len) = (l.size, rustgis_engine::render::length_along(l));
+                let (size, len) = (l.size, rustgis_engine::render::length_along(l, true));
                 let degree = f64::from(selection_screen(&h, [4.0, 2.0]).x - selection_screen(&h, [0.0, 2.0]).x) / 4.0;
                 // A short part four fifths as long as the name, `gap` degrees on from the long one or before it.
                 let long = 0.8 * f64::from(len) / degree;
@@ -12781,7 +12830,7 @@ mod tests {
             drag_ridge(&mut h, vec2(12.0, 0.0), egui::Modifiers::NONE);
             ridge(&mut h);
             // Half the name's length, in degrees.
-            let name = rustgis_engine::render::length_along(h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap());
+            let name = rustgis_engine::render::length_along(h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap(), true);
             let half = f64::from(name / 2.0 / (selection_screen(&h, [4.0, 2.0]).x - selection_screen(&h, [3.0, 2.0]).x));
             let mut press = |key| {
                 h.key_press(key);
@@ -12879,15 +12928,17 @@ mod tests {
     }
 
     /// A label let go with none of its line in sight says so; let go over the sky, off its line, that there is no
-    /// place there; and on its line, over the sky, it slides and says nothing.
+    /// place there, as with its line in sight but too small on the screen to lay it along; and on its line, over
+    /// the sky, it slides and says nothing.
     #[test]
     fn a_label_that_stays_where_it_was_says_why() {
         let (free, slid) = (egui::Modifiers::ALT, egui::Modifiers::NONE);
         let unseen = "The label's line is out of sight; the label stays where it was.";
         let nowhere = "No place there to move the label to; it stays where it was.";
-        for (what, keys, says) in [("far side", slid, Some(unseen)), ("sky", free, Some(nowhere)), ("sky", slid, None)] {
+        let cases = [("far side", slid, Some(unseen)), ("sky", free, Some(nowhere)), ("sky", slid, None), ("a dot", slid, Some(nowhere))];
+        for (what, keys, says) in cases {
             let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
-            if what != "sky" {
+            if what == "far side" {
                 h.state_mut().run("map.projection", json!({"type": "globe"})).unwrap();
             }
             h.state_mut().run("map.zoomToExtent", json!({"extent": [-1, -1, 5, 5]})).unwrap();
@@ -12896,6 +12947,9 @@ mod tests {
             if what == "sky" {
                 map.camera.set_pitch(85.0);
                 at = h.state().map.view_rect.unwrap().0.center_top() + vec2(0.0, 4.0);
+            } else if what == "a dot" {
+                // (Zoomed out until the whole line is one place on the screen, in the middle of the view.)
+                map.camera.res = 1e12;
             } else {
                 map.camera.center = rustgis_engine::geom::lonlat_to_merc(Coord::new(-178.0, 2.0));
             }
@@ -13164,7 +13218,7 @@ mod tests {
                 // A step and half the name's length back from the meridian, in degrees (the lines are 10 long).
                 let l = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap();
                 let degree = (selection_screen(&h, [view - f64::signum(view), 0.0]).x - selection_screen(&h, [view, 0.0]).x).abs();
-                let back = f64::from((l.size * 1.33 / 4.0 + rustgis_engine::render::length_along(l) / 2.0) / degree);
+                let back = f64::from((l.size * 1.33 / 4.0 + rustgis_engine::render::length_along(l, true) / 2.0) / degree);
                 let share = if view > 0.0 { 1.0 - back / 10.0 } else { back / 10.0 };
                 let on = if on[0].is_nan() { [view - f64::signum(view) * back, share] } else { on };
                 h.key_press(key);
@@ -13295,7 +13349,7 @@ mod tests {
                 let way = (next - on).normalized();
                 // Half the name's length, in degrees of longitude: it is drawn no nearer its piece's ends, and at the
                 // middle of a piece no longer than it.
-                let name = rustgis_engine::render::length_along(h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap());
+                let name = rustgis_engine::render::length_along(h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap(), true);
                 let half = f64::from(name / 2.0 / ((next - on).length() / 0.5));
                 let short = (drawn - on).dot(way);
                 if short.abs() > 20.0 {

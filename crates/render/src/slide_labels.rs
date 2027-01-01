@@ -58,13 +58,28 @@ fn stretch<'a>(line: impl Iterator<Item = &'a (f64, f64)>, at: f64, reach: f64) 
     (pts, (at - starts.0) as f32)
 }
 
-/// How long a label drawn along its line is, bent along it or straight.
-pub fn length_along(l: &PlacedLabel) -> f32 {
-    if l.glyphs.is_empty() {
-        return text::label_width(l);
-    }
-    let advances: Vec<f32> = l.glyphs.iter().map(|g| text::measure_in(&g.text, l.size, text::label_face(l))).collect();
-    line_labels::curved_len(&advances, l.spacing * 1.33)
+/// A name as it is laid along a line: its characters, whether it curves (one too long to curve goes straight, as
+/// unmoved), their widths and its length. One that curves is as long as its characters one by one, drawn
+/// straight or not.
+fn laid_out(name: &str, (size, spacing, face): (f32, f32, text::Face), curved: bool) -> (Vec<&str>, bool, Vec<f32>, f32) {
+    let chars: Vec<&str> = name.graphemes(true).take(line_labels::MAX_CURVED_CHARS + 1).collect();
+    let curved = curved && chars.len() <= line_labels::MAX_CURVED_CHARS;
+    let advances: Vec<f32> = chars.iter().map(|c| text::measure_in(c, size, face)).collect();
+    let len = if curved { line_labels::curved_len(&advances, spacing * 1.33) } else { text::spaced_block_width(name, size, face, spacing) };
+    (chars, curved, advances, len)
+}
+
+/// How long a label is laid out along its line ([`beside`]): `curved`, as one of a class that curves along
+/// lines, where it is drawn straight too.
+pub fn length_along(l: &PlacedLabel, curved: bool) -> f32 {
+    laid_out(&l.text, (l.size, l.spacing, text::label_face(l)), curved).3
+}
+
+/// Whether a part of a line on the screen is drawn as a loop, with no ends for a name to stop at: its ends at one
+/// place, as near as it is drawn.
+pub fn drawn_as_loop(part: &[(f64, f64)]) -> bool {
+    let drawn = |p: Option<&(f64, f64)>| p.map(|p| (p.0 as f32, p.1 as f32));
+    drawn(part.first()) == drawn(part.last())
 }
 
 /// `name` beside its line at the place `on` it, `offset` points from it. `curved`, as unmoved labels
@@ -79,19 +94,14 @@ pub(crate) fn beside(
     (size, spacing, face): (f32, f32, text::Face),
     (offset, curved): (f32, bool),
 ) -> Option<Beside> {
-    // (One too long to curve goes straight, as unmoved.)
-    let chars: Vec<&str> = name.graphemes(true).take(line_labels::MAX_CURVED_CHARS + 1).collect();
-    let curved = curved && chars.len() <= line_labels::MAX_CURVED_CHARS;
-    let advances: Vec<f32> = chars.iter().map(|c| text::measure_in(c, size, face)).collect();
+    let (chars, curved, advances, len) = laid_out(name, (size, spacing, face), curved);
     let gap = spacing * 1.33;
-    let len = if curved { line_labels::curved_len(&advances, gap) } else { text::spaced_block_width(name, size, face, spacing) };
     let part = parts.get(on.part)?;
     // Only as far along the line as the name, smoothed or moved to clear the line's end, is laid out by.
     let smoothest = SMOOTHER.iter().fold(0.0, |a: f32, b| a.max(*b)) * size;
     let reach = f64::from(len + 2.0 * smoothest.max(len + gap.abs()) + size);
     let (mut again, mut place) = (&[][..], on.at);
-    let drawn = |p: Option<&(f64, f64)>| p.map(|p| (p.0 as f32, p.1 as f32));
-    if drawn(part.first()) == drawn(part.last()) {
+    if drawn_as_loop(part) {
         let once: f64 = part.iter().zip(part.iter().skip(1)).map(|(a, b)| apart(*a, *b)).sum();
         if f64::from(len) < once {
             // A loop has no ends: twice round, a name can cross the place it is drawn from.
@@ -394,8 +404,34 @@ mod tests {
             let name = PlacedLabel { spacing, ..label("AVAVA Tay Way", 0.0, 0.0) };
             let s = slide_label(&name, &[vec![(0.0, 0.0), (400.0, 0.0)]], (OFF, curved), None, (400.0, 0.0)).unwrap().label;
             assert_eq!(s.glyphs.is_empty(), !curved);
-            assert!((400.0 - s.x - length_along(&s) / 2.0).abs() < 0.05, "{curved} {spacing}: {} {}", s.x, length_along(&s));
+            let len = length_along(&s, curved);
+            assert!((400.0 - s.x - len / 2.0).abs() < 0.05, "{curved} {spacing}: {} {len}", s.x);
         }
+    }
+
+    /// A name that curves along lines, drawn straight where its line turns back too sharply to bend along, is
+    /// still as long as its characters one by one: it stops half that length from its line's end, no nearer.
+    #[test]
+    fn a_curving_name_drawn_straight_stops_half_its_length_from_its_lines_end() {
+        // (A turn back 70 from the end: the name, at its stop, lies across it.)
+        let (tip, end) = ((400.0, 0.0), (330.0, 6.0));
+        let (line, leg) = (vec![(0.0, 0.0), tip, end], 70f64.hypot(6.0));
+        let name = label("AVAVA Tay Way", 0.0, 0.0);
+        // Put beside the place so far from the end along the last leg.
+        let put = |far: f64| {
+            let to = (end.0 + (tip.0 - end.0) * far / leg, end.1 + (tip.1 - end.1) * far / leg);
+            let was = Some(LinePlace { along: 1.0, side: LineSide::Left });
+            slide_label(&name, std::slice::from_ref(&line), (OFF, true), was, to).unwrap().label
+        };
+        let stop = put(0.0);
+        assert!(stop.glyphs.is_empty(), "drawn straight");
+        // (Shaped whole it is shorter, by its font's kerning.)
+        let half = f64::from(length_along(&stop, true)) / 2.0;
+        assert!(half < leg - 1.0, "{half}: its stop is on the last leg");
+        let (inside, outside) = (put(half - 0.5), put(half + 0.5));
+        assert!(inside.glyphs.is_empty() && outside.glyphs.is_empty(), "drawn straight");
+        assert_eq!((inside.x, inside.y), (stop.x, stop.y), "no nearer the end than its stop");
+        assert_ne!((outside.x, outside.y), (stop.x, stop.y), "past its stop it moves");
     }
 
     /// A loop has no ends: a name slides across the place it was drawn from as anywhere else.
