@@ -3428,11 +3428,18 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
         return true;
     }
     let clear = if closed(part) && len < whole { 0.0 } else { len.min(whole) / 2.0 };
-    // How far the arrow's way each step takes it, one back from an end from where it is drawn: none over a gap
-    // between the line's parts.
+    // How far the arrow's way each step takes it, from where it is drawn: none over a gap between the line's parts.
+    // Drawn as near its part's end as it goes, it goes no nearer: the step is from that end, to a part that meets it.
+    let (stop, near) = (here.at.max(clear).min(whole - clear), 1e-2 * step);
     let steps = [-step, step].into_iter().filter_map(|d| {
-        let at = if d < 0.0 { here.at.min(whole - clear) } else { here.at.max(clear) };
-        let drawn = there(here.share + (at - here.at) / length).filter(|_| at != here.at);
+        let end = match d < 0.0 {
+            true => part.first().filter(|_| stop <= clear + near).map(|p| (0.0, *p)),
+            false => part.last().filter(|_| stop >= whole - clear - near).map(|p| (whole, *p)),
+        };
+        let at = end.map_or(stop, |end| end.0);
+        let share = here.share + (at - here.at) / length;
+        // (An end is its own part's, though the next part's start has the same share.)
+        let drawn = (at != here.at).then(|| end.map(|(at, point)| OnLine { at, share, point, ..here }).or_else(|| there(share))).flatten();
         let from = drawn.as_ref().unwrap_or(&here);
         let on = there(from.share + d / length)?;
         let (east, south) = (on.point.0 - from.point.0, on.point.1 - from.point.1);
@@ -12408,6 +12415,99 @@ mod tests {
         }
     }
 
+    /// A name kept nearer its line's end than it is drawn, which is half its length short of that, goes no nearer
+    /// by an arrow: the key is still its own, with no step to undo, and one arrow back moves the name a step.
+    #[test]
+    fn an_arrow_towards_a_lines_end_leaves_a_name_drawn_at_its_stop() {
+        let mut wrong = Vec::new();
+        for line in [[0.0, 4.0], [4.0, 0.0]] {
+            for (position, spacing) in [("curved", 4.0), ("curved", 0.0), ("parallel", 4.0)] {
+                for (key, back, way) in
+                    [(egui::Key::ArrowLeft, egui::Key::ArrowRight, -1.0), (egui::Key::ArrowRight, egui::Key::ArrowLeft, 1.0)]
+                {
+                    let what = format!("{line:?} {position} {spacing} {key:?}");
+                    let mut h = trail_harness(&line.map(|x| [x, 2.0]));
+                    h.state_mut().run("labels.placement", json!({"layer": "Trails", "position": position})).unwrap();
+                    let id = h.state().session.map().layer_by_name("Trails").unwrap().id;
+                    h.state_mut().session.map_mut().layer_mut(id).unwrap().labels.default.spacing = spacing;
+                    // (Slid, it is the label the arrows move.)
+                    drag_ridge(&mut h, vec2(12.0, 0.0), egui::Modifiers::NONE);
+                    ridge(&mut h);
+                    let l = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap();
+                    let (size, len) = (l.size, rustgis_engine::render::length_along(l));
+                    let whole = (selection_screen(&h, [4.0, 2.0]).x - selection_screen(&h, [0.0, 2.0]).x).abs();
+                    // At the end the arrow leads to, then a quarter of its length from it: drawn at the same place.
+                    let short = f64::from(len / 4.0 / whole);
+                    let end = if (way > 0.0) == (line[1] > line[0]) { 1.0 } else { 0.0 };
+                    let mut put = |along: f64| {
+                        h.state_mut().run("labels.move", json!({"layer": id, "row": 0, "along": along, "side": "left"})).unwrap();
+                        ridge(&mut h)
+                    };
+                    let (at_end, drawn) = (put(end), put(if end > 0.5 { 1.0 - short } else { short }));
+                    assert!((at_end - drawn).length() < 0.5, "{what}: drawn at its stop, {at_end:?} {drawn:?}");
+                    let (kept, camera, undo) = (ridge_moved(&h).unwrap(), h.state().session.map().camera, h.state().session.undo_depth());
+                    h.key_press(key);
+                    h.step();
+                    assert_eq!(h.state().session.map().camera, camera, "{what}: the label's key, not the map's");
+                    if (ridge_moved(&h).unwrap(), h.state().session.undo_depth()) != (kept, undo) {
+                        wrong.push(format!("{what}: edited, {kept:?} to {:?}", ridge_moved(&h).unwrap()));
+                    }
+                    h.key_press(back);
+                    h.step();
+                    let steps = (drawn.x - ridge(&mut h).x) * way / (size * 1.33 / 4.0);
+                    if (steps - 1.0).abs() > 0.1 {
+                        wrong.push(format!("{what}: the arrow back drew it {steps} steps on"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// On a line of several parts, a name longer than its part is drawn at the part's middle: an arrow moves it to
+    /// a part that meets its own, the name with it, and is no step to undo where none does.
+    #[test]
+    fn an_arrow_leaves_a_name_longer_than_its_part_unless_another_part_meets_it() {
+        let mut wrong = Vec::new();
+        for (gap, share) in [(0.5, 0.25), (0.5, 0.75), (0.0, 0.25), (0.0, 0.75)] {
+            for (key, way) in [(egui::Key::ArrowLeft, -1.0), (egui::Key::ArrowRight, 1.0)] {
+                let what = format!("gap {gap}, {share} along its part, {key:?}");
+                let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+                drag_ridge(&mut h, vec2(12.0, 0.0), egui::Modifiers::NONE);
+                ridge(&mut h);
+                let l = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap();
+                let (size, len) = (l.size, rustgis_engine::render::length_along(l));
+                let degree = (selection_screen(&h, [4.0, 2.0]).x - selection_screen(&h, [0.0, 2.0]).x) / 4.0;
+                // A second part four fifths as long as the name, after the first or `gap` degrees on from it.
+                let (from, long) = (4.0 + gap, f64::from(0.8 * len / degree));
+                let shape = json!({"type": "MultiLineString", "coordinates": [[[0, 2], [4, 2]], [[from, 2], [from + long, 2]]]});
+                h.state_mut().run("edit.setGeometry", json!({"layer": "Trails", "row": 0, "geometry": shape})).unwrap();
+                let along = (4.0 + share * long) / (4.0 + long);
+                h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
+                let drawn = ridge(&mut h);
+                let middle = selection_screen(&h, [from + long / 2.0, 2.0]).x;
+                assert!((drawn.x - middle).abs() < 1.0, "{what}: drawn at its part's middle, {drawn:?} {middle}");
+                let (kept, camera, undo) = (ridge_moved(&h).unwrap(), h.state().session.map().camera, h.state().session.undo_depth());
+                h.key_press(key);
+                h.step();
+                assert_eq!(h.state().session.map().camera, camera, "{what}: the label's key, not the map's");
+                let now = ridge_moved(&h).unwrap();
+                // (Only back, to the first part, where the two meet: the line ends after the second.)
+                if gap > 0.0 || way > 0.0 {
+                    if (now, h.state().session.undo_depth()) != (kept, undo) {
+                        wrong.push(format!("{what}: edited, {kept:?} to {now:?}"));
+                    }
+                    continue;
+                }
+                let moved = (drawn.x - ridge(&mut h).x) / (size * 1.33 / 4.0);
+                if now.at[0] >= 4.0 || moved < 1.0 {
+                    wrong.push(format!("{what}: not on the first part, {now:?}, drawn {moved} steps back"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A name slid in one map isn't moved by the arrows in another, though a copy has the same ids.
     #[test]
     fn the_arrow_keys_leave_a_copied_maps_label() {
@@ -12605,14 +12705,15 @@ mod tests {
         }
     }
 
-    /// An arrow never moves a label the other way, nor over a gap between its line's parts: it stops there, and
-    /// where the line turns back. On over parts that meet, and back from any of them.
+    /// An arrow never moves a label the other way, nor over a gap between its line's parts: it stops there, its
+    /// name drawn half its length short of the gap, and where the line turns back. On over parts that meet, and back
+    /// from any of them.
     #[test]
     fn an_arrow_stops_at_a_gap_or_a_turn_back() {
         let parts = |next: Value| json!({"type": "MultiLineString", "coordinates": [[[0, 2], [4, 2]], next]});
         for (shape, along, stops) in [
-            (parts(json!([[-3, 1], [-1, 1]])), 0.62, true),
-            (parts(json!([[7, 1], [9, 1]])), 0.62, true),
+            (parts(json!([[-3, 1], [-1, 1]])), 0.55, true),
+            (parts(json!([[7, 1], [9, 1]])), 0.55, true),
             (parts(json!([[4, 2], [8, 2]])), 0.46, false),
             (json!({"type": "LineString", "coordinates": [[0, 2], [4, 2], [0, 2.02]]}), 0.47, true),
         ] {
@@ -12622,6 +12723,10 @@ mod tests {
             h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": along, "side": "left"})).unwrap();
             ridge(&mut h);
             drag_ridge(&mut h, vec2(12.0, 0.0), egui::Modifiers::NONE);
+            ridge(&mut h);
+            // Half the name's length, in degrees.
+            let name = rustgis_engine::render::length_along(h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap());
+            let half = f64::from(name / 2.0 / (selection_screen(&h, [4.0, 2.0]).x - selection_screen(&h, [3.0, 2.0]).x));
             let mut press = |key| {
                 h.key_press(key);
                 h.step();
@@ -12633,11 +12738,18 @@ mod tests {
                 assert!(x >= was && (x <= 4.0 + 1e-6 || !stops), "{shape}: {was} {x}");
                 was = x;
             }
-            assert!(was > if stops { 3.9 } else { 4.2 }, "{shape}: {was}");
+            // (At a gap its place goes on no further than where the name is drawn.)
+            let gap = stops && shape["type"] == "MultiLineString";
+            let least = if gap {
+                4.0 - half - 0.01
+            } else if stops {
+                3.9
+            } else {
+                4.2
+            };
+            assert!(was > least && (!gap || was < least + 0.1), "{shape}: {was} {half}");
             let back = press(egui::Key::ArrowLeft);
-            // From its part's end, a step from where the name is drawn, half its length short of that.
-            let far = if stops && shape["type"] == "MultiLineString" { 0.3..0.5 } else { 0.0..0.2 };
-            assert!(back < was && far.contains(&(was - back)), "{shape}: {was} {back}");
+            assert!(back < was && (0.0..0.2).contains(&(was - back)), "{shape}: {was} {back}");
         }
     }
 
@@ -12955,7 +13067,7 @@ mod tests {
 
     /// On a line that ends at the 180th meridian, a label slid to that end on the globe is kept there, whichever way
     /// round the globe gives it (each view here gives the other line's). On a line split there it stays on its part,
-    /// and the arrow keys take it over to the other and back.
+    /// and the arrow keys take it over to the other and back, a step on from where the two meet.
     #[test]
     fn a_label_slid_to_the_180th_meridian_on_the_globe_is_kept_at_its_lines_end() {
         let (east, west) = (json!([[170, 0], [180, 0]]), json!([[-180, 0], [-170, 0]]));
@@ -12969,8 +13081,8 @@ mod tests {
             (180.0, json!([east]), 0.5, 5.0, [180.0, 1.0], vec![(right, [180.0, 1.0]), (left, [179.23, 0.923])]),
             (-180.0, json!([west]), 0.5, 2.0, [-173.0, 0.7], vec![(right, [-172.87, 0.713]), (left, [-173.0, 0.7])]),
             (-180.0, json!([west]), 0.5, -5.0, [-180.0, 0.0], vec![(left, [-180.0, 0.0]), (right, [-179.23, 0.077])]),
-            (180.0, json!([east, west]), 0.25, 4.9, [179.9, 0.495], vec![(right, [-179.97, 0.5015]), (left, [179.9, 0.495])]),
-            (-180.0, json!([east, west]), 0.75, -4.9, [-179.9, 0.505], vec![(left, [179.97, 0.4985]), (right, [-179.9, 0.505])]),
+            (180.0, json!([east, west]), 0.25, 4.9, [179.9, 0.495], vec![(right, [-179.873, 0.5063]), (left, [179.873, 0.4937])]),
+            (-180.0, json!([east, west]), 0.75, -4.9, [-179.9, 0.505], vec![(left, [179.873, 0.4937]), (right, [-179.873, 0.5063])]),
         ] {
             let mut h = trail_harness(&[[0.0, 0.0], [4.0, 0.0]]);
             let shape = json!({"type": "MultiLineString", "coordinates": line});
@@ -13084,7 +13196,7 @@ mod tests {
     }
 
     /// Where a projection's edge cuts a line, a label slid along either piece is kept on the line, dropped at the
-    /// piece's end or short of it, is drawn there, and moves by the arrow keys as far as the edge.
+    /// piece's end or short of it, is drawn there, and moves by the arrow keys as far as its name goes towards the edge.
     #[test]
     fn a_label_slides_along_a_line_its_maps_edge_cuts() {
         let robinson = json!({"type": "robinson"});
@@ -13113,6 +13225,10 @@ mod tests {
                 let slope = (leg[1][1] - leg[0][1]) / (leg[1][0] - leg[0][0]);
                 let (on, next) = (selection_screen(&h, at), selection_screen(&h, [at[0] + 0.5, at[1] + 0.5 * slope]));
                 let way = (next - on).normalized();
+                // Half the name's length, in degrees of longitude: it is drawn no nearer its piece's ends, and at the
+                // middle of a piece no longer than it.
+                let name = rustgis_engine::render::length_along(h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap());
+                let half = f64::from(name / 2.0 / ((next - on).length() / 0.5));
                 let short = (drawn - on).dot(way);
                 if short.abs() > 20.0 {
                     wrong.push(format!("{first} {along} {by}: drawn at {drawn:?}, {short} points from its place at {on:?}"));
@@ -13148,10 +13264,12 @@ mod tests {
                     h.key_press(key);
                     h.step();
                     let (after, _) = check(&mut h, &format!("{key:?}"));
-                    // (Less than a step from the edge, it stays.)
-                    let end = if way > 0.0 { piece[1] } else { piece[0] };
-                    let (moved, left) = ((after - before) * way, (end - before) * way);
-                    if moved < -0.01 || (left > 1.4 && moved < 0.5) {
+                    // (Its name drawn where it stops, or nearly, it stays.)
+                    let (lo, hi) = (piece[0] + half, piece[1] - half);
+                    let end = if way > 0.0 { hi } else { lo };
+                    let left = if lo < hi { (end - before.max(lo).min(hi)) * way } else { 0.0 };
+                    let moved = (after - before) * way;
+                    if moved < -0.01 || (left > 0.6 && moved < 0.5) {
                         missed.push(format!("{first} {along} {by} {key:?}: from {before} to {after}"));
                     }
                 }
