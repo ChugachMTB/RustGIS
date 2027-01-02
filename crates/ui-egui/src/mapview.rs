@@ -3427,13 +3427,24 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
     let Some(part) = parts.get(here.part) else { return true };
     // (A tilted view draws it shorter than it is laid out, by where it is: there a step is from its place itself.)
     let tilted = app.session.map().projection != Projection::Globe && app.session.map().camera.pitch > 0.0;
-    let (whole, len) = (long(part), if tilted { 0.0 } else { f64::from(len) });
+    let len = if tilted { 0.0 } else { f64::from(len) };
+    // A part's length, whether it is a loop the name goes round, and how far from its ends the name is drawn.
+    // (A part drawn as a loop has no ends for a name shorter than it.)
+    let room = |part: &Vec<(f64, f64)>| {
+        let whole = long(part);
+        let round = rustgis_engine::render::drawn_as_loop(part) && len < whole;
+        (whole, round, if round { 0.0 } else { len.min(whole) / 2.0 })
+    };
+    let (whole, round, clear) = room(part);
     if parts.len() == 1 && len >= whole {
         return true;
     }
-    // (A part drawn as a loop has no ends for a name shorter than it.)
-    let round = rustgis_engine::render::drawn_as_loop(part) && len < whole;
-    let clear = if round { 0.0 } else { len.min(whole) / 2.0 };
+    // Where the name is drawn, kept at a place on a part.
+    let name_at = |on: &OnLine| {
+        let part = parts.get(on.part)?;
+        let (whole, _, clear) = room(part);
+        Some(share_on_line(std::slice::from_ref(part), on.at.max(clear).min(whole - clear) / whole)?.point)
+    };
     // How far the arrow's way each step takes it, from where it is drawn: none over a gap between the line's parts.
     // Drawn as near its part's end as it goes, it goes no nearer: the step is from that end, to the next part where
     // that meets it.
@@ -3450,7 +3461,16 @@ fn nudge_label(app: &mut RustGisApp, ui: &Ui, rect: Rect, owns: [bool; 4]) -> bo
         let from = drawn.as_ref().unwrap_or(&here);
         let on = there(from.share + d / length)?;
         let (east, south) = (on.point.0 - from.point.0, on.point.1 - from.point.1);
-        joined(&parts, from, &on, step * 1.01).then_some((end.is_none() || round, east * dx + south * dy, on))
+        let own = end.is_none() || round;
+        // (Over its part's end the name drawn must go the arrow's way too: one too long for its part, drawn at the
+        // part's middle, can have that end on the arrow's other side.)
+        if !own {
+            let (was, now) = (name_at(&here)?, name_at(&on)?);
+            if (now.0 - was.0) * dx + (now.1 - was.1) * dy <= 1e-3 * step {
+                return None;
+            }
+        }
+        joined(&parts, from, &on, step * 1.01).then_some((own, east * dx + south * dy, on))
     });
     // An arrow square to the line, or past where it turns back, moves it neither way. Along its own part before
     // over that part's end: where two parts meet at a bend, both may lead the arrow's way. (Round a loop's start
@@ -13123,6 +13143,35 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An arrow never takes a name longer than its part the other way: over an end of the part on the arrow's other
+    /// side, to a part that leads off from there a little the arrow's way. The arrow along that part takes it there.
+    #[test]
+    fn an_arrow_takes_no_name_longer_than_its_part_the_other_way() {
+        for way in [-1.0, 1.0] {
+            let mut h = trail_harness(&[[0.0, 2.0], [4.0, 2.0]]);
+            drag_ridge(&mut h, vec2(12.0, 0.0), egui::Modifiers::NONE);
+            ridge(&mut h);
+            let l = h.state().map.labels.iter().find(|l| l.text == "Ridge").unwrap();
+            let len = f64::from(rustgis_engine::render::length_along(l, true));
+            let degree = f64::from(selection_screen(&h, [4.0, 2.0]).x - selection_screen(&h, [0.0, 2.0]).x) / 4.0;
+            // A part four fifths as long as the name, back to where a steep one leads down and a little on.
+            let short = 0.8 * len / degree * way;
+            let shape = json!({"type": "MultiLineString", "coordinates": [[[2.0 + short, 3], [2, 3]], [[2, 3], [2.0 + 0.3 * way, 0]]]});
+            h.state_mut().run("edit.setGeometry", json!({"layer": "Trails", "row": 0, "geometry": shape})).unwrap();
+            h.state_mut().run("labels.move", json!({"layer": "Trails", "row": 0, "along": 0.05, "side": "left"})).unwrap();
+            let was = ridge(&mut h);
+            let (kept, undo) = (ridge_moved(&h).unwrap(), h.state().session.undo_depth());
+            h.key_press(if way > 0.0 { egui::Key::ArrowRight } else { egui::Key::ArrowLeft });
+            h.step();
+            let now = ridge(&mut h);
+            assert_eq!((ridge_moved(&h).unwrap(), h.state().session.undo_depth()), (kept, undo), "{way}: {was:?} to {now:?}");
+            h.key_press(egui::Key::ArrowDown);
+            h.step();
+            let now = ridge(&mut h);
+            assert!(now.y > was.y + 1.0 && ridge_moved(&h).unwrap().at[1] < 3.0, "{way}: {was:?} to {now:?}");
+        }
     }
 
     /// Where two parts of a line meet at a bend, a name drawn as near that as it goes moves along its own part by

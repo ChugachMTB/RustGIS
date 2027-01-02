@@ -1184,3 +1184,35 @@ fn one_band_draws_a_slid_label_wherever_its_line_is() {
         }
     }
 }
+
+/// A frame asked to stop while it lays labels out along their lines by hand stops between two of them, in a flat view
+/// and in a tilted one: each walks its whole line, in view or not.
+#[test]
+fn a_stopped_frame_stops_between_slid_labels() {
+    use rustgis_map::line_place::{LinePlace, LineSide};
+    for pitch in [0.0, 45.0] {
+        let (mut map, id, view) = off_line_map(LabelPlacement::Curved, 5.0);
+        let view = View { camera: Camera { pitch, ..view.camera }, ..view };
+        // Two heavy lines: a look for a stop comes after each is laid out.
+        let line: Vec<Coord> = (0..=70_000).map(|k| Coord::new(-4.0 + 8.0 * f64::from(k) / 7e4, 0.0)).collect();
+        let layer = map.layer_mut(id).unwrap();
+        layer.dataset.features.set_geometry(0, Some(Geometry::Line(vec![line.clone()])), &mut rustgis_data::ZmDrops::default());
+        layer.dataset.push(Some(Geometry::Line(vec![line])), vec![Value::Text("lane".into())]);
+        layer.touch_geometry();
+        for row in 0..2 {
+            let fid = layer.dataset.features.row(row).unwrap().id();
+            let kept = LinePlace { along: 0.5, side: LineSide::Left };
+            assert!(layer.labels.default.move_label_along(fid, Some([0.0, 0.0]), Some(kept)));
+        }
+        let walked = |map: &mut Map, stop: bool| {
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _guard = cancel::install(flag.clone());
+            SLID_WALKED.set((0, stop.then_some(flag)));
+            let drawn = render(map, &view).is_some();
+            (SLID_WALKED.replace((0, None)).0, drawn)
+        };
+        let (all, drawn) = walked(&mut map, false);
+        assert!(all >= 2 && drawn, "pitch {pitch}: {all}");
+        assert_eq!(walked(&mut map, true), (1, false), "pitch {pitch}");
+    }
+}

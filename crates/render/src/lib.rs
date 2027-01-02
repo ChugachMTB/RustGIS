@@ -3628,6 +3628,9 @@ fn placed_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
 thread_local! {
     /// Rows the label loop projected one by one, and a stop to raise after that many (a test's view of it).
     static PROJECTED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Labels slid along their lines the label loop came to, and a stop to raise at the first.
+    static SLID_WALKED: std::cell::RefCell<(usize, Option<std::sync::Arc<std::sync::atomic::AtomicBool>>)> =
+        const { std::cell::RefCell::new((0, None)) };
     static STOP_AFTER_PROJECTED: std::cell::RefCell<Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -9822,6 +9825,21 @@ fn draw_frame_attempt(
                         if let (Some(at), Some(kept), Geometry::Line(parts)) = (moved, slid, g) {
                             let how = (class.line_offset * 1.33 * label_factor, class.placement == LabelPlacement::Curved);
                             let Some(line) = kept.line else { continue };
+                            // (Its whole line is walked, in view or not: many such look for a stop between them.)
+                            #[cfg(test)]
+                            SLID_WALKED.with_borrow_mut(|(walked, stop)| {
+                                *walked += 1;
+                                if let Some(flag) = stop {
+                                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            });
+                            since_look += rustgis_map::lod::vertices(g);
+                            if since_look >= cancel::EVERY_VERTICES {
+                                since_look = 0;
+                                if cancel::requested() {
+                                    return Ok(());
+                                }
+                            }
                             let way = |drawn: &dyn Fn(Coord) -> Option<(f64, f64)>| {
                                 let shape = ds_ptr.features.row(row)?.geometry()?;
                                 let shape = ds_ptr.geometry_to_lonlat(&shape).ok()?;
@@ -9831,8 +9849,7 @@ fn draw_frame_attempt(
                             let mut at = at;
                             // (Of a tilted view's bands, the one whose ground it is on, at its scale: by its place on
                             // its line, which may have moved from where it was put. That walks one row's line once a
-                            // redraw, with no look for a stop inside it, as `label_beside` walks it: the frame is
-                            // stopped where the rows' loop above looks for that.)
+                            // redraw, with no look for a stop inside it, as `label_beside` walks it.)
                             if let Labels::Tilted(to, out) = &mut labels_to {
                                 let find = || {
                                     let there = |c| flat.forward_checked(c).map(|p| (p.x, p.y));
