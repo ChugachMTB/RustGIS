@@ -3139,7 +3139,8 @@ commands described here aren't on the tab or part of the extension, and run whet
 - **Ortho Mapping** and **Reality Mapping** workspaces mosaic georeferenced images into an
   orthomosaic, or elevation rasters into a surface model that exports as a 3D mesh (OBJ).
   A workspace's mosaic is made in the projected coordinate system all its images are in, on cells
-  the size of the finest image's pixel, and the run says so. Set `crs` (`imagery.workspace`,
+  the size of the finest image's pixel, and the run says so. A see-through cell of an image with
+  alpha counts as no data, so the images below show there. Set `crs` (`imagery.workspace`,
   `imagery.workspaceOptions`) to make it in another projected system, or `"EPSG:4326"` for
   degrees; its `cellSize` is then in that system's units. Without a `crs`, a workspace stays in
   degrees, saying why, when its images are in different coordinate systems or when it has a cell
@@ -3371,7 +3372,13 @@ commands described here aren't on the tab or part of the extension, and run whet
   halves away from zero, and said with a count; a raster resampled in RustGIS may hold decimals
   under such a type, so make it Float32 too to keep them. A see-through cell of an image with
   alpha counts as no data, and a value that comes out equal to the no-data value is said with a
-  count. Its section in the
+  count. When the first input is 8-bit with no no-data value, and every cell is a whole number from 0
+  to 255, the mosaic stays 8-bit: it has no no-data value without gaps, and marks them see-through
+  in a colour image (one without alpha gains it; joined again with three-band
+  images of its type, those count as opaque), or else with a number no cell holds. When none is
+  left it takes -3.4e38, as other types do, and says that its GeoTIFF is Float32. Its colour table is the first
+  input's with the colours of the values only later inputs hold; a value that two inputs hold in
+  different colours keeps the earlier one's, and that is said. Its section in the
   Workflows pane (Analyze › Workflows, or Command Search) lists them in that order: **Add** puts a
   raster layer at the end, **Add File…** a file read as the mosaic runs and not added to the map,
   and ↑ and ↓ move one. **Overlap** is the operator. **Name** is the new layer's (by default the first input's, with
@@ -3945,8 +3952,10 @@ Zonal Statistics uses the selected polygon features when the layer has a selecti
 original geometries and fields, and reports features with missing or rejected polygon parts.
 If any polygon part fails validation, the feature receives count 0 and null
 statistics. If a part subsequently fails projection onto the raster grid, it is omitted and reported;
-statistics cover the remaining valid parts. Large
-overlapping zones each require a separate pass over their raster window.
+statistics cover the remaining valid parts. On the desktop, Zonal Statistics reads a local tiled
+GeoTIFF held at an overview in bounded blocks at full resolution. Each zone reads its own raster
+window, so overlapping zones may read the same pixels. A striped TIFF uses the held overview and
+the result reports its resolution.
 
 **Process** (`raster.process`, Analyze › Raster) clips a raster to the view, to a box, or to a
 polygon layer's selected or all polygons, with the cells outside them no-data, or resamples it.
@@ -3968,7 +3977,12 @@ only when the chosen layer has a selection, and sends the choice explicitly. Cli
 Statistics share polygon transformation rules so a failed hole cannot silently enlarge the sampled
 area. A malformed ring or a failed projection rejects its complete polygon part in all raster masking
 operations. Clipping skips invalid features and reports their count in the command result;
-its output bounds cover the valid polygons only.
+its output bounds cover the valid polygons only. A clip of a local tiled GeoTIFF held at an
+overview reads the clipped window at full resolution. If it exceeds the memory budget for a
+single read, the clip streams to a tiled GeoTIFF in the project's results folder. A striped TIFF
+uses the held overview and the result reports its resolution. If a desktop script reaches
+these full-resolution reads on the window thread, run the clip or statistics on its own so it
+can run in the background.
 
 An empty band field or `bands: ""` selects band 1. The pane disables calculation when raster
 data is unavailable, shows the available band range for invalid band input, and indicates when

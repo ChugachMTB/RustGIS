@@ -2091,6 +2091,9 @@ style draws, or the map can no longer show it (a local engineering drawing and a
 never share a map), and in the web app for a raster read from its address as the map draws (a tiled
 file read in place, or one behind a sign-in or on S3), which can't be checked before it is replaced.
 A GeoPackage coverage's scale and offset are always applied.
+Since a sidecar overrides what the raster itself says, `raster.georeference`, `raster.project`,
+`raster.rasterize` and `raster.mosaic` refuse a `path` with an old one beside it, even one holding
+only statistics: move the `.aux.xml` file away or choose another name.
 A dated series and a data cube's file, drawn as tile layers, keep their stored values and say so,
 unless `"scaled": true` on Add Data or `layer.addUrl` asks for physical units: the map then draws
 their values scaled, and their stretch and a `range` given with it are in those units. Tile layers
@@ -2231,7 +2234,10 @@ Commands that make a raster from a GeoTIFF read in place require the layer's ove
 before they reread the file as they run: wait for a pending overview to finish, or after Cancel or
 an overview read failure reload a linked local raster (or add a remote COG address again) first.
 **Clip** by an extent or by polygons reads only the part under them, at the file's full resolution
-when that part fits. **Indices**, **Raster Functions** (band math,
+when that part fits, or writes it in full-resolution blocks to a tiled GeoTIFF in the results
+folder when it doesn't. **Zonal Statistics** reads the full-resolution blocks under each zone.
+For either command, a striped TIFF held at an overview uses that overview and reports its
+resolution. **Indices**, **Raster Functions** (band math,
 NDVI, remap, threshold, slope, aspect and hillshade, those over a cell's neighbours reading each
 block with the cells around it), the **Function Editor** with those steps, and **Classification
 Tools** (each class's mean summed from the rows of the file under the training polygons, as

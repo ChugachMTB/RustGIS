@@ -26,6 +26,14 @@ A STAC catalog link was left out because its address was missing or unusable, or
 
 **What to do:** Check the catalog's links. Use short, valid HTTP or HTTPS addresses that the catalog is allowed to reach.
 
+### `dropped.collection` { #dropped.collection }
+
+A collection of a STAC API was left out because it has no id, which a search needs to name it.
+
+**Where you see it:** listing the collections of a STAC API or browsing a saved STAC connection.
+
+**What to do:** Ask whoever runs the API to give each collection an id: RustGIS can't list one without it.
+
 ### `dropped.legend` { #dropped.legend }
 
 A map service offered legend pictures that RustGIS does not show, so they were left out. These are pictures with addresses that fail RustGIS's checks, are in another format, or past the limit on legends per layer.
@@ -333,7 +341,7 @@ A picture's EXIF held a GPS position that was not used, or one that could not be
 
 RustGIS included only part of the data because it is past a size limit.
 
-**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, sharing a web map, web layer viewer, web scene or locator, or publishing to GeoLens a layer with more than 500 field aliases, or with an alias or a name longer than 500 characters; opening a project with more layouts than are held; importing a QGIS project or style with label rules past the first 64 (or past 256 read or nested more than 32 deep), diagram categories past the first 16, annotations past the first 100,000, or print layouts or pages past the 200 layouts an import makes; opening a project, or importing a map, layer or style file, with label classes past the 64 a layer holds; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken; opening a project, or importing a map, layer or style file, whose label expressions (in the Default class and the named classes that are kept) are longer than 10,000 characters or are written as a list of more than four entries; adding a feature service layer whose server sends only its first features (its record limit) or one page of them, or whose pages reach RustGIS's own limit on rows, linked pages or memory; running Simulation with a field that asks for more than 100,000 points in a polygon, or where its random tries run out, which polygons that fill little of their extent use up fastest.
+**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, sharing a web map, web layer viewer, web scene or locator, or publishing to GeoLens a layer with more than 500 field aliases, or with an alias or a name longer than 500 characters; opening a project with more layouts than are held; importing a QGIS project or style with label rules past the first 64 (or past 256 read or nested more than 32 deep), diagram categories past the first 16, annotations past the first 100,000, or print layouts or pages past the 200 layouts an import makes; opening a project, or importing a map, layer or style file, with label classes past the 64 a layer holds; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken; opening a project, or importing a map, layer or style file, whose label expressions (in the Default class and the named classes that are kept) are longer than 10,000 characters or are written as a list of more than four entries; listing more than 2,000 collections of a STAC API or links of a static STAC catalog (500 of either in a saved connection), or those of an API whose server sends only the first page of its list; adding a feature service layer whose server sends only its first features (its record limit) or one page of them, or whose pages reach RustGIS's own limit on rows, linked pages or memory; running Simulation with a field that asks for more than 100,000 points in a polygon, or where its random tries run out, which polygons that fill little of their extent use up fastest.
 
 Opening a project or importing a map, layer, group or style also reports line strokes past the
 16 held in each stack, including class-specific stacks, and values chosen for a legend of sizes past the
@@ -738,13 +746,14 @@ this loss; the skipped note says that the symbols were left out.
 
 ### `dropped.color-table` { #dropped.color-table }
 
-A raster's colour table was not kept: its colour indexes were resampled as grey values, or written to a plain GeoTIFF, which holds a table only when it is written from band 1 alone of an 8-bit raster whose values and no-data value are all whole numbers from 0 to 255, so the result is drawn in greys, not in the table's colours.
+A raster's colour table was not kept: its colour indexes were resampled as grey values, or written to a plain GeoTIFF, which holds a table only when it is written from band 1 alone of an 8-bit raster whose values and no-data value are all whole numbers from 0 to 255, so the result is drawn in greys, not in the table's colours. Or rasters joined in a mosaic have different tables: a value two of them hold in different colours is drawn in the earlier one's, and no table is kept when the first raster has none.
 
 **Where you see it:** a resample by a factor (`raster.process` with the `resample` operation) of a
 raster with a colour table, held or read in place from its file, and an export of one to a plain
-GeoTIFF (`share.exportRaster`).
+GeoTIFF (`share.exportRaster`). Also Mosaic Rasters (`raster.mosaic`) of rasters whose colour tables
+disagree.
 
-**What to do:** Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster.
+**What to do:** Draw the result with a colour ramp or classes; where the table's colours must be kept at a coarser size, export the map at a lower resolution instead of resampling the raster. For a mosaic, give the rasters the same values for the same classes first, and list one with a colour table first.
 
 ### `dropped.class-names` { #dropped.class-names }
 
@@ -1029,7 +1038,7 @@ A field name was changed to fit the format it was written to, or prefixed with a
 
 Text, or a list a file gave, was cut short to fit a format or a limit.
 
-**Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File; opening a project or importing a layout file with texts or lists in a layout past their limits; opening a project, or importing a map, layer or style file, with label class names longer than a class name holds; exporting a layout or report with a legend that lists more than fits its box.
+**Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File; opening a project or importing a layout file with texts or lists in a layout past their limits; opening a project, or importing a map, layer or style file, with label class names longer than a class name holds; exporting a layout or report with a legend that lists more than fits its box; reading a legend's class details (`classDetails`) from fields whose values are past a code's, title's or text's limit.
 
 **What to do:** Shorten the text, name or list in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage. Make a legend's box larger, or give the legend a fit.
 
@@ -1343,7 +1352,7 @@ Repair Geometry, Set Geometry and Merge Features use it when a new vertex is pla
 
 Curves, circles, rotated boxes or edges that follow the Earth's curve were read, drawn or written as straight segments.
 
-**Where you see it:** reading GML, File Geodatabase, GeoPackage or FlatGeobuf data, or a GeoParquet file with curved edges; the Buffer tool; exporting circles and rotated boxes drawn in the session.
+**Where you see it:** reading GML, File Geodatabase, GeoPackage or FlatGeobuf data, a WKT column of delimited text or a workbook, or a GeoParquet file with curved edges; the Buffer tool; exporting circles and rotated boxes drawn in the session.
 
 **What to do:** Keep the source file where exact curves matter: RustGIS draws curves as straight segments.
 
@@ -1370,6 +1379,14 @@ The map drew a sample of the features in view.
 **Where you see it:** drawing a layer with more features in view than the map can draw.
 
 **What to do:** Zoom in to see all features.
+
+### `approximated.first-feature` { #approximated.first-feature }
+
+One value was taken for a group of features that have several: the first one's.
+
+**Where you see it:** reading a legend's class details (`classDetails`) from fields, for a class whose features have different codes, titles or texts.
+
+**What to do:** Filter the layer so that the feature meant is the first, make the group's values agree, or give the value yourself, class by class for a legend's `classDetails`.
 
 ### `approximated.grouping` { #approximated.grouping }
 

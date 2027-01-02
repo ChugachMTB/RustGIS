@@ -6,8 +6,6 @@ use std::collections::HashMap;
 
 use rustgis_analysis::{network, rasterops};
 use rustgis_data::error::{ErrorCode, Fail};
-#[cfg(not(target_arch = "wasm32"))]
-use rustgis_data::raster::pam;
 use rustgis_data::raster::{Crs, Raster};
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr, ValueRef};
 use rustgis_geom::{Coord, Extent};
@@ -377,6 +375,33 @@ impl Input {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open_guard(&self) -> &rustgis_data::open_guard::Kept {
         &self.open_guard
+    }
+
+    /// The local TIFF is already held at reduced resolution, outside the in-place reader.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn holds_local_tiff_overview(&self) -> bool {
+        self.file.is_none()
+            && self.held.overview.is_some()
+            && self
+                .held
+                .source
+                .as_deref()
+                .is_some_and(|source| std::path::Path::new(source).is_absolute() && rustgis_data::raster::is_tiff_name(source))
+    }
+
+    /// Uses the held overview when a file is striped and cannot use the tiled block path.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn use_held_overview(mut self) -> Result<Self, String> {
+        if let Some(path) = self.file.take() {
+            self.held.check_original_file(std::path::Path::new(&path)).map_err(|e| format!("{}: {e}", self.layer_name))?;
+        }
+        let note = super::gp::ReadNote::of(&self.layer_name, &self.held);
+        RUN_READS.with(|reads| {
+            if let Some(reads) = reads.borrow_mut().as_mut() {
+                reads.push(RunRead { path: None, kept: None, note });
+            }
+        });
+        Ok(self)
     }
 
     /// The raster the work reads: within a run ([`reading_files`]), a layer read in place from a
@@ -1051,17 +1076,7 @@ pub(crate) fn add_made(s: &mut Session, m: Made) -> CmdResult {
             let with_said = |error: String| if said.is_empty() { error } else { format!("{error} ({})", said.join("; ")) };
             // Check again at installation because a companion can appear after staging.
             #[cfg(not(target_arch = "wasm32"))]
-            {
-                let revision = pam::Revision::of(&dest).map_err(|e| {
-                    let error = super::exports::io_error(&e, &path);
-                    with_said(format!("{error}; could not check for an .aux.xml sidecar. Choose another output name and retry"))
-                })?;
-                if revision != pam::Revision::embedded_only() {
-                    return Err(with_said(format!(
-                        "{path}: an .aux.xml sidecar appeared during writing. Move it aside or choose another output name and retry"
-                    )));
-                }
-            }
+            super::exports::refuse_sidecar(&dest, true).map_err(with_said)?;
             file.commit().map_err(|e| with_said(super::exports::io_error(&e, &path)))?;
             #[cfg(not(target_arch = "wasm32"))]
             let layer = installed(layer, &dest);
